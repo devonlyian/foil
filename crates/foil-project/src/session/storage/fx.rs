@@ -16,9 +16,9 @@ pub(super) struct FxWire {
     group_sends: Vec<GroupSendEntry>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
-enum ChannelRef {
+pub enum ChannelRef {
     Track(u64),
     Fx(Uuid),
     Group(Uuid),
@@ -26,7 +26,7 @@ enum ChannelRef {
 }
 
 impl ChannelRef {
-    fn new(id: ChannelId) -> Self {
+    pub(in crate::session) fn new(id: ChannelId) -> Self {
         match id {
             ChannelId::Track(id) => Self::Track(id),
             ChannelId::Fx(id) => Self::Fx(id),
@@ -36,7 +36,7 @@ impl ChannelRef {
         }
     }
 
-    fn id(self) -> ChannelId {
+    pub fn id(self) -> ChannelId {
         match self {
             Self::Track(id) => ChannelId::Track(id),
             Self::Fx(id) => ChannelId::Fx(id),

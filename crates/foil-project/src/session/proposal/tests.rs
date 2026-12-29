@@ -8,6 +8,8 @@ use super::{
     *,
 };
 
+mod mix;
+
 fn instrument(name: &str) -> MidiOp {
     MidiOp::AddTrack {
         name: Arc::from(name),

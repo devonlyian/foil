@@ -14,8 +14,8 @@ use foil_project::session::{
     effects::{
         BuiltInEffect, EffectParameter,
         eq::{
-            ATTACK, DISABLED, ENABLED, EqShape, FREQUENCY, GAIN, PLACEMENT, Q, RANGE, RELEASE,
-            SHAPE, SLOPE, STATE, THRESHOLD, band_parameter,
+            ATTACK, DISABLED, ENABLED, EqBand, EqShape, FREQUENCY, GAIN, PLACEMENT, Q, RANGE,
+            RELEASE, SHAPE, SLOPE, STATE, THRESHOLD, band_parameter, free_bands,
         },
     },
 };
@@ -55,21 +55,6 @@ impl Default for EqState {
             movements: [0.; BANDS],
         }
     }
-}
-
-/// The lowest band that neither exists nor has a curve left over from an earlier one.
-fn free_band(session: &Session, device: Uuid) -> Option<usize> {
-    let curved = session
-        .device_curves(device)
-        .filter_map(|(address, _)| BuiltInEffect::Equalizer.parameter(address)?.band())
-        .fold(0_u32, |bands, band| bands | 1 << band);
-    (0..)
-        .map_while(|band| Some((band, band_parameter(band, STATE)?)))
-        .find(|&(band, parameter)| {
-            curved & (1 << band) == 0
-                && session.value(Param::Effect { device, parameter }) == Some(0.)
-        })
-        .map(|(band, _)| band)
 }
 
 pub(super) fn phase_parameter() -> Option<EffectParameter> {
@@ -164,7 +149,7 @@ impl EffectWindow {
                 })
             });
             (
-                free_band(&app.session, device).is_some(),
+                free_bands(&app.session, device).next().is_some(),
                 is_linear_phase(app, device),
                 audition_rate_hz(app),
                 selected,
@@ -561,7 +546,7 @@ impl EffectWindow {
         let (Some(app), DeviceId::Plugin(device)) = (self.app.upgrade(), self.device) else {
             return;
         };
-        let Some(band) = free_band(&app.read(cx).session, device) else {
+        let Some(band) = free_bands(&app.read(cx).session, device).next() else {
             return;
         };
         let shape = if hz < 30. {
@@ -571,27 +556,15 @@ impl EffectWindow {
         } else {
             EqShape::Bell
         };
-        let gain = if shape.has_gain() { gain } else { 0. };
-        // Every item, so that nothing of an earlier band in this slot survives.
-        let values = [
-            (STATE, ENABLED),
-            (SHAPE, shape.value()),
-            (FREQUENCY, hz),
-            (GAIN, gain),
-            (Q, 1.),
-            (SLOPE, 0.),
-            (PLACEMENT, 0.),
-            (RANGE, 0.),
-            (THRESHOLD, -30.),
-            (ATTACK, 10.),
-            (RELEASE, 100.),
-        ]
-        .into_iter()
-        .filter_map(|(item, value)| {
-            let parameter = band_parameter(band, item)?;
-            Some((parameter, parameter.quantize(value)))
-        })
-        .collect();
+        let values = EqBand {
+            shape,
+            frequency_hz: hz,
+            gain_db: gain,
+            q: 1.,
+        };
+        let Some(values) = values.fresh(band) else {
+            return;
+        };
         self.eq_execute(
             Command::SetEffect {
                 device: self.device,

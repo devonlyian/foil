@@ -1865,7 +1865,10 @@ impl Session {
             }
             Edit::Approved(delta) => {
                 self.write_approved(delta, forward);
-                self.structure_revision += 1;
+                // The edits of a mix count their own changes to the structure.
+                if delta.midi().is_some() {
+                    self.structure_revision += 1;
+                }
             }
             Edit::Import(delta) => {
                 self.write_import(delta, forward);

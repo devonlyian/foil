@@ -968,7 +968,7 @@ impl FoilApp {
             let applied = applied.cloned();
             let midi = match &applied {
                 Some(ProjectEdit::Midi(delta)) => Some(delta.as_ref()),
-                Some(ProjectEdit::Approved(delta)) => Some(delta.midi()),
+                Some(ProjectEdit::Approved(delta)) => delta.midi(),
                 _ => None,
             };
             let tempo = midi.map(|delta| delta.tempo()).or_else(|| match &applied {
@@ -1010,6 +1010,10 @@ impl FoilApp {
                 ) => AudioStructureChange::Clips,
                 Some(ProjectEdit::Automation(_)) => AudioStructureChange::Arrangement,
                 Some(ProjectEdit::Routing(_)) => AudioStructureChange::Routing,
+                // Of a mix only a new effect changes the structure.
+                Some(ProjectEdit::Approved(delta)) if delta.midi().is_none() => {
+                    AudioStructureChange::Routing
+                }
                 Some(ProjectEdit::Midi(_) | ProjectEdit::Approved(_)) => {
                     if midi.is_some_and(|delta| delta.channels().is_empty()) {
                         AudioStructureChange::Clips

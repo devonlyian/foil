@@ -4,11 +4,11 @@ use std::borrow::Cow;
 
 use foil_project::{
     history::{Edit, Switch},
-    review::Status,
+    review::{Status, proposal::ApprovedDelta},
     session::{
         Channel, ChannelId, ClipId, DeviceId, Param, Session,
         editing::ClipAction,
-        routing::RoutingAction,
+        routing::{RoutingAction, RoutingDelta},
         versions::{
             Checkpoint, PassageError, RestoreScope, RestoreSource, VersionError, VersionReason,
         },
@@ -258,6 +258,14 @@ pub(crate) fn repair_error(locale: Locale, path: &std::path::Path, error: &str) 
     sentence!(locale, RECOVERY_REPLACE_FAILED, path, error)
 }
 
+/// The routing edits of an approved mix.
+fn routed(delta: &ApprovedDelta) -> impl Iterator<Item = &RoutingDelta> {
+    delta.edits().iter().filter_map(|edit| match edit {
+        Edit::Routing(delta) => Some(delta.as_ref()),
+        _ => None,
+    })
+}
+
 fn channel_name(session: &Session, id: ChannelId) -> Cow<'_, str> {
     session
         .channel(id)
@@ -273,11 +281,10 @@ fn channel_name(session: &Session, id: ChannelId) -> Cow<'_, str> {
                     Edit::AddAudioTrack(channel) if channel.id() == id => Some(channel.as_ref()),
                     Edit::Routing(delta) => delta.find_channel(id),
                     Edit::Midi(delta) => delta.channels().iter().find(|channel| channel.id() == id),
-                    Edit::Approved(delta) => delta
-                        .midi()
-                        .channels()
-                        .iter()
-                        .find(|channel| channel.id() == id),
+                    Edit::Approved(delta) => delta.midi().map_or_else(
+                        || routed(delta).find_map(|delta| delta.find_channel(id)),
+                        |delta| delta.channels().iter().find(|channel| channel.id() == id),
+                    ),
                     _ => None,
                 })
         })
@@ -289,6 +296,7 @@ fn channel_name(session: &Session, id: ChannelId) -> Cow<'_, str> {
                 .rev()
                 .find_map(|edit| match edit {
                     Edit::Routing(delta) => delta.find_channel(id),
+                    Edit::Approved(delta) => routed(delta).find_map(|delta| delta.find_channel(id)),
                     _ => None,
                 })
         })
@@ -310,6 +318,9 @@ fn device_name(session: &Session, device: DeviceId, locale: Locale) -> &str {
                 .chain(history.future())
                 .find_map(|edit| match edit {
                     Edit::Routing(delta) => delta.find_device_name(device),
+                    Edit::Approved(delta) => {
+                        routed(delta).find_map(|delta| delta.find_device_name(device))
+                    }
                     _ => None,
                 })
         })
@@ -333,12 +344,14 @@ fn clip_name(session: &Session, id: ClipId) -> Cow<'_, str> {
                         .iter()
                         .chain(delta.after())
                         .find(|clip| clip.id() == id),
-                    Edit::Approved(delta) => delta
-                        .midi()
-                        .before()
-                        .iter()
-                        .chain(delta.midi().after())
-                        .find(|clip| clip.id() == id),
+                    Edit::Approved(delta) => {
+                        let delta = delta.midi()?;
+                        delta
+                            .before()
+                            .iter()
+                            .chain(delta.after())
+                            .find(|clip| clip.id() == id)
+                    }
                     edit => {
                         if let Edit::RecordCombined(_, midi) = edit
                             && let Some(clip) = midi

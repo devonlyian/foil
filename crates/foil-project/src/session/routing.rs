@@ -792,8 +792,7 @@ impl RoutingState {
         self.source_index(source)
     }
 
-    fn insert(&mut self, channel_ix: usize, index: usize, unit: PluginState) -> DeviceId {
-        let id = next_id(&self.channels, &self.mix);
+    fn insert(&mut self, channel_ix: usize, index: usize, unit: PluginState, id: Uuid) -> DeviceId {
         let device = DeviceId::Plugin(id);
         let channel = &mut Arc::make_mut(&mut self.channels)[channel_ix];
         let mut inserts = channel.inserts.to_vec();
@@ -840,6 +839,41 @@ impl Session {
         from != to && !reaches(&self.channels, &self.mix.units, to, from)
     }
 
+    /// `id` has to be new: see [`next_id`].
+    pub(super) fn prepare_insert(
+        &self,
+        channel: ChannelId,
+        index: usize,
+        unit: PluginState,
+        id: Uuid,
+    ) -> Result<RoutingDelta, EditError> {
+        let before = RoutingState {
+            channels: Arc::clone(&self.channels),
+            mix: Arc::clone(&self.mix),
+        };
+        let channel_ix = before.channel_index(channel)?;
+        if index > self.channels[channel_ix].inserts.len() {
+            return Err(EditError::RoutingIndex);
+        }
+        if self.mix.units.contains_key(&id) {
+            return Err(EditError::RoutingDevice);
+        }
+        unit.validate()?;
+        if let Some(source) = unit.sidechain {
+            before.check_sidechain(channel, source)?;
+        }
+        let mut after = before.clone();
+        let device = after.insert(channel_ix, index, unit, id);
+        Ok(RoutingDelta {
+            before,
+            after,
+            action: RoutingAction::Insert,
+            channel,
+            device: Some(device),
+            target: None,
+        })
+    }
+
     pub(super) fn prepare_routing(
         &self,
         edit: RoutingEdit,
@@ -862,15 +896,8 @@ impl Session {
                 index,
                 unit,
             } => {
-                let channel_ix = after.channel_index(channel)?;
-                if index > self.channels[channel_ix].inserts.len() {
-                    return Err(EditError::RoutingIndex);
-                }
-                unit.validate()?;
-                if let Some(source) = unit.sidechain {
-                    before.check_sidechain(channel, source)?;
-                }
-                (channel, Some(after.insert(channel_ix, index, unit)), None)
+                let id = next_id(&self.channels, &self.mix);
+                return self.prepare_insert(channel, index, unit, id).map(Some);
             }
             RoutingOp::Remove { channel, device } => {
                 let channel_ix = after.channel_index(channel)?;
@@ -1023,7 +1050,8 @@ impl Session {
                 mix.values.insert(Param::Gain(id), 0.);
                 mix.values.insert(Param::Pan(id), 0.);
                 let sidechain = unit.sidechain;
-                let device = after.insert(index, 0, unit);
+                let device_id = next_id(&after.channels, &after.mix);
+                let device = after.insert(index, 0, unit, device_id);
                 if let Some(source_ix) = source_ix {
                     after.connect(source_ix, id);
                 }

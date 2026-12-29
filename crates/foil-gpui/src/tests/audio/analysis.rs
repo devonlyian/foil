@@ -33,7 +33,7 @@ fn tone_with_overs(dir: &Path, name: &str, overs: &[u32]) -> PathBuf {
 }
 
 /// Eight seconds of 1 kHz.
-fn sine(db: f64) -> Vec<[f32; 2]> {
+pub(crate) fn sine(db: f64) -> Vec<[f32; 2]> {
     (0..8 * 48_000)
         .map(|frame| {
             let sample = 10_f64.powf(db / 20.) * (TAU * f64::from(frame) / 48.).sin();
@@ -42,7 +42,7 @@ fn sine(db: f64) -> Vec<[f32; 2]> {
         .collect()
 }
 
-fn write_frames(dir: &Path, name: &str, frames: &[[f32; 2]]) -> PathBuf {
+pub(crate) fn write_frames(dir: &Path, name: &str, frames: &[[f32; 2]]) -> PathBuf {
     let path = dir.join(name);
     let spec = WavSpec {
         sample_rate_hz: 48_000,
@@ -87,7 +87,7 @@ async fn wait_until_measured(cx: &mut TestAppContext, h: AnyWindowHandle) {
     .await;
 }
 
-async fn analyze(cx: &mut TestAppContext, h: AnyWindowHandle) {
+pub(crate) async fn analyze(cx: &mut TestAppContext, h: AnyWindowHandle) {
     act(cx, h, |w, cx| w.click("analysis-start", cx));
     act(cx, h, |w, _| {
         assert!(w.find("analysis-cancel").visible());

@@ -18,6 +18,7 @@ mod pack;
 pub(crate) mod preferences;
 pub(crate) mod project;
 pub(crate) mod recording;
+pub(crate) mod reference;
 pub(crate) mod takes;
 pub(crate) mod timeline;
 pub(crate) mod transport;
@@ -398,6 +399,7 @@ pub(crate) fn translatable() -> impl Iterator<Item = Message> {
         preferences::CATALOG,
         project::CATALOG,
         recording::CATALOG,
+        reference::CATALOG,
         takes::CATALOG,
         timeline::CATALOG,
         transport::CATALOG,

@@ -27,6 +27,9 @@ use crate::{
     theme::{BODY_SIZE, CAPTION_SIZE, MONO, Palette, palette, unit},
 };
 
+mod reference;
+use reference::ReferenceState;
+
 /// Audio per background step; the progress is updated between steps.
 const STEP_SECONDS: u64 = 10;
 const ROW_HEIGHT: f32 = 22.;
@@ -61,6 +64,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", First, Some(LIST)),
         KeyBinding::new("end", Last, Some(LIST)),
     ]);
+    reference::bind_keys(cx);
 }
 
 pub(crate) struct AnalysisState {
@@ -76,6 +80,7 @@ pub(crate) struct AnalysisState {
     list: UniformListScrollHandle,
     scroll: ScrollHandle,
     graph_bounds: Rc<Cell<Bounds<Pixels>>>,
+    reference: ReferenceState,
 }
 
 struct Running {
@@ -90,6 +95,8 @@ struct Measured {
     /// The names at the start of the analysis, in the order of the report.
     names: Vec<SharedString>,
     revision: u64,
+    /// Only the loop was measured.
+    looped: bool,
 }
 
 impl AnalysisState {
@@ -105,6 +112,7 @@ impl AnalysisState {
             list: UniformListScrollHandle::new(),
             scroll: ScrollHandle::new(),
             graph_bounds: Rc::default(),
+            reference: ReferenceState::new(cx),
         }
     }
 
@@ -115,6 +123,12 @@ impl AnalysisState {
         self.result = None;
         self.error = None;
         self.selected = ChannelId::Master;
+        self.reference.reset();
+    }
+
+    /// Another project was opened. Its references are others.
+    pub(crate) fn forget_reference(&mut self, cx: &App) {
+        self.reference = ReferenceState::new(cx);
     }
 
     fn selected_ix(&self) -> usize {
@@ -248,6 +262,7 @@ impl FoilApp {
             .loop_region()
             .filter(|_| self.analysis.loop_only)
             .map_or(ExportRange::SONG, ExportRange::Span);
+        let looped = matches!(range, ExportRange::Span(_));
         let job = AnalysisJob::prepare(&self.session, &range, self.render_rate())
             .map_err(analysis_failed)?;
         let revision = self.session.revision();
@@ -286,7 +301,9 @@ impl FoilApp {
                                 .collect(),
                             report: Arc::new(report),
                             revision,
+                            looped,
                         });
+                        app.refresh_reference_passage(cx);
                     }
                     Err(error) => analysis.error = Some(analysis_failed(error)),
                 }
@@ -399,41 +416,65 @@ impl FoilApp {
                     .pr_4()
                     .py_2()
                     .child(self.analysis_controls(cx))
+                    .child(self.reference_controls(p, cx))
                     .children(self.analysis_status(p, cx)),
             )
-            .children(analysis.result.as_ref().map(|result| {
-                let ix = analysis.selected_ix();
-                column()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
+            .when(
+                analysis.result.is_some() || analysis.reference.is_open(),
+                |panel| {
+                    panel.child(
                         column()
-                            .id("analysis-scroll")
-                            .lock_scroll_axis()
-                            .test_support()
+                            .relative()
                             .flex_1()
                             .min_h_0()
-                            .track_scroll(&analysis.scroll)
-                            .overflow_y_scroll()
                             .child(
                                 column()
-                                    .flex_none()
-                                    .w_full()
-                                    .min_w_0()
-                                    .gap_4()
-                                    .pl_3()
-                                    .pr_4()
-                                    .pb_3()
-                                    .child(self.analysis_table(result, p, cx))
-                                    .child(self.analysis_details(result, ix, p, cx))
-                                    .children(self.analysis_masking(result, ix, p, cx))
-                                    .child(self.analysis_graph(result, ix, p, cx))
-                                    .child(analysis_octaves(&result.report.channels[ix], p, cx)),
-                            ),
+                                    .id("analysis-scroll")
+                                    .lock_scroll_axis()
+                                    .test_support()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .track_scroll(&analysis.scroll)
+                                    .overflow_y_scroll()
+                                    .child(
+                                        column()
+                                            .flex_none()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_4()
+                                            .pl_3()
+                                            .pr_4()
+                                            .pb_3()
+                                            .children(self.reference_comparison(p, cx))
+                                            .when_some(
+                                                analysis.result.as_ref(),
+                                                |content, result| {
+                                                    let ix = analysis.selected_ix();
+                                                    let channel = &result.report.channels[ix];
+                                                    content
+                                                        .child(self.analysis_table(result, p, cx))
+                                                        .child(
+                                                            self.analysis_details(
+                                                                result, ix, p, cx,
+                                                            ),
+                                                        )
+                                                        .children(
+                                                            self.analysis_masking(
+                                                                result, ix, p, cx,
+                                                            ),
+                                                        )
+                                                        .child(
+                                                            self.analysis_graph(result, ix, p, cx),
+                                                        )
+                                                        .child(analysis_octaves(channel, p, cx))
+                                                },
+                                            ),
+                                    ),
+                            )
+                            .vertical_scrollbar(&analysis.scroll),
                     )
-                    .vertical_scrollbar(&analysis.scroll)
-            }))
+                },
+            )
             .into_any_element()
     }
 
@@ -913,48 +954,33 @@ impl FoilApp {
         let measured_bounds = self.analysis.graph_bounds.clone();
         let report = report.clone();
         section.child(
-            row()
-                .h(unit(GRAPH_HEIGHT))
-                .items_stretch()
-                .gap_1()
-                .child(
-                    column()
-                        .flex_none()
-                        .justify_between()
-                        .items_end()
-                        .font_family(MONO)
-                        .text_size(CAPTION_SIZE)
-                        .line_height(relative(1.))
-                        .text_color(p.secondary)
-                        .children(GRAPH_MARKS),
-                )
-                .child(
-                    div()
-                        .id("analysis-graph")
-                        .role(Role::Group)
-                        .test_support()
-                        .aria_label(title)
-                        .flex_1()
-                        .min_w_0()
-                        .bg(p.well)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|app, event: &MouseDownEvent, window, cx| {
-                                app.seek_measured(event.position.x, window, cx)
-                            }),
+            loudness_frame(p).child(
+                div()
+                    .id("analysis-graph")
+                    .role(Role::Group)
+                    .test_support()
+                    .aria_label(title)
+                    .flex_1()
+                    .min_w_0()
+                    .bg(p.well)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|app, event: &MouseDownEvent, window, cx| {
+                            app.seek_measured(event.position.x, window, cx)
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _, _| measured_bounds.set(bounds),
+                            move |bounds, _, window, _| {
+                                let measured = &report.channels[ix].mix;
+                                let seconds = span.end - span.start;
+                                paint_loudness(bounds, measured, seconds, playhead, p, window);
+                            },
                         )
-                        .child(
-                            canvas(
-                                move |bounds, _, _| measured_bounds.set(bounds),
-                                move |bounds, _, window, _| {
-                                    let measured = &report.channels[ix].mix;
-                                    let seconds = span.end - span.start;
-                                    paint_loudness(bounds, measured, seconds, playhead, p, window);
-                                },
-                            )
-                            .size_full(),
-                        ),
-                ),
+                        .size_full(),
+                    ),
+            ),
         )
     }
 }
@@ -970,6 +996,29 @@ pub(crate) fn analysis_failed(error: AnalysisError) -> Notice {
 
 fn heading(text: &'static str) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).child(text)
+}
+
+/// The marks beside a graph of the short-term loudness, which is the next child.
+fn loudness_frame(p: Palette) -> Div {
+    row().h(unit(GRAPH_HEIGHT)).items_stretch().gap_1().child(
+        column()
+            .flex_none()
+            .justify_between()
+            .items_end()
+            .font_family(MONO)
+            .text_size(CAPTION_SIZE)
+            .line_height(relative(1.))
+            .text_color(p.secondary)
+            .children(GRAPH_MARKS),
+    )
+}
+
+fn octave_mark(mark: &'static str, p: Palette) -> Div {
+    div()
+        .text_center()
+        .text_size(CAPTION_SIZE)
+        .text_color(p.secondary)
+        .child(mark)
 }
 
 fn detail_row(detail: Detail, p: Palette, locale: Locale, cx: &mut Context<FoilApp>) -> Div {
@@ -1071,13 +1120,7 @@ fn analysis_octaves(channel: &ChannelAnalysis, p: Palette, cx: &App) -> Div {
                                 })),
                         ),
                     )
-                    .child(
-                        div()
-                            .text_center()
-                            .text_size(CAPTION_SIZE)
-                            .text_color(p.secondary)
-                            .child(mark),
-                    )
+                    .child(octave_mark(mark, p))
             })),
     )
 }

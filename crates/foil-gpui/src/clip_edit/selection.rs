@@ -205,6 +205,27 @@ impl FoilApp {
         }
     }
 
+    /// Selects what a freeze or bounce put in the song, or what undoing it brought back.
+    pub(crate) fn select_printed_clips(
+        &mut self,
+        clips: &[ClipId],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let timeline_focus = self.focus.is_focused(window)
+            || self.clip_edit.as_ref().is_some_and(|editing| {
+                window
+                    .focused(cx)
+                    .is_some_and(|focus| editing.timeline_focus.contains(&focus, window))
+            });
+        self.set_clip_selection(Some(Selection::Clips(clips.to_vec())), None, window, cx);
+        if timeline_focus {
+            self.focus_clip_selection(window, cx);
+        } else {
+            self.reveal_clip_selection(window);
+        }
+    }
+
     pub(crate) fn reconcile_clip_selection(
         &mut self,
         delta: Option<&ClipDelta>,

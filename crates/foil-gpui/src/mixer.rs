@@ -1394,7 +1394,12 @@ impl FoilApp {
                         header
                             .child(div().flex_none().w(unit(2.)).h_4().bg(colors.track(id).0))
                             .child(strip::track_number(number, colors))
-                            .child(strip::strip_glyph(channel, colors, cx))
+                            .child(strip::strip_glyph(
+                                channel,
+                                self.session.is_frozen(channel.id()),
+                                colors,
+                                cx,
+                            ))
                     })
                     .child(
                         div()
@@ -1529,6 +1534,8 @@ impl FoilApp {
                     Some(rec::STOP_FIRST)
                 } else if self.transport.playing {
                     Some(rec::STOP_SETUP)
+                } else if self.session.is_frozen(id) {
+                    Some(messages::print::RECORDING_FROZEN)
                 } else {
                     None
                 };

@@ -83,6 +83,7 @@ studio_icons! {
     Automation => "automation",
     Follow => "follow",
     TrackList => "track-list",
+    Freeze => "freeze",
 }
 
 pub(crate) struct FoilAssets;

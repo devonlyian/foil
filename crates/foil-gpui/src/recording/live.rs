@@ -7,7 +7,7 @@ use foil_audio::{
     RecordingPhase, RecordingPlan, RecordingResult, TrackInput, recording::RecordingJournal,
 };
 use foil_project::{
-    session::{ChannelId, Command, PcmFormat, SourceInfo, midi::MidiRecordMode},
+    session::{Channel, ChannelId, Command, PcmFormat, SourceInfo, midi::MidiRecordMode},
     time::{MIDI_PPQ, Time},
 };
 use gpui_kit::{Action, App, AppContext, Context, FocusHandle, Task, Window, WindowId, actions};
@@ -15,7 +15,7 @@ use gpui_kit::{Action, App, AppContext, Context, FocusHandle, Task, Window, Wind
 use crate::{
     arrange::FoilApp,
     document::RecoveryDir,
-    messages::{Notice, display_path, recording as m, transport},
+    messages::{Notice, display_path, print, recording as m, transport},
 };
 
 use super::{passes, probe, setup::SetupDraft};
@@ -382,24 +382,41 @@ impl FoilApp {
 
     pub(crate) fn reconcile_recording_tracks(&mut self) {
         let removed = self.recording.settings.tracks.len();
-        self.recording
-            .settings
-            .tracks
-            .retain(|id, _| self.session.channel(*id).is_some());
+        // The kind of a track changes when an instrument is frozen, and again when that is undone.
+        self.recording.settings.tracks.retain(|id, _| {
+            self.session
+                .channel(*id)
+                .is_some_and(|channel| !channel.is_instrument())
+        });
+        let engine = self.audio.as_ref().and_then(|audio| audio.engine.as_ref());
+        for (&id, input) in &mut self.recording.settings.tracks {
+            if self.session.is_frozen(id) && (input.is_armed() || input.is_monitored()) {
+                if let Some(engine) = engine {
+                    engine.disable_monitor(id);
+                }
+                *input = TrackInput::new(id, input.route(), false, false);
+                self.recording.permission = None;
+            }
+        }
         if self.recording.settings.tracks.len() != removed {
             self.recording.permission = None;
         }
+        let plays_midi = |track| {
+            self.session
+                .channel(track)
+                .is_some_and(|channel| channel.is_instrument())
+        };
         if self
             .recording
             .midi_arm
-            .is_some_and(|track| self.session.channel(track).is_none())
+            .is_some_and(|track| !plays_midi(track))
         {
             self.recording.midi_arm = None;
             self.recording.permission = None;
         }
         if self
             .midi_route()
-            .is_some_and(|route| self.session.channel(route.track).is_none())
+            .is_some_and(|route| !plays_midi(route.track))
         {
             self.recording.midi_port_lost = false;
             if let Some(audio) = &mut self.audio
@@ -583,6 +600,21 @@ impl FoilApp {
         cx.notify();
     }
 
+    pub(crate) fn monitoring_input(&self) -> bool {
+        self.recording
+            .settings
+            .tracks
+            .values()
+            .any(TrackInput::is_monitored)
+            || self.midi_route().is_some_and(|route| route.monitor)
+    }
+
+    /// Whether takes can go to `channel`.
+    pub(crate) fn can_record(&self, channel: &Channel) -> bool {
+        (channel.is_audio_track() || channel.is_instrument())
+            && !self.session.is_frozen(channel.id())
+    }
+
     pub(crate) fn toggle_track_arm(
         &mut self,
         track: ChannelId,
@@ -594,6 +626,10 @@ impl FoilApp {
         }
         if self.transport.playing {
             self.recording_error(m::STOP_SETUP, cx);
+            return;
+        }
+        if self.session.is_frozen(track) {
+            self.recording_error(print::RECORDING_FROZEN, cx);
             return;
         }
         if self
@@ -635,6 +671,10 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session.is_frozen(track) {
+            self.recording_error(print::RECORDING_FROZEN, cx);
+            return;
+        }
         if self
             .session
             .channel(track)

@@ -24,6 +24,7 @@ mod effects;
 mod history;
 mod mastering;
 mod music_workflow;
+mod print;
 mod recording;
 mod reference;
 mod surfaces;

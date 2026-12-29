@@ -17,6 +17,7 @@ pub(crate) mod mixer;
 pub(crate) mod output;
 mod pack;
 pub(crate) mod preferences;
+pub(crate) mod print;
 pub(crate) mod project;
 pub(crate) mod recording;
 pub(crate) mod reference;
@@ -399,6 +400,7 @@ pub(crate) fn translatable() -> impl Iterator<Item = Message> {
         mixer::CATALOG,
         output::CATALOG,
         preferences::CATALOG,
+        print::CATALOG,
         project::CATALOG,
         recording::CATALOG,
         reference::CATALOG,

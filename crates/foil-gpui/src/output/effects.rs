@@ -36,6 +36,7 @@ catalog! { "effects":
 enum RenderRequest {
     Listen,
     Match,
+    Print,
 }
 
 struct Flush {
@@ -485,6 +486,16 @@ impl FoilApp {
         + 'static,
     ) {
         self.after_render_flush(RenderRequest::Match, window, cx, completion);
+    }
+
+    pub(crate) fn after_print_flush(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        completion: impl FnOnce(&mut Self, Result<(), Notice>, &mut Window, &mut Context<Self>)
+        + 'static,
+    ) {
+        self.after_render_flush(RenderRequest::Print, window, cx, completion);
     }
 
     fn after_render_flush(

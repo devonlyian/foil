@@ -26,7 +26,7 @@ use crate::{
     messages::{Locale, analysis, mastering as m, reference},
 };
 
-mod matching;
+pub(super) mod matching;
 
 /// The limiter's parameter addresses.
 const GAIN: u64 = 0;

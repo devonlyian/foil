@@ -262,7 +262,7 @@ impl FoilApp {
             .chain([self.selected])
             .filter_map(|id| self.session.channel(id))
             .chain(self.session.channels())
-            .find(|channel| channel.is_audio_track() || channel.is_instrument())
+            .find(|channel| self.can_record(channel))
             .map(foil_project::session::Channel::id);
         let midi = MidiDraft::from_route(
             self.midi_route()
@@ -815,7 +815,7 @@ impl FoilApp {
             .session
             .channels()
             .iter()
-            .filter(|track| track.is_audio_track() || track.is_instrument())
+            .filter(|track| self.can_record(track))
             .map(|track| {
                 (
                     track.name().to_owned(),

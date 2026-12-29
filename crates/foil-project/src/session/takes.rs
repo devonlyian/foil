@@ -365,6 +365,9 @@ impl Session {
             source_start,
         } in tracks
         {
+            if self.is_frozen(track) {
+                return Err(EditError::FrozenTrack(track));
+            }
             if !self.channel(track).is_some_and(Channel::is_audio_track) || !seen.insert(track) {
                 return Err(EditError::InvalidRecordingTrack(track));
             }
@@ -392,6 +395,7 @@ impl Session {
                     id,
                     fingerprint: Arc::new(source),
                     offline: false,
+                    rendered: false,
                 });
                 id
             };

@@ -753,6 +753,14 @@ impl VersionWire {
             .any(|object| matches!(object, Object::Fx(fx) if fx.has_mastering()))
     }
 
+    pub(super) fn has_rendered_audio(&self) -> bool {
+        self.objects.values().any(|object| match object {
+            Object::Track(track) => track.frozen.is_some(),
+            Object::Media(media) => media.rendered,
+            _ => false,
+        })
+    }
+
     pub(super) fn has_mix_approvals(&self) -> bool {
         self.objects
             .values()

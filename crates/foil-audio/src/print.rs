@@ -9,8 +9,8 @@ use std::{
 
 use foil_dsp::wav::{SampleFormat, WavError, WavSpec, WavWriter};
 use foil_project::session::{
-    Session, SourceInfo,
-    print::{PrintPart, PrintPlan, Tail},
+    EditError, Session, SourceInfo,
+    print::{PrintEdit, PrintPart, PrintPlan, Tail},
 };
 
 use crate::{
@@ -318,6 +318,12 @@ pub struct PrintedFiles {
 impl PrintedFiles {
     pub fn sources(&self) -> impl Iterator<Item = &SourceInfo> {
         self.files.iter().map(|(source, _)| source)
+    }
+
+    /// The edit that puts the files in the song. They still belong to this until
+    /// [`Self::commit`].
+    pub fn take_edit(&mut self) -> Result<PrintEdit, EditError> {
+        self.plan.clone().complete(self.files.clone())
     }
 
     /// A song refers to the files from now on.

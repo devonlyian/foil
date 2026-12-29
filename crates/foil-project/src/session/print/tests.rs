@@ -1,17 +1,173 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
 use crate::session::{
+    automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation, PluginParameter},
+    editing::{ClipEdit, Edge, Operation, Selection},
     effects::BuiltInEffect,
     fixtures::{NEW_TRACK, add, at, recording_source, source},
-    midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
-    routing::RoutingOp,
+    midi::{CcInput, MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, MidiRecordedPass, NoteInput},
+    routing::{PluginKey, RoutingOp},
 };
 
 const RATE: u32 = 48_000;
 
-fn route(session: &mut Session, op: RoutingOp) {
-    session
-        .execute(Command::Routing(RoutingEdit::new(session, op)))
-        .unwrap();
+pub(in crate::session) fn route(session: &mut Session, op: RoutingOp) {
+    try_route(session, op).unwrap();
+}
+
+fn try_route(session: &mut Session, op: RoutingOp) -> Result<(), EditError> {
+    session.execute(Command::Routing(RoutingEdit::new(session, op)))
+}
+
+fn edit(session: &mut Session, operation: Operation) {
+    let edit = ClipEdit::new(session, operation);
+    session.execute(Command::EditClips(edit)).unwrap();
+}
+
+/// What the renderer would return for each part of the plan.
+fn files(plan: &PrintPlan) -> Vec<(SourceInfo, u64)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let rate = plan.rate_hz();
+    let tail = u64::from(plan.tail().seconds()) * u64::from(rate);
+    plan.parts()
+        .iter()
+        .map(|part| {
+            let range = part.frames(rate).unwrap();
+            let frames = range.end - range.start + tail + part.padding(rate).unwrap();
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let mut file = source(&format!("renders/{id}.wav"), rate, frames);
+            file.format = PcmFormat::F32;
+            file.channels = part.channels();
+            file.byte_len = 58 + frames * 4 * u64::from(part.channels());
+            (file, tail)
+        })
+        .collect()
+}
+
+pub(in crate::session) fn print(
+    session: &Session,
+    kind: PrintKind,
+    tracks: &[ChannelId],
+) -> Result<Command, EditError> {
+    let plan = PrintPlan::tracks(session, kind, tracks, RATE, Tail::Off)?;
+    let files = files(&plan);
+    Ok(Command::Print(Box::new(plan.complete(files)?)))
+}
+
+pub(in crate::session) fn freeze(session: &mut Session, tracks: &[ChannelId]) {
+    let command = print(session, PrintKind::Freeze, tracks).unwrap();
+    session.execute(command).unwrap();
+}
+
+fn unfreeze(session: &mut Session, tracks: &[ChannelId]) -> Result<(), EditError> {
+    let edit = PrintEdit::unfreeze(session, tracks)?;
+    session.execute(Command::Print(Box::new(edit)))
+}
+
+fn on(session: &Session, track: ChannelId) -> Vec<ClipId> {
+    let clips = session.clips().iter();
+    let clips = clips.filter(|clip| clip.channel() == track);
+    clips.map(|clip| clip.id()).collect()
+}
+
+fn draw(session: &mut Session, device: DeviceId, pulse: u64) {
+    let DeviceId::Plugin(device) = device else {
+        panic!("a plug-in")
+    };
+    let parameter = PluginParameter::new("Depth", "", 0. ..10., false).unwrap();
+    let point = AutomationPoint::new(pulse, 0.5, Interpolation::Linear);
+    let param = Param::Plugin { device, address: 4 };
+    let edit = AutomationEdit::plugin(
+        session,
+        param,
+        parameter.into(),
+        AutomationOp::Insert(point),
+    );
+    session.execute(Command::Automation(edit)).unwrap();
+}
+
+/// An audio track with two takes, a comp of both, an insert and its curve, and a plug-in
+/// instrument with two parts, controllers, a take and a curve.
+pub(in crate::session) fn band() -> (Session, [ChannelId; 2]) {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let audio = session.channels()[0].id();
+    for name in ["one.wav", "two.wav"] {
+        let take = RecordedTrack::new(audio, recording_source(name, RATE as u64 * 10), at(1));
+        let (origin, revision) = (session.origin(), session.revision());
+        let pass = RecordedPass::new(origin, revision, at(2)..at(6), vec![take]);
+        session.execute(Command::RecordPass(pass)).unwrap();
+    }
+    let first = session.takes()[0].id();
+    let comp = CompSelection::new(&session, first, at(2)..at(4));
+    session.execute(Command::Comp(comp)).unwrap();
+    assert!(!session.crossfades().is_empty());
+    let gain = session.clips()[0].param();
+    session.execute(Command::Set(gain, -3.)).unwrap();
+    let effect = insert(&mut session, audio, BuiltInEffect::Compressor);
+    session.execute(Command::Bypass(audio, effect)).unwrap();
+    let key = PluginKey::Clap {
+        id: "org.foil.echo".into(),
+        version: "1.0".into(),
+        instrument: false,
+    };
+    route(
+        &mut session,
+        RoutingOp::Insert {
+            channel: audio,
+            index: 1,
+            unit: PluginState::new(key, "Echo", Arc::from([7])),
+        },
+    );
+    let echo = session.channel(audio).unwrap().inserts()[1];
+    draw(&mut session, echo, 960);
+
+    let key = PluginKey::Clap {
+        id: "org.foil.synth".into(),
+        version: "1.0".into(),
+        instrument: true,
+    };
+    let part = |start| {
+        MidiClipInput::new(
+            "Part",
+            start,
+            1_920,
+            vec![NoteInput::new(0, 60, 0, 960, 100)],
+            vec![CcInput::new(0, 64, 0, 127)],
+        )
+    };
+    let unit = PluginState::new(key, "Synth", Arc::from([3, 1]));
+    let edit = MidiEdit::new_plugin_track(&session, unit, part(0));
+    session.execute(Command::Midi(edit)).unwrap();
+    let keys = session.clips().last().unwrap().channel();
+    let synth = session.channel(keys).unwrap().instrument_device().unwrap();
+    draw(&mut session, synth, 480);
+    let pass = MidiRecordedPass::new(3_840, 960, vec![NoteInput::new(0, 67, 0, 480, 80)], vec![]);
+    let edit = MidiEdit::new(
+        &session,
+        vec![
+            MidiOp::AddClip {
+                track: keys,
+                clip: part(1_920),
+            },
+            MidiOp::Record {
+                track: keys,
+                pass,
+                mode: MidiRecordMode::Takes,
+            },
+        ],
+    );
+    session.execute(Command::Midi(edit)).unwrap();
+    assert!(!session.midi_takes().is_empty());
+    (session, [audio, keys])
+}
+
+/// The same music, ignoring the media that only Undo still needs.
+fn assert_same(before: &SongSnapshot, session: &Session) {
+    let changes = crate::review::music::compare(before, &session.song_snapshot());
+    assert_eq!(changes, []);
+    assert!(before.matches(session));
 }
 
 fn insert(session: &mut Session, channel: ChannelId, effect: BuiltInEffect) -> DeviceId {
@@ -281,4 +437,519 @@ fn print_padding_covers_the_ticks_that_rounding_loses() {
     let track = session.clips()[0].channel();
     assert_eq!(plan(&session, &[track]).unwrap_err(), EditError::ClipBounds);
     assert!(PrintPlan::tracks(&session, PrintKind::Freeze, &[track], RATE, Tail::Off).is_ok());
+}
+
+#[test]
+fn freezing_sets_everything_aside_and_unfreezing_brings_back_the_same_things() {
+    let (mut session, tracks) = band();
+    let [audio, keys] = tracks;
+    let before = session.song_snapshot();
+    let edits = session.history().past().len();
+    freeze(&mut session, &[keys, audio]);
+    assert_eq!(session.history().past().len(), edits + 1);
+    for track in tracks {
+        assert!(session.is_frozen(track) && !session.keeps_frozen_edits(track));
+        let channel = session.channel(track).unwrap();
+        assert!(channel.is_audio_track() && channel.inserts().is_empty());
+        assert_eq!(on(&session, track).len(), 1);
+    }
+    assert!(session.freezes_instrument(keys) && !session.freezes_instrument(audio));
+    assert!(session.mix.units.is_empty() && session.mix.envelopes.is_empty());
+    assert!(session.takes().is_empty() && session.midi_takes().is_empty());
+    assert_eq!(session.crossfades(), []);
+    assert_eq!(session.media_for_playback().count(), 2);
+    assert_eq!(session.media_in_use().count(), 4);
+    assert_eq!(session.channels().len(), before.channels().len());
+    let frozen = session.song_snapshot();
+
+    // The mix stays live.
+    session
+        .execute(Command::Set(Param::Gain(audio), -7.))
+        .unwrap();
+    session.execute(Command::Mute(keys)).unwrap();
+    unfreeze(&mut session, &tracks).unwrap();
+    assert!(!session.is_frozen(audio) && !session.is_frozen(keys));
+    assert_eq!(session.value(Param::Gain(audio)), Some(-7.));
+    assert!(session.muted(keys));
+    session.execute(Command::Mute(keys)).unwrap();
+    session
+        .execute(Command::Set(Param::Gain(audio), 0.))
+        .unwrap();
+    assert_same(&before, &session);
+
+    for _ in 0..5 {
+        session.execute(Command::Undo).unwrap();
+    }
+    assert_same(&frozen, &session);
+    session.execute(Command::Undo).unwrap();
+    assert_same(&before, &session);
+    session.execute(Command::Redo).unwrap();
+    assert_same(&frozen, &session);
+    // IDs that Undo gave up are not used again.
+    let next = session.next_channel;
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.next_channel, next);
+}
+
+#[test]
+fn edits_of_frozen_audio_stay_on_a_muted_track() {
+    let (mut session, [audio, keys]) = band();
+    let before = session.song_snapshot();
+    freeze(&mut session, &[keys]);
+    let print = on(&session, keys)[0];
+    let split = Operation::Split {
+        clips: vec![print],
+        at: at(1),
+    };
+    edit(&mut session, split);
+    session.execute(Command::Solo(keys)).unwrap();
+    assert!(session.keeps_frozen_edits(keys));
+    let edited = on(&session, keys);
+    unfreeze(&mut session, &[keys]).unwrap();
+    let ix = session.channels().iter().position(|row| row.id() == keys);
+    let copy = &session.channels()[ix.unwrap() + 1];
+    assert_eq!(copy.name(), "Synth (Freeze)");
+    let copy = copy.id();
+    assert_eq!(on(&session, copy), edited);
+    assert!(session.muted(copy) && !session.solo(copy));
+    assert!(session.solo(keys));
+    let restored: Vec<_> = before
+        .clips()
+        .iter()
+        .filter(|clip| clip.channel() == keys)
+        .map(|clip| clip.id())
+        .collect();
+    assert_eq!(on(&session, keys), restored);
+
+    // A clip that moved to another track is there already.
+    session.execute(Command::Undo).unwrap();
+    edit(
+        &mut session,
+        Operation::Trim {
+            clip: edited[1],
+            edge: Edge::End,
+            at: Time::from_ticks(at(2).ticks() - 1),
+        },
+    );
+    edit(
+        &mut session,
+        Operation::Move {
+            selection: Selection::Clips(edited.clone()),
+            at: at(20),
+            track: audio,
+        },
+    );
+    assert!(!session.keeps_frozen_edits(keys));
+    let count = session.channels().len();
+    unfreeze(&mut session, &[keys]).unwrap();
+    assert_eq!(session.channels().len(), count);
+    assert_eq!(on(&session, keys), restored);
+    assert!(
+        edited
+            .iter()
+            .all(|&id| session.clip(id).unwrap().channel() == audio)
+    );
+}
+
+#[test]
+fn any_change_of_the_first_print_counts_as_an_edit() {
+    let (mut session, [_, keys]) = band();
+    freeze(&mut session, &[keys]);
+    let print = on(&session, keys)[0];
+    let time = session.clip(print).unwrap().time_range().unwrap();
+    let fades = Operation::SetFades {
+        clip: print,
+        fade_in: Time::from_ticks(9),
+        fade_out: Time::ZERO,
+    };
+    let trim = Operation::Trim {
+        clip: print,
+        edge: Edge::End,
+        at: Time::from_ticks(time.end.ticks() - 1),
+    };
+    let shift = Operation::Move {
+        selection: Selection::Clips(vec![print]),
+        at: Time::from_ticks(1),
+        track: keys,
+    };
+    for operation in [fades, trim, shift] {
+        edit(&mut session, operation);
+        assert!(session.keeps_frozen_edits(keys));
+        session.execute(Command::Undo).unwrap();
+        assert!(!session.keeps_frozen_edits(keys));
+    }
+    session
+        .execute(Command::Set(Param::ClipGain(print), -1.))
+        .unwrap();
+    assert!(session.keeps_frozen_edits(keys));
+    session.execute(Command::Undo).unwrap();
+    edit(
+        &mut session,
+        Operation::Delete(Selection::Clips(vec![print])),
+    );
+    assert!(!session.keeps_frozen_edits(keys));
+    let count = session.channels().len();
+    unfreeze(&mut session, &[keys]).unwrap();
+    assert_eq!(session.channels().len(), count);
+}
+
+#[test]
+fn unfreezing_without_room_for_the_edits_changes_nothing() {
+    let (mut session, [_, keys]) = band();
+    freeze(&mut session, &[keys]);
+    while session.source_count() < MAX_SOURCE_TRACKS {
+        session.execute(Command::AddAudioTrack).unwrap();
+    }
+    assert!(PrintEdit::unfreeze(&session, &[keys]).is_ok());
+    let print = on(&session, keys)[0];
+    session
+        .execute(Command::Set(Param::ClipGain(print), -1.))
+        .unwrap();
+    let limit = EditError::TrackLimit {
+        required: MAX_SOURCE_TRACKS + 1,
+        limit: MAX_SOURCE_TRACKS,
+    };
+    assert_eq!(unfreeze(&mut session, &[keys]), Err(limit));
+    assert!(session.is_frozen(keys));
+}
+
+#[test]
+fn a_print_applies_only_to_the_song_it_was_rendered_from() {
+    let (mut session, [audio, keys]) = band();
+    let stale = print(&session, PrintKind::Freeze, &[audio]).unwrap();
+    session.execute(Command::Mute(keys)).unwrap();
+    assert_eq!(session.execute(stale.clone()), Err(EditError::StalePrint));
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.execute(stale), Err(EditError::StalePrint));
+
+    let twice = print(&session, PrintKind::Freeze, &[audio]).unwrap();
+    session.execute(twice.clone()).unwrap();
+    assert_eq!(session.execute(twice), Err(EditError::StalePrint));
+    assert_eq!(
+        print(&session, PrintKind::Freeze, &[keys, audio]).unwrap_err(),
+        EditError::FrozenTrack(audio)
+    );
+    assert_eq!(unfreeze(&mut session, &[keys]), Err(EditError::Invalid));
+    let thaw = Command::Print(Box::new(PrintEdit::unfreeze(&session, &[audio]).unwrap()));
+    session.execute(Command::Mute(keys)).unwrap();
+    assert_eq!(session.execute(thaw), Err(EditError::StalePrint));
+}
+
+#[test]
+fn a_print_takes_only_the_files_its_plan_asked_for() {
+    let (session, tracks) = band();
+    let plan =
+        || PrintPlan::tracks(&session, PrintKind::Freeze, &tracks, RATE, Tail::Auto(2)).unwrap();
+    let good = files(&plan());
+    assert!(plan().complete(good.clone()).is_ok());
+    assert!(matches!(
+        plan().complete(good[..1].to_vec()),
+        Err(EditError::Invalid)
+    ));
+    let known = session.media_sources()[0].fingerprint().path().to_owned();
+    let change = |edit: &dyn Fn(&mut (SourceInfo, u64))| {
+        let mut files = good.clone();
+        edit(&mut files[1]);
+        let path = files[1].0.path().to_owned();
+        assert_eq!(
+            plan().complete(files).unwrap_err(),
+            EditError::InvalidSource(path)
+        );
+    };
+    change(&|(file, _)| file.format = PcmFormat::I32);
+    change(&|(file, _)| file.rate_hz = 96_000);
+    change(&|(file, _)| file.total_frames -= 1);
+    change(&|(file, _)| file.channels = 1);
+    change(&|(file, _)| file.canonical_path = "relative.wav".into());
+    change(&|(file, _)| file.canonical_path.clone_from(&known));
+    change(&|(file, _)| file.canonical_path.clone_from(&good[0].0.canonical_path));
+    change(&|(_, tail)| *tail += 1);
+    change(&|(file, _)| (file.total_frames, file.byte_len) = (0, 58));
+}
+
+#[test]
+fn a_frozen_track_refuses_edits_of_what_it_set_aside() {
+    let (mut session, [audio, keys]) = band();
+    freeze(&mut session, &[audio, keys]);
+    let revision = session.revision();
+    let unit = BuiltInEffect::Compressor.unit();
+    assert_eq!(
+        try_route(
+            &mut session,
+            RoutingOp::Insert {
+                channel: audio,
+                index: 0,
+                unit
+            }
+        ),
+        Err(EditError::FrozenTrack(audio))
+    );
+    let instrument = RoutingOp::SetInstrument {
+        channel: keys,
+        unit: None,
+    };
+    assert_eq!(
+        try_route(&mut session, instrument),
+        Err(EditError::FrozenTrack(keys))
+    );
+    let take = RecordedTrack::new(audio, recording_source("x.wav", 480_000), at(0));
+    let (origin, base) = (session.origin(), session.revision());
+    let pass = RecordedPass::new(origin, base, at(0)..at(1), vec![take]);
+    assert_eq!(
+        session.execute(Command::RecordPass(pass)),
+        Err(EditError::FrozenTrack(audio))
+    );
+    let pass = MidiRecordedPass::new(0, 960, vec![NoteInput::new(0, 67, 0, 480, 80)], vec![]);
+    let record = MidiOp::Record {
+        track: keys,
+        pass,
+        mode: MidiRecordMode::Merge,
+    };
+    let record = MidiEdit::new(&session, vec![record]);
+    assert_eq!(
+        session.execute(Command::Midi(record)),
+        Err(EditError::FrozenTrack(keys))
+    );
+    assert_eq!(session.revision(), revision);
+    session.execute(Command::BypassAllInserts).unwrap();
+    assert_eq!(session.revision(), revision);
+}
+
+#[test]
+fn hidden_keys_still_decide_what_routing_allows() {
+    let (mut session, ids) = tracks(3);
+    let [track, key, other] = ids[..] else {
+        unreachable!()
+    };
+    route(
+        &mut session,
+        RoutingOp::AddGroup {
+            name: "Bus".into(),
+            members: vec![key],
+        },
+    );
+    let group = session.channels()[3].id();
+    listen(&mut session, track, group);
+    freeze(&mut session, &[track]);
+    assert_eq!(
+        try_route(&mut session, RoutingOp::RemoveGroup(group)),
+        Err(EditError::PrintDependency(track))
+    );
+    // Unfreezing would close the loop group -> track -> group.
+    assert!(!session.can_route(track, group));
+    assert_eq!(
+        try_route(
+            &mut session,
+            RoutingOp::SetOutput {
+                channel: track,
+                output: group
+            }
+        ),
+        Err(EditError::RoutingCycle)
+    );
+    let device = insert(&mut session, key, BuiltInEffect::Compressor);
+    let listen_back = RoutingOp::SetSidechain {
+        channel: key,
+        device,
+        source: Some(track),
+    };
+    assert_eq!(
+        try_route(&mut session, listen_back),
+        Err(EditError::RoutingCycle)
+    );
+    assert!(session.can_route(other, group));
+    unfreeze(&mut session, &[track]).unwrap();
+}
+
+#[test]
+fn hidden_midi_follows_the_tempo_and_limits_it() {
+    let (mut session, [_, keys]) = band();
+    let before = session.song_snapshot();
+    freeze(&mut session, &[keys]);
+    let print = on(&session, keys)[0];
+    let time = session.clip(print).unwrap().time_range();
+    session.execute(Command::SetTempo(60)).unwrap();
+    assert_eq!(session.clip(print).unwrap().time_range(), time);
+    unfreeze(&mut session, &[keys]).unwrap();
+    for id in on(&session, keys) {
+        let clip = session.clip(id).unwrap();
+        let old = &before.clips()[before.clips().iter().position(|c| c.id() == id).unwrap()];
+        assert_eq!(clip.pulse_range(), old.pulse_range());
+        assert_eq!(
+            clip.time_range().unwrap().end.ticks(),
+            2 * old.time_range().unwrap().end.ticks()
+        );
+    }
+    for _ in 0..3 {
+        session.execute(Command::Undo).unwrap();
+    }
+    assert_same(&before, &session);
+
+    let mut session = Session::empty();
+    let far = 600_000_000_000_000;
+    let clip = MidiClipInput::new("Far", far, 960, vec![], vec![]);
+    let add = MidiEdit::new(
+        &session,
+        vec![MidiOp::AddTrack {
+            name: "Far".into(),
+            clips: vec![clip],
+        }],
+    );
+    session.execute(Command::Midi(add)).unwrap();
+    assert!(session.execute(Command::SetTempo(1)).is_err());
+    let keys = session.channels()[0].id();
+    freeze(&mut session, &[keys]);
+    assert!(session.execute(Command::SetTempo(1)).is_err());
+}
+
+#[test]
+fn takes_shared_between_tracks_refuse_a_freeze() {
+    let (mut session, [audio, _]) = band();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let other = session
+        .channels()
+        .iter()
+        .rfind(|row| row.is_audio_track())
+        .unwrap()
+        .id();
+    let clip = on(&session, audio)[0];
+    edit(
+        &mut session,
+        Operation::Move {
+            selection: Selection::Clips(vec![clip]),
+            at: at(2),
+            track: other,
+        },
+    );
+    assert!(session.clip(clip).unwrap().take_id().is_some());
+    for track in [audio, other] {
+        assert_eq!(
+            print(&session, PrintKind::Freeze, &[track]).unwrap_err(),
+            EditError::SharedTakes(track)
+        );
+    }
+}
+
+#[test]
+fn a_missing_original_must_be_located_before_unfreezing_but_a_missing_print_need_not() {
+    let (mut session, [audio, _]) = band();
+    freeze(&mut session, &[audio]);
+    let print = session.media_for_playback().last().unwrap().id();
+    let offline = |session: &mut Session, id| {
+        let media = Arc::make_mut(&mut session.media);
+        media.iter_mut().find(|row| row.id == id).unwrap().offline = true;
+    };
+    offline(&mut session, print);
+    assert!(PrintEdit::unfreeze(&session, &[audio]).is_ok());
+    let original = session.media_sources()[0].id();
+    offline(&mut session, original);
+    assert_eq!(
+        unfreeze(&mut session, &[audio]),
+        Err(EditError::OfflineOriginal(audio))
+    );
+}
+
+#[test]
+fn a_bounce_replaces_its_track_in_the_mix() {
+    let (mut session, ids) = tracks(3);
+    let [track, listener, soloed] = ids[..] else {
+        unreachable!()
+    };
+    let device = listen(&mut session, listener, track);
+    let unit = BuiltInEffect::Delay.unit();
+    route(
+        &mut session,
+        RoutingOp::AddReturn {
+            source: Some(track),
+            unit,
+        },
+    );
+    let fx = session.channels()[3].id();
+    route(
+        &mut session,
+        RoutingOp::SendMode {
+            source: track,
+            target: fx,
+            enabled: true,
+            pre_fader: true,
+            pan_locked: false,
+        },
+    );
+    route(
+        &mut session,
+        RoutingOp::AddGroup {
+            name: "Bus".into(),
+            members: vec![track],
+        },
+    );
+    let group = session.channel(track).unwrap().output();
+    for (param, value) in [
+        (Param::Gain(track), -6.),
+        (Param::Pan(track), 30.),
+        (Param::Send(track, fx), -12.),
+        (Param::SendPan(track, fx), 20.),
+    ] {
+        session.execute(Command::Set(param, value)).unwrap();
+    }
+    session.execute(Command::Solo(track)).unwrap();
+    session.execute(Command::Solo(soloed)).unwrap();
+    let before = session.song_snapshot();
+    let bounce = print(&session, PrintKind::BounceTracks, &[track]).unwrap();
+    session.execute(bounce).unwrap();
+    let copy = &session.channels()[1];
+    assert_eq!((copy.name(), copy.output()), ("0 (Bounce)", group));
+    assert!(copy.inserts().is_empty());
+    let copy = copy.id();
+    assert!(session.solo(copy) && session.solo(soloed) && !session.solo(track));
+    assert!(session.muted(track) && session.silenced(track) && !session.silenced(copy));
+    session.execute(Command::ClearSolo).unwrap();
+    assert!(session.silenced(track) && !session.silenced(copy));
+    for (param, value) in [
+        (Param::Gain(copy), -6.),
+        (Param::Pan(copy), 30.),
+        (Param::Send(copy, fx), -12.),
+        (Param::SendPan(copy, fx), 20.),
+    ] {
+        assert_eq!(session.value(param), Some(value));
+    }
+    assert_eq!(session.send_mode(copy, fx), session.send_mode(track, fx));
+    let heard = session.plugin_state(device).unwrap().sidechain();
+    assert_eq!(heard, Some(copy));
+    session.execute(Command::Undo).unwrap();
+    session.execute(Command::Undo).unwrap();
+    assert_same(&before, &session);
+
+    // Its key would come back from the freeze pointing at a silent track.
+    freeze(&mut session, &[listener]);
+    assert_eq!(
+        print(&session, PrintKind::BounceTracks, &[track]).unwrap_err(),
+        EditError::PrintDependency(listener)
+    );
+    // A frozen track itself bounces as the audio it plays.
+    let bounce = print(&session, PrintKind::BounceTracks, &[listener]).unwrap();
+    session.execute(bounce).unwrap();
+    assert!(session.is_frozen(listener) && session.muted(listener));
+}
+
+#[test]
+fn a_bounced_original_stays_silent_in_a_muted_group() {
+    let (mut session, ids) = tracks(2);
+    route(
+        &mut session,
+        RoutingOp::AddGroup {
+            name: "Bus".into(),
+            members: ids.clone(),
+        },
+    );
+    let group = session.channels()[2].id();
+    session.execute(Command::Mute(group)).unwrap();
+    session.execute(Command::Mute(ids[0])).unwrap();
+    session.execute(Command::SoloSafe(ids[0])).unwrap();
+    assert!(!session.silenced(ids[0]));
+    let bounce = print(&session, PrintKind::BounceTracks, &ids[..1]).unwrap();
+    session.execute(bounce).unwrap();
+    let copy = session.channels()[1].id();
+    assert!(session.silenced(ids[0]) && !session.silenced(copy));
+    session.execute(Command::Solo(ids[1])).unwrap();
+    assert!(session.silenced(ids[0]) && !session.silenced(copy));
 }

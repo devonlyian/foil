@@ -304,7 +304,7 @@ pub(crate) fn output_groups(
     std::iter::successors(next(id), move |&group| next(group))
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Clip {
     pub(crate) id: ClipId,
@@ -333,7 +333,7 @@ pub(crate) enum ClipSpan {
     },
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Material {
     Audio(Vec<(f32, f32)>),
     DemoMidi(Vec<Note>),
@@ -341,7 +341,7 @@ pub enum Material {
     Wav(MediaId),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Note {
     pub pitch: u8,
@@ -597,6 +597,8 @@ struct Mix {
     eq: BTreeMap<ChangeId, Automation>,
     units: BTreeMap<Uuid, PluginState>,
     send_modes: BTreeMap<(ChannelId, ChannelId), SendMode>,
+    /// The original of each track that plays printed audio instead. Nothing here plays.
+    frozen: BTreeMap<ChannelId, Arc<print::FrozenSource>>,
 }
 
 impl Mix {
@@ -790,9 +792,10 @@ impl Session {
             .map(|ix| &self.media[ix])
     }
 
-    /// Media referenced by active clips or original lanes, in ID order.
+    /// Media referenced by active clips, original lanes or frozen tracks, in ID order.
     pub fn media_in_use(&self) -> impl Iterator<Item = &MediaSource> + Clone {
-        self.referenced_media(self.takes.iter().map(Take::media))
+        let takes = self.takes.iter().map(Take::media);
+        self.referenced_media(takes.chain(self.mix.frozen_media()))
     }
 
     /// Media referenced by active clips, in ID order. Take lanes do not play.
@@ -1021,6 +1024,8 @@ pub struct MediaSource {
     id: MediaId,
     fingerprint: Arc<SourceInfo>,
     offline: bool,
+    /// Foil wrote it for a freeze or bounce, so the project has to keep a copy.
+    rendered: bool,
 }
 
 pub(crate) struct RecordingRebases<'a>(HashMap<MediaId, HashMap<&'a SourceInfo, Arc<SourceInfo>>>);
@@ -1052,6 +1057,11 @@ impl MediaSource {
 
     pub const fn is_offline(&self) -> bool {
         self.offline
+    }
+
+    /// Whether Foil rendered this file for a freeze or bounce.
+    pub const fn is_rendered(&self) -> bool {
+        self.rendered
     }
 }
 
@@ -1164,6 +1174,8 @@ pub enum Command {
     Comp(CompSelection),
     EditClips(ClipEdit),
     RelinkMedia(MediaRelink),
+    /// Freezes, unfreezes or bounces as one edit.
+    Print(Box<print::PrintEdit>),
     Undo,
     Redo,
 }
@@ -1288,6 +1300,20 @@ pub enum EditError {
         "This track mixes mono and stereo clips. Select clips with the same number of channels, or put them on separate tracks."
     )]
     MixedPrintChannels(ChannelId),
+    #[error("The song changed. Render again.")]
+    StalePrint,
+    #[error("This track is frozen. Unfreeze it to change its instrument, inserts or takes.")]
+    FrozenTrack(ChannelId),
+    #[error("The original of a frozen track needs this channel. Unfreeze that track first.")]
+    PrintDependency(ChannelId),
+    #[error(
+        "Clips on different tracks share the takes of this track. Keep the clips of a take on its own track before freezing."
+    )]
+    SharedTakes(ChannelId),
+    #[error(
+        "The original audio of this track is missing. Locate it from the Project menu before unfreezing."
+    )]
+    OfflineOriginal(ChannelId),
     #[error("The project has exhausted its edit identifiers")]
     Exhausted,
 }
@@ -1719,6 +1745,7 @@ impl Session {
                 };
                 Edit::Relink(Arc::new(delta))
             }
+            Print(edit) => Edit::Print(self.prepare_print(*edit)?),
             Undo | Redo => {
                 let revision = self.revision.checked_add(1).ok_or(EditError::Exhausted)?;
                 let forward = matches!(command, Redo);
@@ -1969,6 +1996,10 @@ impl Session {
             }
             Edit::Routing(delta) => self.write_routing(delta, forward),
             Edit::Restore(delta) => {
+                self.install_song(delta.song(forward));
+                self.structure_revision += 1;
+            }
+            Edit::Print(delta) => {
                 self.install_song(delta.song(forward));
                 self.structure_revision += 1;
             }

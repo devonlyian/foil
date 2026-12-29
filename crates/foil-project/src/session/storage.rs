@@ -17,6 +17,7 @@ use super::automation::{
 };
 use super::effects::BuiltInEffect;
 use super::midi::{MidiCc, MidiNote, MidiTake, MidiTakeClip};
+use super::print::{FirstPrint, FrozenSource};
 use super::references::{MAX_REFERENCES, Reference, ReferenceId};
 use super::routing::{AuKey, PluginKey, Vst3Class};
 use super::versions::{Counters, SongSnapshot, VersionBook};
@@ -27,10 +28,11 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 22;
+const FORMAT_VERSION: u32 = 23;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
+const RENDERS_DIR: &str = "renders";
 
 mod fx;
 mod versions;
@@ -296,6 +298,9 @@ struct MediaEntry {
     channels: u16,
     frames: u64,
     sample_format: SampleFormatEntry,
+    // Left out when false, so that the digests of older media stay valid.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rendered: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -373,6 +378,41 @@ struct TrackEntry {
         skip_serializing_if = "Option::is_none"
     )]
     output: Option<Uuid>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    frozen: Option<FrozenEntry>,
+}
+
+/// The original of a frozen track is a track of its own, after all others, with a neutral mix.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FrozenEntry {
+    source: u64,
+    clip: u64,
+    media: u64,
+    start_ticks: u64,
+    end_ticks: u64,
+    name: String,
+}
+
+impl FrozenEntry {
+    fn capture(frozen: &FrozenSource) -> Self {
+        let (ChannelId::Track(source), ClipId::Project(clip)) = (frozen.archive, frozen.print.clip)
+        else {
+            unreachable!("project track and clip IDs");
+        };
+        Self {
+            source,
+            clip,
+            media: frozen.print.media.get(),
+            start_ticks: frozen.print.time.start.ticks(),
+            end_ticks: frozen.print.time.end.ticks(),
+            name: frozen.print.name.as_ref().to_owned(),
+        }
+    }
 }
 
 /// The stored form of an output. Only a group is written, so older records stay unchanged.
@@ -399,6 +439,16 @@ impl TrackEntry {
     // An instrument is never built in, so only the curve shape that came with them can appear.
     fn has_built_in(&self) -> bool {
         self.device_automation.iter().any(|curve| curve.logarithmic)
+    }
+
+    /// Whether nothing but the content of the track was stored, as for the original of a frozen one.
+    fn has_neutral_mix(&self) -> bool {
+        self.gain_db == 0.
+            && self.pan == 0.
+            && !(self.muted || self.solo || self.open_in_muted_group || self.solo_safe)
+            && !self.has_automation()
+            && self.output.is_none()
+            && self.frozen.is_none()
     }
 
     fn has_automation(&self) -> bool {
@@ -1041,11 +1091,38 @@ impl Session {
 
 impl SongSnapshot {
     fn wire(&self) -> Result<ProjectWire, StorageError> {
-        let value = |param| self.value(param).expect("stored mixer parameter");
         let media = self
             .media_in_use()
             .map(MediaEntry::capture)
             .collect::<Result<_, _>>()?;
+        if self.frozen().is_empty() {
+            self.wire_with(media, &BTreeMap::new())
+        } else {
+            self.with_archives().wire_with(media, self.frozen())
+        }
+    }
+
+    /// The same song with the original of every frozen track on a track of its own.
+    fn with_archives(&self) -> Self {
+        let mut session = self.open();
+        Arc::make_mut(&mut session.mix).frozen.clear();
+        for (&owner, frozen) in self.frozen() {
+            let name = session.channel(owner).map(Channel::shared_name);
+            let channel = Channel::plain(frozen.archive, name.unwrap_or_default());
+            session.init_track_values(&channel);
+            let end = session.source_count();
+            Arc::make_mut(&mut session.channels).insert(end, channel);
+            session.attach_content(frozen.archive, frozen.content.clone());
+        }
+        session.song_snapshot()
+    }
+
+    fn wire_with(
+        &self,
+        media: Vec<MediaEntry>,
+        frozen: &BTreeMap<ChannelId, Arc<FrozenSource>>,
+    ) -> Result<ProjectWire, StorageError> {
+        let value = |param| self.value(param).expect("stored mixer parameter");
         let tracks = self
             .channels()
             .iter()
@@ -1069,6 +1146,9 @@ impl SongSnapshot {
                     pan_automation: self.envelope(pan).map(EnvelopeEntry::capture),
                     device_automation: DeviceEnvelopeEntry::capture(self, channel),
                     output: stored_output(channel),
+                    frozen: frozen
+                        .get(&channel.id())
+                        .map(|frozen| FrozenEntry::capture(frozen)),
                 })
             })
             .collect();
@@ -1218,7 +1298,8 @@ impl ProjectWire {
         if file.tempo_bpm == 0 {
             return Err(StorageError::Invalid("tempo must be positive"));
         }
-        if file.tracks.len() > MAX_SOURCE_TRACKS {
+        let frozen = file.take_frozen()?;
+        if file.tracks.len() - frozen.len() > MAX_SOURCE_TRACKS {
             return Err(StorageError::Invalid("too many tracks"));
         }
         file.clips.sort_unstable_by_key(|clip| clip.id);
@@ -1260,6 +1341,7 @@ impl ProjectWire {
             !SUPPORTED_SAMPLE_RATES_HZ.contains(&entry.sample_rate_hz)
                 || !matches!(entry.channels, 1 | 2)
                 || entry.frames == 0
+                || entry.rendered && entry.sample_format != SampleFormatEntry::Float32
         }) {
             return Err(StorageError::Invalid("invalid media entry"));
         }
@@ -1505,16 +1587,18 @@ impl ProjectWire {
             .map(|(entry, source)| {
                 let source = source.filter(|source| {
                     entry.matches_geometry(source)
-                        && (!recorded_media.contains(&entry.id)
+                        && (!(entry.rendered || recorded_media.contains(&entry.id))
                             || source.format() == PcmFormat::F32)
                 });
                 let offline = source.is_none();
+                let rendered = entry.rendered;
                 MediaSource {
                     id: MediaId(entry.id),
                     fingerprint: Arc::new(
                         source.unwrap_or_else(|| entry.offline_source(project_dir)),
                     ),
                     offline,
+                    rendered,
                 }
             })
             .collect();
@@ -1539,8 +1623,98 @@ impl ProjectWire {
         let approvals = file.approvals.unwrap_or_default();
         super::proposal::validate_approval_records(&approvals, Counters::read(&session))?;
         session.approvals = Arc::new(approvals.into_iter().map(Arc::new).collect());
+        session.set_originals_aside(frozen)?;
         session.saved = session.mix.clone();
         Ok(session)
+    }
+
+    /// Takes the links to the originals of frozen tracks out and checks what they link.
+    fn take_frozen(&mut self) -> Result<Vec<(ChannelId, FrozenEntry)>, StorageError> {
+        let links: Vec<_> = self
+            .tracks
+            .iter_mut()
+            .filter_map(|track| Some((ChannelId::Track(track.id), track.frozen.take()?)))
+            .collect();
+        let mut archives = HashSet::new();
+        let valid = links.iter().all(|(owner, entry)| {
+            let archive = ChannelId::Track(entry.source);
+            // The links are out, so a frozen archive shows as an owner.
+            links.iter().all(|(owner, _)| *owner != archive)
+                && *owner != archive
+                && archives.insert(entry.source)
+                && self
+                    .tracks
+                    .iter()
+                    .any(|track| track.id == entry.source && track.has_neutral_mix())
+        });
+        if !valid || self.tracks.len() > 2 * MAX_SOURCE_TRACKS {
+            return Err(INVALID_FROZEN);
+        }
+        Ok(links)
+    }
+}
+
+const INVALID_FROZEN: StorageError = StorageError::Invalid("invalid frozen track");
+
+impl Session {
+    /// The reverse of [`SongSnapshot::with_archives`].
+    fn set_originals_aside(
+        &mut self,
+        frozen: Vec<(ChannelId, FrozenEntry)>,
+    ) -> Result<(), StorageError> {
+        if frozen.is_empty() {
+            return Ok(());
+        }
+        for (owner, entry) in frozen {
+            let archive = ChannelId::Track(entry.source);
+            let routed = self
+                .channel(archive)
+                .is_none_or(|channel| !channel.sends.is_empty())
+                || self
+                    .mix
+                    .units
+                    .values()
+                    .any(|unit| unit.sidechain() == Some(archive));
+            let print = FirstPrint {
+                clip: ClipId::Project(entry.clip),
+                media: MediaId(entry.media),
+                time: Time::from_ticks(entry.start_ticks)..Time::from_ticks(entry.end_ticks),
+                name: Arc::from(entry.name),
+            };
+            let fits = entry
+                .end_ticks
+                .checked_sub(entry.start_ticks)
+                .filter(|&ticks| ticks > 0)
+                .zip(self.media(print.media).filter(|media| media.rendered))
+                .is_some_and(|(ticks, media)| {
+                    let length = media.fingerprint().duration();
+                    length.is_ok_and(|length| ticks <= length.ticks())
+                });
+            if routed || !fits || entry.clip >= self.next_clip {
+                return Err(INVALID_FROZEN);
+            }
+            let mut content = self.detach_content(archive);
+            content.belong_to(owner);
+            Arc::make_mut(&mut self.channels).retain(|channel| channel.id != archive);
+            self.remove_track_values(archive);
+            let frozen = Arc::new(FrozenSource {
+                archive,
+                print,
+                content,
+            });
+            Arc::make_mut(&mut self.mix).frozen.insert(owner, frozen);
+        }
+        if self.frozen_fault().is_some() {
+            return Err(INVALID_FROZEN);
+        }
+        self.end_time = self
+            .clips
+            .iter()
+            .filter_map(|clip| clip.time_range())
+            .map(|time| time.end)
+            .max()
+            .unwrap_or(Time::ZERO);
+        Ok(())
     }
 }
 
@@ -1751,6 +1925,18 @@ impl ProjectWire {
         {
             return Err(StorageError::Invalid("legacy project contains mastering"));
         }
+        if self.format_version < 23
+            && (self.tracks.iter().any(|track| track.frozen.is_some())
+                || self.media.iter().any(|media| media.rendered)
+                || self
+                    .versions
+                    .as_ref()
+                    .is_some_and(VersionWire::has_rendered_audio))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains rendered audio",
+            ));
+        }
         if self.format_version == 1 {
             if self.takes.is_some()
                 || self.next_take_id.is_some()
@@ -1863,6 +2049,7 @@ impl MediaEntry {
             channels: source.channels(),
             frames: source.total_frames(),
             sample_format: source.format().into(),
+            rendered: media.is_rendered(),
         })
     }
 
@@ -1982,10 +2169,11 @@ pub fn read_project(path: &Path) -> Result<ProjectFile, StorageError> {
 pub fn save_project(file: ProjectFile, target: SaveTarget) -> Result<PathBuf, StorageError> {
     let file = file.into_publish_wire()?;
     if file.recorded_media_ids().next().is_some()
+        || file.media.iter().any(|entry| entry.rendered)
         || file
             .versions
             .as_ref()
-            .is_some_and(VersionWire::has_recordings)
+            .is_some_and(|versions| versions.has_recordings() || versions.has_rendered_audio())
     {
         return Err(StorageError::RecordingsRequireVerification);
     }
@@ -1998,7 +2186,8 @@ pub fn save_project(file: ProjectFile, target: SaveTarget) -> Result<PathBuf, St
 pub type MediaRelocation = (MediaId, SourceInfo, SourceInfo);
 pub type SavedProject = (PathBuf, Vec<MediaRelocation>);
 
-/// Verifies recorded media across the whole document and carries collected media into Save As.
+/// Verifies recorded and rendered media across the whole document and carries collected media into
+/// Save As.
 /// Each relocation identifies the exact old fingerprint, not only the media ID.
 pub fn save_with_recordings(
     file: ProjectFile,
@@ -2030,12 +2219,16 @@ pub fn save_with_recordings(
         let mut seen = HashSet::new();
         let mut prepare_media = |entry: &mut MediaEntry| {
             let source = entry.publish_source(home.as_deref());
-            let recorded = recordings.contains(source.as_ref());
+            let managed = if recordings.contains(source.as_ref()) {
+                Some(CopyKind::Recorded)
+            } else {
+                entry.rendered.then_some(CopyKind::Rendered)
+            };
             let collected = as_new
                 && home
                     .as_ref()
                     .is_some_and(|home| is_collected(home, &source));
-            if !recorded && !collected {
+            if managed.is_none() && !collected {
                 return Ok(());
             }
             let recorded_or_collected = |path: &Path| {
@@ -2046,7 +2239,9 @@ pub fn save_with_recordings(
             };
             let canonical = match source.canonicalize() {
                 Ok(canonical) => canonical,
-                Err(error) if !recorded && error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) if managed.is_none() && error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(());
+                }
                 Err(error) => {
                     return Err(io::Error::new(
                         error.kind(),
@@ -2067,7 +2262,10 @@ pub fn save_with_recordings(
                     let after = if canonical.starts_with(&media_dir) {
                         verified_media(entry, &canonical, &mut probe)?
                     } else {
-                        copies.copy(entry, &canonical, &media_dir, recorded, &mut probe)?
+                        {
+                            let kind = managed.unwrap_or(CopyKind::Collected);
+                            copies.copy(entry, &canonical, &media_dir, kind, &mut probe)?
+                        }
                     };
                     slot.insert((modified, after))
                 }
@@ -2114,9 +2312,11 @@ pub fn save_with_recordings(
             versions.apply_media(prepare_media)?;
         }
         if !copies.files.is_empty() {
-            let recordings_dir = media_dir.join(RECORDINGS_DIR);
-            if recordings_dir.is_dir() {
-                sync_directory(&recordings_dir)?;
+            for folder in [RECORDINGS_DIR, RENDERS_DIR] {
+                let folder = media_dir.join(folder);
+                if folder.is_dir() {
+                    sync_directory(&folder)?;
+                }
             }
             sync_directory(&media_dir)?;
             sync_directory(dir)?;
@@ -2444,6 +2644,24 @@ pub fn is_collected(project_dir: &Path, media: &Path) -> bool {
     media.starts_with(project_dir.join(MEDIA_DIR))
 }
 
+/// Why a project keeps its own copy of a file, which decides the folder.
+#[derive(Clone, Copy)]
+enum CopyKind {
+    Recorded,
+    Rendered,
+    Collected,
+}
+
+impl CopyKind {
+    const fn folder(self) -> Option<&'static str> {
+        match self {
+            Self::Recorded => Some(RECORDINGS_DIR),
+            Self::Rendered => Some(RENDERS_DIR),
+            Self::Collected => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct RecordingCopies {
     files: Vec<PathBuf>,
@@ -2457,7 +2675,7 @@ impl RecordingCopies {
         entry: &MediaEntry,
         source: &Path,
         media_dir: &Path,
-        recorded: bool,
+        kind: CopyKind,
         probe: &mut impl FnMut(&Path) -> Result<SourceInfo, StorageError>,
     ) -> Result<SourceInfo, StorageError> {
         static NOT_CANCELED: AtomicBool = AtomicBool::new(false);
@@ -2469,16 +2687,13 @@ impl RecordingCopies {
             return Err(StorageError::RecordingChanged(source.to_owned()));
         }
         entry.validate_relocation(source, modified)?;
-        let dir = if recorded {
-            media_dir.join(RECORDINGS_DIR)
-        } else {
-            media_dir.to_owned()
-        };
+        let folder = kind.folder();
+        let dir = folder.map_or_else(|| media_dir.to_owned(), |folder| media_dir.join(folder));
         if self.buffer.is_empty() {
             self.buffer.resize(COPY_BUFFER_BYTES, 0);
         }
         self.create_directory(media_dir)?;
-        if recorded {
+        if folder.is_some() {
             self.create_directory(&dir)?;
         }
         let (stage, mut output) = create_stage(&dir.join("recording.wav"))?;

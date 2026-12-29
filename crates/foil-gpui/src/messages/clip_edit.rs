@@ -193,6 +193,21 @@ catalog! { "clip_edit":
     pub(crate) const MIXED_PRINT_CHANNELS =
         "This track mixes mono and stereo clips. Select clips with the same number of channels, or put them on separate tracks.",
         "이 트랙에는 모노와 스테레오 클립이 섞여 있습니다. 채널 수가 같은 클립만 선택하거나 트랙을 나누세요.";
+    pub(crate) const STALE_PRINT =
+        "The song changed. Render again.",
+        "곡이 바뀌었습니다. 다시 렌더하세요.";
+    pub(crate) const FROZEN_TRACK =
+        "This track is frozen. Unfreeze it to change its instrument, inserts or takes.",
+        "프리즈된 트랙입니다. 악기, 인서트, 테이크를 바꾸려면 프리즈를 해제하세요.";
+    pub(crate) const PRINT_DEPENDENCY =
+        "The original of a frozen track needs this channel. Unfreeze that track first.",
+        "프리즈된 트랙의 원본에 이 채널이 필요합니다. 그 트랙의 프리즈를 먼저 해제하세요.";
+    pub(crate) const SHARED_TAKES =
+        "Clips on different tracks share the takes of this track. Keep the clips of a take on its own track before freezing.",
+        "이 트랙의 테이크를 다른 트랙의 클립도 쓰고 있습니다. 테이크의 클립을 원래 트랙으로 모은 뒤 프리즈하세요.";
+    pub(crate) const OFFLINE_ORIGINAL =
+        "The original audio of this track is missing. Locate it from the Project menu before unfreezing.",
+        "이 트랙의 원본 오디오를 찾을 수 없습니다. 프로젝트 메뉴에서 파일 위치를 지정한 뒤 프리즈를 해제하세요.";
     pub(crate) const MASTERING_LIMITER =
         "The limiter at the end of mastering cannot be moved, removed or bypassed.",
         "마스터링 마지막의 리미터는 옮기거나 제거하거나 바이패스할 수 없습니다.";
@@ -366,6 +381,11 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         EditError::InvalidSidechain => INVALID_SIDECHAIN,
         EditError::MasteringLimiter => MASTERING_LIMITER,
         EditError::MixedPrintChannels(_) => MIXED_PRINT_CHANNELS,
+        EditError::StalePrint => STALE_PRINT,
+        EditError::FrozenTrack(_) => FROZEN_TRACK,
+        EditError::PrintDependency(_) => PRINT_DEPENDENCY,
+        EditError::SharedTakes(_) => SHARED_TAKES,
+        EditError::OfflineOriginal(_) => OFFLINE_ORIGINAL,
         EditError::CrossfadeLimit { maximum } => {
             return sentence!(
                 locale,

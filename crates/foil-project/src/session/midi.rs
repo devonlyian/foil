@@ -661,7 +661,20 @@ fn tempo(session: &Session, bpm: u16) -> Result<TempoMap, EditError> {
                 .map_err(|_| EditError::InvalidMidi)?;
         }
     }
+    session.mix.check_frozen_tempo(tempo)?;
     Ok(tempo)
+}
+
+/// The notes and controllers of a MIDI clip.
+pub(super) fn event_ids(clip: &Clip) -> impl Iterator<Item = EventId> + '_ {
+    let phrase = match &clip.material {
+        Material::Midi(phrase) => Some(phrase),
+        _ => None,
+    };
+    phrase.into_iter().flat_map(|phrase| {
+        let notes = phrase.notes().iter().map(|note| note.id);
+        notes.chain(phrase.cc().iter().map(|point| point.id))
+    })
 }
 
 impl Session {
@@ -732,6 +745,11 @@ impl Session {
                     for clip in clips {
                         prepared.add_clip(track, clip)?;
                     }
+                }
+                MidiOp::AddClip { track, .. } | MidiOp::Record { track, .. }
+                    if self.is_frozen(*track) =>
+                {
+                    return Err(EditError::FrozenTrack(*track));
                 }
                 MidiOp::AddClip { track, clip } => {
                     if !self.channel(*track).is_some_and(Channel::is_instrument) {
@@ -877,7 +895,14 @@ impl Session {
                 }
             }
         }
-        self.tempo = tempo;
+        if self.tempo != tempo {
+            self.tempo = tempo;
+            if !self.mix.frozen.is_empty() {
+                Arc::make_mut(&mut self.mix)
+                    .retime_frozen(tempo)
+                    .expect("a tempo that was checked for frozen tracks");
+            }
+        }
         self.end_time = end;
     }
 }

@@ -8,6 +8,7 @@ use foil_project::{
     session::{
         Channel, ChannelId, ClipId, DeviceId, Param, Session,
         editing::ClipAction,
+        print::PrintAction,
         routing::{RoutingAction, RoutingDelta},
         versions::{
             Checkpoint, PassageError, RestoreScope, RestoreSource, VersionError, VersionReason,
@@ -145,6 +146,10 @@ catalog! { "history":
     const RESTORE_SOURCE = "Restore {label}", "{label} 복원";
     const RESTORE_CHANGES_ONE = "Restore 1 change from {label}", "{label}에서 변경 1개 복원";
     const RESTORE_CHANGES_MANY = "Restore {count} changes from {label}", "{label}에서 변경 {count}개 복원";
+    const FREEZE = "Freeze", "프리즈";
+    const UNFREEZE = "Unfreeze", "프리즈 해제";
+    const BOUNCE_TRACKS = "Bounce to new track", "새 트랙으로 바운스";
+    const PRINT_TRACKS = "{action} · {count} tracks", "{action} · 트랙 {count}개";
     const BRING_BARS = "Bring bars from {label}", "{label}에서 마디 가져오기";
     const TEMPO_EDIT = "Tempo · {before} → {after} BPM", "템포 · {before} → {after} BPM";
     const ADD_INSTRUMENT_TRACK = "Add instrument track · {track}", "악기 트랙 추가 · {track}";
@@ -587,6 +592,21 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 }
                 RestoreScope::Passage => sentence!(locale, BRING_BARS, label),
                 RestoreScope::Merge => sentence!(locale, MERGE_NAMED, name = label),
+            }
+        }
+        Edit::Print(delta) => {
+            let action = match delta.action() {
+                PrintAction::Freeze => FREEZE,
+                PrintAction::Unfreeze => UNFREEZE,
+                PrintAction::BounceTracks => BOUNCE_TRACKS,
+            }
+            .in_locale(locale);
+            match delta.tracks() {
+                [track] => {
+                    let name = delta.channel(*track).map_or("—", Channel::name);
+                    format!("{action} · {name}")
+                }
+                tracks => sentence!(locale, PRINT_TRACKS, action, count = tracks.len()),
             }
         }
         Edit::Tempo(delta) => {

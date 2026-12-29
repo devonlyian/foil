@@ -14,6 +14,10 @@ use crate::{
         fixtures::{NEW_TRACK, add, at, source},
         media::{MediaRelink, RelinkAction},
         midi::{MidiChange, MidiClipInput, MidiOp, NoteInput},
+        print::{
+            PrintEdit,
+            tests::{band, freeze},
+        },
         routing::RoutingOp,
     },
 };
@@ -1059,4 +1063,205 @@ fn different_mastering_targets_are_one_conflict() {
     ready.choose(conflict, MergeChoice::Incoming).unwrap();
     apply(&mut session, merge(&ready));
     assert_eq!(session.value(Param::MasteringTarget), Some(-9.));
+}
+
+fn unfreeze(session: &mut Session, track: ChannelId) {
+    let edit = PrintEdit::unfreeze(session, &[track]).unwrap();
+    session.execute(Command::Print(Box::new(edit))).unwrap();
+}
+
+#[test]
+fn a_track_that_one_branch_prints_merges_without_a_question() {
+    let (mut session, [audio, keys]) = band();
+    let base = checkpoint(&mut session);
+    let original = session.song_snapshot();
+    let other = fork(&mut session, "Alternate");
+    edit(&mut session, other, |session| {
+        freeze(session, &[audio, keys])
+    });
+    set(&mut session, Param::Gain(keys), -4.);
+    let before = session.song_snapshot();
+    let ready = plan(&session, other);
+    assert_eq!(ready.conflicts().count(), 0);
+    apply(&mut session, merge(&ready));
+    assert!(session.is_frozen(audio) && session.is_frozen(keys));
+    assert_eq!(session.value(Param::Gain(keys)), Some(-4.));
+    reopen(ready.song());
+    unfreeze(&mut session, keys);
+    unfreeze(&mut session, audio);
+    let changes = keys_of(&original, &session.song_snapshot());
+    assert_eq!(
+        changes,
+        [Key::Channel(
+            keys,
+            ChannelProperty::Value(Param::Gain(keys))
+        )]
+    );
+    for _ in 0..3 {
+        session.execute(Command::Undo).unwrap();
+    }
+    assert!(before.matches(&session));
+
+    // The other way round, unfreezing arrives as a whole too.
+    apply(&mut session, VersionOp::Restore(base));
+    freeze(&mut session, &[keys]);
+    let other = fork(&mut session, "Thawed");
+    edit(&mut session, other, |session| unfreeze(session, keys));
+    let ready = plan(&session, other);
+    assert_eq!(ready.conflicts().count(), 0);
+    apply(&mut session, merge(&ready));
+    assert!(!session.is_frozen(keys));
+    assert_eq!(keys_of(&original, &session.song_snapshot()), []);
+}
+
+fn keys_of(before: &SongSnapshot, after: &SongSnapshot) -> Vec<Key> {
+    keys(before, after).into_iter().collect()
+}
+
+#[test]
+fn prints_on_both_sides_are_one_conflict_without_a_copy() {
+    for theirs_first in [true, false] {
+        let (mut session, [_, keys]) = band();
+        let clip = session
+            .clips()
+            .iter()
+            .find(|clip| clip.channel() == keys)
+            .unwrap()
+            .id();
+        let id = note_at(&session, clip, 0).id;
+        let other = fork(&mut session, "Alternate");
+        let louder = |session: &mut Session| {
+            let note = NoteInput::new(0, 60, 0, 960, 120);
+            patch(session, clip, vec![MidiChange::UpdateNote(id, note)]);
+        };
+        // Both freeze, or one edits what the other freezes.
+        edit(&mut session, other, |session| freeze(session, &[keys]));
+        if theirs_first {
+            louder(&mut session);
+        } else {
+            freeze(&mut session, &[keys]);
+        }
+        let mine = session.song_snapshot();
+        let mut ready = plan(&session, other);
+        let (ix, conflict) = only_conflict(&ready);
+        assert_eq!(conflict.both_blocked(), Some(RestoreReason::Frozen(keys)));
+        assert!(!conflict.accepts(MergeChoice::Both));
+        let mut current = ready.clone();
+        current.choose(ix, MergeChoice::Current).unwrap();
+        assert!(current.song().matches(&session));
+        ready.choose(ix, MergeChoice::Incoming).unwrap();
+        apply(&mut session, merge(&ready));
+        assert!(session.is_frozen(keys));
+        let theirs = session.versions().branch(other).unwrap().working().unwrap();
+        assert_eq!(keys_of(theirs, &session.song_snapshot()), []);
+        reopen(ready.song());
+        session.execute(Command::Undo).unwrap();
+        assert!(mine.matches(&session));
+    }
+}
+
+#[test]
+fn a_printed_track_restores_as_a_whole_and_its_edits_alone() {
+    let (mut session, [audio, keys]) = band();
+    let base = checkpoint(&mut session);
+    let source = session.song_snapshot();
+    freeze(&mut session, &[keys]);
+    let frozen = checkpoint(&mut session);
+    set(&mut session, Param::Gain(keys), -4.);
+    let restore = |session: &Session, from, rows: &[Key]| {
+        session.prepare_version(VersionOp::RestoreChanges(ChangeSelection::new(
+            session,
+            RestoreSource::Checkpoint(from),
+            rows.iter().copied().collect(),
+        )))
+    };
+    let rows = keys_of(&source, &session.song_snapshot());
+    let gain = Key::Channel(keys, ChannelProperty::Value(Param::Gain(keys)));
+    let whole: Vec<_> = rows.iter().copied().filter(|&row| row != gain).collect();
+    assert!(whole.contains(&Key::Channel(keys, ChannelProperty::Frozen)));
+    for &row in &whole {
+        let Err(VersionError::Blocked(issues)) = restore(&session, base, &[row]) else {
+            panic!("{row:?} came back alone");
+        };
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.reason == RestoreReason::Frozen(keys)),
+            "{row:?}: {issues:?}"
+        );
+    }
+    let ready = restore(&session, base, &whole).unwrap();
+    session.commit_version(ready).unwrap();
+    assert!(!session.is_frozen(keys));
+    assert_eq!(keys_of(&source, &session.song_snapshot()), [gain]);
+    session.execute(Command::Undo).unwrap();
+
+    // Within the same freeze, an edit of the printed clip returns on its own.
+    let print = session
+        .clips()
+        .iter()
+        .find(|clip| clip.channel() == keys)
+        .unwrap()
+        .id();
+    clip_edit(
+        &mut session,
+        Operation::Trim {
+            clip: print,
+            edge: Edge::End,
+            at: at(1),
+        },
+    );
+    set(&mut session, Param::ClipGain(print), -2.);
+    let level = Key::Clip(print, ClipProperty::Value(Param::ClipGain(print)));
+    let ready = restore(&session, frozen, &[level]).unwrap();
+    session.commit_version(ready).unwrap();
+    assert_eq!(session.value(Param::ClipGain(print)), Some(0.));
+    assert!(session.is_frozen(keys) && session.keeps_frozen_edits(keys));
+
+    // A tempo that only one version has moves the hidden parts, not what they are.
+    session.execute(Command::SetTempo(90)).unwrap();
+    let slow = session.song_snapshot();
+    let gone = keys_of(&slow, session.versions().checkpoint(frozen).unwrap().song());
+    assert!(!gone.contains(&Key::Channel(keys, ChannelProperty::Frozen)));
+    let ready = restore(&session, frozen, &[Key::Tempo]).unwrap();
+    session.commit_version(ready).unwrap();
+    unfreeze(&mut session, keys);
+    let parts = |song: &SongSnapshot| -> Vec<_> {
+        let clips = song.clips().iter().filter(|clip| clip.channel() == keys);
+        clips.map(|clip| clip.time_range()).collect()
+    };
+    assert_eq!(parts(&session.song_snapshot()), parts(&source));
+    assert!(!session.is_frozen(audio));
+}
+
+#[test]
+fn a_printed_track_that_one_version_lacks_comes_back_whole() {
+    let mut session = Session::empty();
+    let base = checkpoint(&mut session);
+    let clip = piano(&mut session, 0, vec![note(60, 0)], vec![]);
+    let track = session.clip(clip).unwrap().channel();
+    freeze(&mut session, &[track]);
+    let full = checkpoint(&mut session);
+    let song = session.song_snapshot();
+    apply(&mut session, VersionOp::Restore(base));
+    assert!(session.channel(track).is_none());
+    let rows = keys_of(&song, &session.song_snapshot());
+    let restore = |session: &Session, rows: Vec<Key>| {
+        session.prepare_version(VersionOp::RestoreChanges(ChangeSelection::new(
+            session,
+            RestoreSource::Checkpoint(full),
+            rows.into_iter().collect(),
+        )))
+    };
+    let presence = Key::Channel(track, ChannelProperty::Presence);
+    assert!(rows.contains(&presence));
+    assert!(matches!(
+        restore(&session, vec![presence]),
+        Err(VersionError::Blocked(_))
+    ));
+    let ready = restore(&session, rows).unwrap();
+    session.commit_version(ready).unwrap();
+    assert!(session.is_frozen(track));
+    unfreeze(&mut session, track);
+    assert_eq!(session.clips()[0].id(), clip);
 }

@@ -65,6 +65,8 @@ pub enum RestoreReason {
     Clip(ClipId),
     /// The clip would return without all of its notes and controllers.
     ClipContents(ClipId),
+    /// This track is frozen in one version only, or differently, so all it plays changes at once.
+    Frozen(ChannelId),
     /// Restoring only the placement or only the source would shift the audio in this clip.
     ClipAlignment(ClipId),
     TakeAlignment(TakeId),
@@ -133,6 +135,7 @@ pub(super) fn merge_rows(
     if merge.has(Key::Tempo) {
         merge.song.tempo = merge.source.tempo;
     }
+    merge.frozen();
     merge.channels();
     merge.takes();
     merge.clips();
@@ -249,6 +252,14 @@ impl Merge<'_> {
                     .flat_map(|device| self.curve_rows(id, device)),
             )
             .collect()
+    }
+
+    /// What a frozen track plays, and what its original did, only fit together as a whole.
+    fn frozen(&mut self) {
+        for id in refrozen([self.source, self.working]) {
+            let rows = content_rows([self.source, self.working], id, self.changed);
+            self.together(RestoreReason::Frozen(id), &rows);
+        }
     }
 
     fn channels(&mut self) {
@@ -391,6 +402,7 @@ impl Merge<'_> {
                         stage.on = old.on;
                     }
                 }
+                P::Frozen => copy(&source.mix.frozen, &mut mix.frozen, id),
             }
         }
         place_channels(&mut channels, &source.channels, &placed);
@@ -478,7 +490,8 @@ impl Merge<'_> {
                 );
             }
         }
-        if let Some(cycle) = routing::route_cycle(&channels, &mix.units) {
+        let (routed, units) = mix.routes(&channels);
+        if let Some(cycle) = routing::route_cycle(&routed, &units) {
             let rows = cycle.into_iter().flat_map(|edge| {
                 let (output, send, sidechain) = match edge.kind {
                     RouteKind::Output => (Some(Key::Channel(edge.from, P::Output)), None, None),
@@ -497,6 +510,7 @@ impl Merge<'_> {
             });
             self.blame(RestoreReason::RoutingCycle, rows);
         }
+        drop((routed, units));
         self.song.channels = Arc::new(channels);
         self.song.mix = Arc::new(mix);
     }
@@ -830,6 +844,7 @@ impl Merge<'_> {
                 _ => None,
             })
             .chain(self.song.takes.iter().map(Take::media))
+            .chain(self.song.mix.frozen_media())
             .filter(|media| !known.contains(media))
             .collect();
         if !used.is_empty() {
@@ -971,7 +986,45 @@ impl Merge<'_> {
             .unwrap_or(Time::ZERO);
     }
 
+    /// The original of every frozen track has to fit the merged song too.
+    fn check_frozen(&mut self) {
+        if self.song.mix.frozen.is_empty() {
+            return;
+        }
+        let tempo = self.song.tempo;
+        if self.song.mix.check_frozen_tempo(tempo).is_err()
+            || Arc::make_mut(&mut self.song.mix)
+                .retime_frozen(tempo)
+                .is_err()
+        {
+            let rows: Vec<_> = self
+                .song
+                .mix
+                .frozen
+                .keys()
+                .map(|&id| Key::Channel(id, ChannelProperty::Frozen))
+                .collect();
+            self.blame(
+                RestoreReason::TimeRange,
+                rows.into_iter().chain([Key::Tempo]),
+            );
+            return;
+        }
+        let song = SongSnapshot(Arc::new(self.song.clone()));
+        if let Some(id) = song.open().frozen_fault() {
+            let rows = content_rows([self.source, self.working], id, self.changed);
+            let open = rows.iter().any(|&key| self.open(key));
+            if open || rows.iter().any(|&key| self.has(key)) {
+                self.blame(RestoreReason::Frozen(id), rows);
+            } else {
+                // Something else took what the original needs.
+                self.refuse(RestoreReason::Frozen(id), |_| true);
+            }
+        }
+    }
+
     fn finish(mut self) -> Result<SongSnapshot, VersionError> {
+        self.check_frozen();
         let song = SongSnapshot(Arc::new(self.song.clone()));
         // Edge arithmetic assumes that every clip already fits its source and take.
         if self.issues.is_empty() {
@@ -1166,6 +1219,75 @@ fn content_shift(old: &Clip, new: &Clip) -> i128 {
     }
 }
 
+/// The tracks whose frozen originals differ, or exist in one version only.
+pub(super) fn refrozen(songs: [&Song; 2]) -> Vec<ChannelId> {
+    let [a, b] = songs.map(|song| &song.mix.frozen);
+    let owners: BTreeSet<_> = a.keys().chain(b.keys()).copied().collect();
+    owners
+        .into_iter()
+        .filter(|id| match (a.get(id), b.get(id)) {
+            (Some(a), Some(b)) => !b.same_original(a, songs[1].tempo),
+            _ => true,
+        })
+        .collect()
+}
+
+/// The changed rows about what a track plays and what processes it, on either side.
+pub(super) fn content_rows(songs: [&Song; 2], id: ChannelId, changed: &HashSet<Key>) -> Vec<Key> {
+    use ChannelProperty as P;
+
+    let on_track = |clip: &Arc<Clip>| clip.channel == id;
+    let clips: HashSet<_> = songs
+        .iter()
+        .flat_map(|song| song.clips.iter().filter(|clip| on_track(clip)))
+        .map(|clip| clip.id)
+        .collect();
+    let events: HashSet<_> = songs
+        .iter()
+        .flat_map(|song| song.clips.iter().filter(|clip| on_track(clip)))
+        .flat_map(|clip| midi::event_ids(clip))
+        .collect();
+    let takes: HashSet<_> = songs
+        .iter()
+        .flat_map(|song| {
+            let audio = song.takes.iter().map(|take| (take.id, take.track));
+            audio.chain(song.midi_takes.iter().map(|take| (take.id, take.track)))
+        })
+        .filter(|&(_, track)| track == id)
+        .map(|(take, _)| take)
+        .collect();
+    // A track that only one version has comes or goes with everything on it.
+    let alone = songs.map(|song| channel(song, id).is_some()) != [true; 2];
+    let mut rows: Vec<_> = changed
+        .iter()
+        .copied()
+        .filter(|key| match *key {
+            Key::Channel(channel, property) => {
+                channel == id
+                    && match property {
+                        P::Frozen
+                        | P::Instrument
+                        | P::Inserts
+                        | P::InsertOrder(_)
+                        | P::InsertBypass(_)
+                        | P::InsertState(_)
+                        | P::Sidechain(_)
+                        | P::Automation(Param::Plugin { .. }) => true,
+                        P::Presence => alone,
+                        _ => false,
+                    }
+            }
+            Key::Clip(clip, _) => clips.contains(&clip),
+            Key::Crossfade(left, right) => clips.contains(&left) || clips.contains(&right),
+            Key::Take(take, _) => takes.contains(&take),
+            Key::Note(event, _) | Key::Cc(event, _) => events.contains(&event),
+            Key::Tempo => false,
+        })
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
 /// The order of channel kinds in a project: tracks, groups, FX returns, then the master.
 const fn rank(id: ChannelId) -> u8 {
     match id {
@@ -1332,6 +1454,7 @@ fn copy_channel(from: &Mix, to: &mut Mix, channel: &Channel) {
     copy_flag(&from.open, &mut to.open, id);
     copy_flag(&from.solo, &mut to.solo, id);
     copy_flag(&from.safe_switched, &mut to.safe_switched, id);
+    copy(&from.frozen, &mut to.frozen, id);
     for device in channel
         .inserts
         .iter()

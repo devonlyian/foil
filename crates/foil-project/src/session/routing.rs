@@ -650,7 +650,7 @@ pub(super) fn next_id(channels: &[Channel], mix: &Mix) -> Uuid {
     loop {
         let id = Uuid::new_v4();
         if id != MASTERING_LIMITER
-            && !mix.units.contains_key(&id)
+            && !mix.knows_unit(id)
             && !channels.iter().any(
                 |row| matches!(row.id, ChannelId::Fx(used) | ChannelId::Group(used) if used == id),
             )
@@ -714,14 +714,10 @@ fn adjacency(
     next
 }
 
-/// Whether audio leaving `from` arrives at `to`.
-fn reaches(
-    channels: &[Channel],
-    units: &BTreeMap<Uuid, PluginState>,
-    from: ChannelId,
-    to: ChannelId,
-) -> bool {
-    let next = adjacency(channels, units);
+/// Whether audio leaving `from` arrives at `to`, now or once every frozen track plays its original.
+fn reaches(channels: &[Channel], mix: &Mix, from: ChannelId, to: ChannelId) -> bool {
+    let (channels, units) = mix.routes(channels);
+    let next = adjacency(&channels, &units);
     let mut seen = BTreeSet::new();
     let mut pending = vec![from];
     while let Some(id) = pending.pop() {
@@ -866,7 +862,7 @@ impl RoutingState {
         {
             return Err(EditError::InvalidSidechain);
         }
-        if reaches(&self.channels, &self.mix.units, holder, source) {
+        if reaches(&self.channels, &self.mix, holder, source) {
             return Err(EditError::RoutingCycle);
         }
         Ok(())
@@ -888,7 +884,15 @@ impl Session {
 
     /// Whether audio can be connected from `from` to `to` without feeding back into itself.
     pub fn can_route(&self, from: ChannelId, to: ChannelId) -> bool {
-        from != to && !reaches(&self.channels, &self.mix.units, to, from)
+        from != to && !reaches(&self.channels, &self.mix, to, from)
+    }
+
+    /// Refuses to remove a channel that the original of a frozen track listens to.
+    fn check_unheard(&self, channel: ChannelId) -> Result<(), EditError> {
+        match self.mix.frozen_listener(channel) {
+            Some(owner) => Err(EditError::PrintDependency(owner)),
+            None => Ok(()),
+        }
     }
 
     /// `id` has to be new: see [`next_id`].
@@ -903,6 +907,9 @@ impl Session {
             channels: Arc::clone(&self.channels),
             mix: Arc::clone(&self.mix),
         };
+        if self.is_frozen(channel) {
+            return Err(EditError::FrozenTrack(channel));
+        }
         let mut end = before.inserts(channel)?.len();
         // Nothing goes after the limiter that ends mastering.
         if channel == ChannelId::Mastering {
@@ -911,7 +918,7 @@ impl Session {
         if index > end {
             return Err(EditError::RoutingIndex);
         }
-        if id == MASTERING_LIMITER || self.mix.units.contains_key(&id) {
+        if id == MASTERING_LIMITER || self.mix.knows_unit(id) {
             return Err(EditError::RoutingDevice);
         }
         unit.validate()?;
@@ -1036,6 +1043,9 @@ impl Session {
                 }
                 (channel, Some(device), None)
             }
+            RoutingOp::SetInstrument { channel, .. } if self.is_frozen(channel) => {
+                return Err(EditError::FrozenTrack(channel));
+            }
             RoutingOp::SetInstrument { channel, unit } => {
                 let channel_ix = after.channel_index(channel)?;
                 let row = &self.channels[channel_ix];
@@ -1124,6 +1134,7 @@ impl Session {
                     return Err(EditError::RoutingChannel(channel));
                 }
                 let index = after.channel_index(channel)?;
+                self.check_unheard(channel)?;
                 let channels = Arc::make_mut(&mut after.channels);
                 let removed = channels.remove(index);
                 let mix = Arc::make_mut(&mut after.mix);
@@ -1234,6 +1245,7 @@ impl Session {
                     return Err(EditError::RoutingChannel(channel));
                 }
                 let index = after.channel_index(channel)?;
+                self.check_unheard(channel)?;
                 let channels = Arc::make_mut(&mut after.channels);
                 let removed = channels.remove(index);
                 for row in channels.iter_mut() {

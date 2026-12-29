@@ -5,7 +5,7 @@ use crate::{
     session::{
         Automation, ChangeId, Channel, ChannelId, DeviceId, EffectDelta, ImportDelta, Param,
         RecordDelta, RecordingRebases, editing::ClipDelta, media::RelinkDelta, midi::MidiDelta,
-        routing::RoutingDelta, versions::RestoreDelta,
+        print::PrintDelta, routing::RoutingDelta, versions::RestoreDelta,
     },
 };
 
@@ -75,6 +75,7 @@ pub enum Edit {
     Restore(Arc<RestoreDelta>),
     Routing(Arc<RoutingDelta>),
     Effect(Arc<EffectDelta>),
+    Print(Arc<PrintDelta>),
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +136,7 @@ impl History {
                 }
                 Edit::Relink(delta) => RelinkDelta::rebase_recordings(delta, changes),
                 Edit::Restore(delta) => RestoreDelta::rebase_recordings(delta, changes),
+                Edit::Print(delta) => PrintDelta::rebase_recordings(delta, changes),
                 _ => {}
             }
         }

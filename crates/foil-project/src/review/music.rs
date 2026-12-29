@@ -43,6 +43,8 @@ pub enum ChannelProperty {
     SoloSafe,
     /// Whether the mastering stage is turned on.
     Active,
+    /// Which original a track that plays printed audio set aside.
+    Frozen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -239,6 +241,11 @@ pub enum MusicValue {
         plugin: Option<AutomatedParameter>,
     },
     Toggle(bool),
+    /// The original a frozen track set aside, by an ID of its own.
+    Frozen {
+        source: ChannelId,
+        instrument: bool,
+    },
     /// Placement is carried by the side's track and absolute range.
     Position,
     ClipSource(ClipSource),
@@ -986,6 +993,22 @@ fn compare_channels(songs: [&SongSnapshot; 2], changes: &mut Vec<MusicChange>) {
                     .collect();
             }
             out.property(key(P::Solo), solo, MusicValue::Toggle);
+        }
+        let frozen = songs.map(|song| song.frozen().get(&id));
+        let same = match frozen {
+            [Some(old), Some(new)] => new.same_original(old, tempos[1]),
+            [old, new] => old.is_none() && new.is_none(),
+        };
+        if !same {
+            out.row(
+                key(P::Frozen),
+                frozen.map(|frozen| {
+                    frozen.map(|frozen| MusicValue::Frozen {
+                        source: frozen.archive,
+                        instrument: frozen.is_instrument(),
+                    })
+                }),
+            );
         }
         out.property(
             key(P::SoloSafe),

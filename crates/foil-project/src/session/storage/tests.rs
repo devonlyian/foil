@@ -2415,6 +2415,7 @@ mod built_in;
 mod clap;
 mod groups;
 mod plugin_automation;
+mod print;
 mod vst3;
 
 #[test]

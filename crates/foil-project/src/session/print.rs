@@ -9,6 +9,13 @@ use super::{
 };
 use crate::time::TimeError;
 
+mod edit;
+mod frozen;
+
+pub(super) use edit::copy_mix;
+pub use edit::{PrintAction, PrintDelta, PrintEdit};
+pub(super) use frozen::{FirstPrint, FrozenSource};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrintKind {
     Freeze,
@@ -171,8 +178,13 @@ impl PrintPlan {
         {
             return Err(EditError::Invalid);
         }
-        if kind == PrintKind::BounceTracks {
-            session.check_track_limit(tracks.len())?;
+        match kind {
+            PrintKind::Freeze => {
+                if let Some(&track) = tracks.iter().find(|&&id| session.is_frozen(id)) {
+                    return Err(EditError::FrozenTrack(track));
+                }
+            }
+            PrintKind::BounceTracks => session.check_track_limit(tracks.len())?,
         }
         let mut clips = BTreeMap::<_, Vec<_>>::new();
         for clip in session.clips() {
@@ -317,4 +329,4 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -321,9 +321,9 @@ pub(super) fn bring_recordings(
             continue;
         };
         match version.take(id).filter(|take| {
-            draft
-                .channel(take.track())
-                .is_some_and(Channel::is_audio_track)
+            let track = take.track();
+            // A frozen track has set its takes aside, perhaps this one too.
+            !draft.is_frozen(track) && draft.channel(track).is_some_and(Channel::is_audio_track)
         }) {
             Some(take) => Arc::make_mut(&mut draft.takes).insert(ix, take.clone()),
             None => content.detach_take(id),

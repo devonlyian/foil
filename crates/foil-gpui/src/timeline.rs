@@ -4436,7 +4436,12 @@ fn review_range(mark: Row, axis: TimeAxis, p: Palette, cx: &App) -> Option<AnyEl
     )
 }
 
-fn paint_focus(bounds: Bounds<Pixels>, focus: &FocusHandle, p: Palette, window: &mut Window) {
+pub(crate) fn paint_focus(
+    bounds: Bounds<Pixels>,
+    focus: &FocusHandle,
+    p: Palette,
+    window: &mut Window,
+) {
     if focus.is_focused(window) && window.last_input_was_keyboard() {
         let width = window.rem_size() / 8.;
         window.paint_quad(quad(

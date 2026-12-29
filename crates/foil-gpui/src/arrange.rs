@@ -513,6 +513,7 @@ impl FoilApp {
         self.clear_song_gestures(window, cx);
         self.session = session;
         self.comparison = Comparison::new(window, cx);
+        self.analysis.forget_reference(cx);
         self.branch_locations.clear();
         self.assistant =
             AssistantState::new(&self.session, self.assistant.generation() + 1, window, cx);

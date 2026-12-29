@@ -24,6 +24,7 @@ mod effects;
 mod history;
 mod music_workflow;
 mod recording;
+mod reference;
 mod surfaces;
 
 const TIMEOUT: Duration = Duration::from_secs(1);

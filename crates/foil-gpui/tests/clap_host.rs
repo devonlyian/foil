@@ -595,6 +595,7 @@ fn insert(session: &mut Session, channel: ChannelId, unit: PluginState) {
 
 fn export(session: &Session, path: &Path) -> Vec<[f32; 2]> {
     let settings = ExportSettings {
+        mastering: true,
         range: ExportRange::SONG,
         rate_hz: RATE,
         depth: ExportDepth::Float32,
@@ -821,6 +822,7 @@ fn a_missing_sidechain_input_bypasses_only_that_insert() {
     assert_eq!(slot.reason.as_deref(), Some(REASON));
 
     let settings = ExportSettings {
+        mastering: true,
         range: ExportRange::SONG,
         rate_hz: RATE,
         depth: ExportDepth::Float32,

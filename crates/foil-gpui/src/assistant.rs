@@ -445,7 +445,7 @@ impl FoilApp {
     fn prepare_assistant_prompt(&mut self, cx: &mut Context<Self>) -> Result<(), Notice> {
         let mix = self.assistant_mix();
         if let Some(mix) = &mix {
-            AnalysisJob::prepare(&self.session, &mix.range, mix.rate_hz)
+            AnalysisJob::prepare(&self.session, &mix.range, mix.rate_hz, false)
                 .map_err(analysis_failed)?;
         }
         let stamp = self.assistant.stamp(&self.session);

@@ -267,6 +267,7 @@ impl FoilApp {
             return;
         };
         let settings = ExportSettings {
+            mastering: true,
             range: self.export_range(dialog),
             rate_hz: dialog.rate_hz,
             depth: dialog.depth,

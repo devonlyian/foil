@@ -998,6 +998,7 @@ mod tests {
         ExportJob::prepare(
             session,
             &ExportSettings {
+                mastering: true,
                 range: ExportRange::SONG,
                 rate_hz: 48_000,
                 depth: ExportDepth::Float32,

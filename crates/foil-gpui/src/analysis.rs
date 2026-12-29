@@ -263,7 +263,7 @@ impl FoilApp {
             .filter(|_| self.analysis.loop_only)
             .map_or(ExportRange::SONG, ExportRange::Span);
         let looped = matches!(range, ExportRange::Span(_));
-        let job = AnalysisJob::prepare(&self.session, &range, self.render_rate())
+        let job = AnalysisJob::prepare(&self.session, &range, self.render_rate(), true)
             .map_err(analysis_failed)?;
         let revision = self.session.revision();
         let names: Vec<(ChannelId, SharedString)> = self

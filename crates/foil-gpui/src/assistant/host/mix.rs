@@ -255,7 +255,7 @@ fn measure(
     cancelled: &impl Fn() -> bool,
 ) -> Result<AnalysisReport, HostError> {
     let unavailable = |_| HostError::Unavailable;
-    let job = AnalysisJob::prepare(session, range, rate_hz).map_err(unavailable)?;
+    let job = AnalysisJob::prepare(session, range, rate_hz, false).map_err(unavailable)?;
     let mut run = job.start().map_err(unavailable)?;
     while !run.is_complete() {
         if cancelled() {

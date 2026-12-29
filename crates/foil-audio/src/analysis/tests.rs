@@ -1,8 +1,8 @@
 use std::f64::consts::TAU;
 
 use foil_project::session::{
-    Command, Param,
-    effects::BuiltInEffect,
+    Command, DeviceId, Param,
+    effects::{BuiltInEffect, MASTERING_LIMITER},
     routing::{RoutingEdit, RoutingOp},
 };
 
@@ -14,10 +14,14 @@ use crate::{
 };
 
 fn analyze(session: &Session, range: &ExportRange, step: u64) -> AnalysisReport {
-    let mut run = AnalysisJob::prepare(session, range, RATE_HZ)
-        .unwrap()
-        .start()
-        .unwrap();
+    run(
+        AnalysisJob::prepare(session, range, RATE_HZ, true).unwrap(),
+        step,
+    )
+}
+
+fn run(job: AnalysisJob, step: u64) -> AnalysisReport {
+    let mut run = job.start().unwrap();
     while !run.is_complete() {
         run = run.advance(step).unwrap();
     }
@@ -25,7 +29,7 @@ fn analyze(session: &Session, range: &ExportRange, step: u64) -> AnalysisReport 
 }
 
 fn refused(session: &Session, range: &ExportRange, rate_hz: u32) -> AnalysisError {
-    AnalysisJob::prepare(session, range, rate_hz)
+    AnalysisJob::prepare(session, range, rate_hz, true)
         .err()
         .expect("the analysis must be refused")
 }
@@ -140,6 +144,40 @@ fn every_channel_measures_like_its_stem_and_master_like_the_mix() {
         let stem = folder.join(format!("Song - {name}.wav"));
         assert_eq!(channel.mix, measure(&stem), "{name}");
     }
+}
+
+#[test]
+fn mastering_is_measured_before_master_only_when_asked_for() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = routed(directory.path());
+    let dry = analyze(&session, &ExportRange::SONG, u64::MAX);
+    route(&mut session, RoutingOp::Mastering(true));
+    let input = BuiltInEffect::Limiter.parameter(4).unwrap();
+    session
+        .execute(Command::SetEffect {
+            device: DeviceId::Plugin(MASTERING_LIMITER),
+            values: vec![(input, -12.)],
+        })
+        .unwrap();
+
+    let job = AnalysisJob::prepare(&session, &ExportRange::SONG, RATE_HZ, false).unwrap();
+    assert_eq!(run(job, u64::MAX), dry);
+
+    let mastered = analyze(&session, &ExportRange::SONG, u64::MAX);
+    let mut expected = vec![ChannelId::Mastering];
+    expected.extend(ids(&dry));
+    assert_eq!(ids(&mastered), expected);
+    assert_eq!(mastered.channels[1..], dry.channels[..]);
+    assert_eq!(mastered.channels[0].masking, None);
+
+    let settings = settings(None, RATE_HZ, ExportDepth::Float32);
+    let export = ExportJob::prepare(&session, &settings).unwrap();
+    let export = export
+        .start(&directory.path().join("mastered.wav"), None)
+        .unwrap();
+    let export = export.advance(u64::MAX).unwrap().finish().unwrap().path;
+    assert_eq!(mastered.channels[0].mix, measure(&export));
+    assert_ne!(mastered.channels[0].mix, mastered.channels[1].mix);
 }
 
 #[test]

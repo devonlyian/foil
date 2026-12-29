@@ -84,6 +84,7 @@ fn chosen<const N: usize>(w: &Window, channels: [ChannelId; N]) -> [bool; N] {
 
 fn whole_job(cx: &mut TestAppContext, view: &Entity<FoilApp>, depth: ExportDepth) -> ExportJob {
     let settings = ExportSettings {
+        mastering: true,
         range: ExportRange::SONG,
         rate_hz: 48_000,
         depth,

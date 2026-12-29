@@ -130,6 +130,8 @@ pub(crate) struct RoutingPlan {
     /// Empty when no source has a plug-in instrument; otherwise indexed by source slot.
     pub instruments: Vec<Option<Insert>>,
     pub master: Vec<Insert>,
+    /// Plays after the fader of Master. Empty while mastering is off.
+    pub mastering: Vec<Insert>,
     pub buses: Vec<Bus>,
     /// Sorted by source.
     pub sends: Vec<Send>,
@@ -231,6 +233,8 @@ impl RoutingPlan {
         instruments: bool,
         mut probe: impl FnMut(&Insert) -> Result<f64, crate::plugin::Error>,
     ) -> Result<(Self, Vec<ChainStatus>), String> {
+        // Direct monitoring bypasses mastering.
+        self.mastering.clear();
         let mut exclusions = Vec::new();
         let mut exclude = |insert: &Insert, instrument: bool| -> Result<bool, String> {
             let reason: Arc<str> = if instrument && !instruments {
@@ -305,6 +309,7 @@ impl RoutingPlan {
             .flatten()
             .chain(self.buses.iter().flat_map(|bus| &bus.chain))
             .chain(&self.master)
+            .chain(&self.mastering)
     }
 
     pub fn built_ins(&self) -> impl Iterator<Item = &Insert> + Clone {
@@ -318,6 +323,7 @@ impl RoutingPlan {
             .flatten()
             .chain(self.buses.iter_mut().flat_map(|bus| &mut bus.chain))
             .chain(&mut self.master)
+            .chain(&mut self.mastering)
     }
 
     pub fn built_ins_mut(&mut self) -> impl Iterator<Item = &mut Insert> {
@@ -361,6 +367,7 @@ impl RoutingPlan {
                 .all(|(a, b)| same_chain(a, b))
             && self.outputs == next.outputs
             && same_chain(&self.master, &next.master)
+            && same_chain(&self.mastering, &next.mastering)
             && self.buses.len() == next.buses.len()
             && self.buses.iter().zip(&next.buses).all(|(a, b)| {
                 (a.id, a.output) == (b.id, b.output) && same_chain(&a.chain, &b.chain)
@@ -434,7 +441,7 @@ fn native_latency(seconds: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use foil_project::session::effects::BuiltInEffect;
+    use foil_project::session::effects::{BuiltInEffect, MASTERING_LIMITER};
 
     use super::*;
 
@@ -589,6 +596,24 @@ mod tests {
             plan.native_with(true, |_| Err(crate::plugin::Error::Cancelled))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn native_direct_monitoring_bypasses_mastering() {
+        let plan = RoutingPlan {
+            mastering: vec![Insert {
+                device: DeviceId::Plugin(MASTERING_LIMITER),
+                unit: BuiltInEffect::Limiter.unit(),
+                bypassed: false,
+                key: None,
+            }],
+            ..RoutingPlan::default()
+        };
+        assert!(!plan.is_empty());
+        let (direct, exclusions) = plan.native_with(true, |_| Ok(0.)).unwrap();
+        assert!(direct.mastering.is_empty());
+        assert!(direct.is_empty());
+        assert!(exclusions.is_empty());
     }
 
     #[test]
@@ -1471,6 +1496,7 @@ pub(crate) struct Graph {
     pub keys: Vec<KeyPath>,
     pub stems: Vec<StemPath>,
     pub master: Chain,
+    pub mastering: Chain,
     pub latency: u64,
     pub rate_hz: u32,
     pub frame: Option<u64>,
@@ -1581,14 +1607,29 @@ impl Graph {
             ChainRole::Insert,
             &mut preparation,
         )?;
+        next_effect += plan
+            .master
+            .iter()
+            .filter(|insert| insert.unit.key().built_in().is_some())
+            .count();
+        let mastered = summed
+            .checked_add(master.latency)
+            .ok_or("Plug-in latency overflow.")?;
+        let mastering = Chain::prepare(
+            &plan.mastering,
+            next_effect,
+            mastered,
+            ChainRole::Insert,
+            &mut preparation,
+        )?;
         let Preparation {
             delay_frames: mut budget,
             latencies,
             keys,
             ..
         } = preparation;
-        let latency = summed
-            .checked_add(master.latency)
+        let latency = mastered
+            .checked_add(mastering.latency)
             .ok_or("Plug-in latency overflow.")?;
         let mut sources = Vec::with_capacity(count);
         let mut buses = Vec::with_capacity(plan.buses.len());
@@ -1644,9 +1685,10 @@ impl Graph {
             .iter()
             .map(|stem| {
                 // Every node plays into Master in the end, so none is later than its output.
+                // The Master stem is taken ahead of mastering.
                 let own = stem
                     .node
-                    .map_or(latency, |node| latencies[node.index(count)]);
+                    .map_or(mastered, |node| latencies[node.index(count)]);
                 Ok(StemPath {
                     node: stem.node,
                     silent: stem.silent,
@@ -1663,6 +1705,7 @@ impl Graph {
             keys,
             stems,
             master,
+            mastering,
             latency: latency as u64,
             rate_hz: processing.rate_hz,
             frame: None,
@@ -1674,7 +1717,7 @@ impl Graph {
             .iter_mut()
             .flat_map(|source| source.instrument.iter_mut().chain([&mut source.chain]))
             .chain(self.buses.iter_mut().map(|bus| &mut bus.chain))
-            .chain(std::iter::once(&mut self.master))
+            .chain([&mut self.master, &mut self.mastering])
             .flat_map(|chain| &mut chain.stages)
     }
 
@@ -1728,7 +1771,7 @@ impl Graph {
             .iter()
             .flat_map(|source| source.instrument.iter().chain([&source.chain]))
             .chain(self.buses.iter().map(|bus| &bus.chain))
-            .chain(std::iter::once(&self.master))
+            .chain([&self.master, &self.mastering])
             .flat_map(|chain| &chain.stages)
             .filter_map(|stage| match stage {
                 Stage::Plugins(run, _) => Some(&run.statuses),
@@ -1766,6 +1809,7 @@ impl Graph {
             bus.out.delay.reset();
         }
         self.master.reset();
+        self.mastering.reset();
     }
 }
 

@@ -13,7 +13,7 @@ use super::{
 use crate::{
     comparison::music_id,
     document::RecoveryDir,
-    messages::{Locale, analysis, mastering as m},
+    messages::{Locale, analysis, mastering as m, reference},
 };
 
 /// The limiter's parameter addresses.
@@ -433,7 +433,17 @@ async fn mastering_fits_every_window_in_both_languages(cx: &mut TestAppContext) 
         set_locale(cx, locale);
         for (width, height) in [(640., 480.), (1280., 800.)] {
             cx.simulate_window_resize(h, size(px(width), px(height)));
-            for id in [ON, ADD_EFFECT, TARGET, ceiling.as_str(), MATCH] {
+            for id in [
+                ON,
+                ADD_EFFECT,
+                TARGET,
+                ceiling.as_str(),
+                MATCH,
+                "mastering-a",
+                "mastering-b",
+                "mastering-listen",
+                "mastering-loop",
+            ] {
                 act(cx, h, |w, cx| tab_to(w, cx, id));
                 act(cx, h, |w, _| {
                     assert_inside(w, SharedString::from(id.to_owned()));
@@ -475,5 +485,196 @@ async fn the_narrowest_browser_keeps_all_ten_tabs(cx: &mut TestAppContext) {
                 right = bounds.right();
             }
         });
+    }
+}
+
+/// Renders what is needed and starts to play.
+fn listen(cx: &mut TestAppContext, h: AnyWindowHandle) {
+    act(cx, h, |w, cx| w.click("mastering-listen", cx));
+    cx.run_until_parked();
+}
+
+fn listening(cx: &mut TestAppContext, h: AnyWindowHandle, view: &Entity<FoilApp>) -> bool {
+    act(cx, h, |w, cx| {
+        let playing = view.read(cx).audition_playing();
+        let expected = if playing { "Stop" } else { "Listen" };
+        assert_eq!(label(w, "mastering-listen"), expected);
+        playing
+    })
+}
+
+#[gpui_kit::test]
+async fn before_and_after_are_heard_at_the_same_loudness(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output, _) = open_mastered(cx, dir.path()).await;
+    set(cx, h, &view, limiter(GAIN), 10.);
+    act(cx, h, |w, cx| {
+        w.click("mastering-listen", cx);
+        assert!(w.find("mastering-preparing").visible());
+        assert_eq!(label(w, "mastering-listen"), "Cancel");
+    });
+    cx.run_until_parked();
+    assert!(listening(cx, h, &view));
+    act(cx, h, |w, _| {
+        assert_eq!(label(w, "mastering-loudness-match"), "Loudness matched");
+    });
+    let generation = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let audio = view.read(cx).audio.as_ref().unwrap();
+            let audition = audio.status.audition.as_ref();
+            audition.map(|status| status.generation)
+        })
+    };
+    let first = generation(cx);
+    let before = 20. * peak(&mut output).log10();
+    act(cx, h, |w, cx| w.click("mastering-b", cx));
+    let after = 20. * peak(&mut output).log10();
+    // Ten decibels apart without the match.
+    assert!((before + 43.).abs() <= 0.5, "{before}");
+    assert!((after - before).abs() <= 0.5, "{after}");
+    act(cx, h, |w, cx| w.click("mastering-a", cx));
+    assert!(listening(cx, h, &view));
+    assert_eq!(generation(cx), first);
+}
+
+#[gpui_kit::test]
+async fn listening_to_mastering_and_to_the_reference_take_turns(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output, _) = open_mastered(cx, dir.path()).await;
+    act(cx, h, |w, cx| w.click("analysis", cx));
+    add_reference(cx, h, &loud(dir.path(), "Loud.wav"));
+    act(cx, h, |w, cx| w.click("reference-listen", cx));
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert_eq!(label(w, "reference-listen"), "Stop");
+        w.click("mastering", cx);
+    });
+    listen(cx, h);
+    assert!(listening(cx, h, &view));
+    act(cx, h, |w, cx| w.click("analysis", cx));
+    act(cx, h, |w, cx| {
+        assert_eq!(label(w, "reference-listen"), "Listen");
+        w.click("reference-listen", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert_eq!(label(w, "reference-listen"), "Stop");
+        w.click("mastering", cx);
+    });
+    act(cx, h, |w, _| {
+        assert_eq!(label(w, "mastering-listen"), "Listen");
+    });
+}
+
+#[gpui_kit::test]
+async fn mastering_stops_being_heard_after_an_edit_space_or_panic(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output, _) = open_mastered(cx, dir.path()).await;
+    listen(cx, h);
+    assert!(listening(cx, h, &view));
+    set(cx, h, &view, limiter(GAIN), 3.);
+    assert!(!listening(cx, h, &view));
+
+    listen(cx, h);
+    assert!(listening(cx, h, &view));
+    act(cx, h, |w, cx| {
+        view.read(cx).focus.clone().focus(w, cx);
+        w.press("space", cx);
+    });
+    assert!(!listening(cx, h, &view));
+    cx.update(|cx| assert!(!view.read(cx).transport.playing));
+
+    listen(cx, h);
+    assert!(listening(cx, h, &view));
+    act(cx, h, |w, cx| w.press("ctrl-shift-.", cx));
+    act(cx, h, |w, cx| {
+        assert!(!view.read(cx).audition_playing());
+        assert_eq!(
+            label(w, "mastering-listen-blocked"),
+            "Resume output before listening."
+        );
+        assert_eq!(w.find("mastering-listen").disabled(), Some(true));
+        w.click("resume-output", cx);
+    });
+    cx.run_until_parked();
+    assert!(!listening(cx, h, &view));
+    assert_eq!(render(&mut output, 4800), 0.);
+
+    listen(cx, h);
+    assert!(listening(cx, h, &view));
+    act(cx, h, |w, cx| w.click(ON, cx));
+    act(cx, h, |w, cx| {
+        assert!(!view.read(cx).audition_playing());
+        assert_eq!(
+            label(w, "mastering-listen-blocked"),
+            m::NEEDS_ON.in_locale(Locale::En)
+        );
+        assert_eq!(w.find("mastering-listen").disabled(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+async fn mastering_is_not_heard_without_a_loudness_match(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output, track) = open_mastered(cx, dir.path()).await;
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| app.execute(Command::Mute(track), w, cx));
+    });
+    listen(cx, h);
+    assert!(!listening(cx, h, &view));
+    assert_eq!(render(&mut output, 4800), 0.);
+    act(cx, h, |w, _| {
+        assert_eq!(
+            label(w, "mastering-loudness-match"),
+            reference::UNMATCHED.in_locale(Locale::En)
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn listening_without_a_loop_stops_thirty_seconds_from_the_playhead(cx: &mut TestAppContext) {
+    use foil_project::time::{TICKS_PER_SECOND, Time};
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _output) = open_manual(cx).await;
+    let song = super::analysis::write_frames(
+        dir.path(),
+        "Long.wav",
+        &super::analysis::sine(-30.).repeat(5),
+    );
+    import_tracks(cx, h, &view, &[song]);
+    act(cx, h, |w, cx| {
+        w.click("mastering", cx);
+        w.click(ON, cx);
+        view.update(cx, |app, cx| app.seek(8., cx));
+    });
+    let range = cx.update(|cx| view.read(cx).mastering_listening_range().unwrap());
+    assert_eq!(
+        range,
+        Time::from_ticks(4 * TICKS_PER_SECOND)..Time::from_ticks(34 * TICKS_PER_SECOND)
+    );
+}
+
+#[gpui_kit::test]
+async fn an_active_loop_is_heard_and_otherwise_what_follows_the_playhead(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output, _) = open_mastered(cx, dir.path()).await;
+    // A loop from the second to the fourth second, which is off, and the playhead at the fourth.
+    act(cx, h, |_, cx| {
+        view.update(cx, |app, cx| {
+            app.set_audio_loop_beats(4., 8., cx);
+            app.seek(8., cx);
+        });
+    });
+    for (looping, seconds) in [(false, 4), (true, 2)] {
+        if looping {
+            act(cx, h, |w, cx| w.click("loop", cx));
+        }
+        listen(cx, h);
+        render(&mut output, 48_000 * seconds - 48_000 / 5);
+        advance_meter(cx);
+        assert!(listening(cx, h, &view), "{looping}");
+        render(&mut output, 48_000 / 2);
+        advance_meter(cx);
+        assert!(!listening(cx, h, &view), "{looping}");
     }
 }

@@ -4,6 +4,7 @@ use foil_audio::{
     EXPORT_RATES_HZ, ExportDepth, ExportJob, ExportJournal, ExportRange, ExportSettings,
     ExportSummary, peak_db,
 };
+use foil_dsp::loudness::LoudnessMeasurement;
 use foil_project::{
     session::{Channel, ChannelId},
     time::{TICKS_PER_SECOND, Time},
@@ -19,9 +20,10 @@ use gpui_kit::{
 
 use super::*;
 use crate::{
+    analysis::decimal,
     arrange::{button, column, row},
     import::{RequestFocus, import_backdrop, import_card},
-    messages::{import::file_name, output, transport},
+    messages::{Locale, import::file_name, mastering, output, sentence, transport},
     mixer::icon_button,
     output::choice_row,
     theme::{BODY_SIZE, MONO, unit},
@@ -63,6 +65,8 @@ struct ExportDialog {
     tail_seconds: u32,
     rate_hz: u32,
     depth: ExportDepth,
+    /// Whether a mix runs through the mastering stage; stems never do.
+    mastering: bool,
     error: Option<Notice>,
     picking: bool,
 }
@@ -98,10 +102,57 @@ fn exported(file: SharedString, summary: &ExportSummary) -> Notice {
         } else {
             notice!(m::exported_stems, captured_folder = folder => ref, captured_count = count => copy)
         }
-    } else if summary.clipped() {
-        notice!(m::exported_clipped, captured_file = file => ref, captured_peak = peak => copy)
     } else {
-        notice!(m::exported, captured_file = file => ref)
+        let clipped = summary.clipped();
+        let (loudness, target) = (summary.loudness, summary.target_lufs);
+        Notice::formatted(move |locale| {
+            let mut text = if clipped {
+                m::exported_clipped(locale, &file, peak)
+            } else {
+                m::exported(locale, &file)
+            };
+            if let Some(loudness) = loudness {
+                append_loudness(&mut text, locale, loudness, target);
+            }
+            text
+        })
+    }
+}
+
+/// The measured loudness and true peak of a mix, and how far it missed the mastering target.
+fn append_loudness(
+    text: &mut String,
+    locale: Locale,
+    loudness: LoudnessMeasurement,
+    target_lufs: Option<f32>,
+) {
+    let lufs = loudness.integrated_lufs();
+    if let Some(lufs) = lufs.and_then(decimal) {
+        text.push_str(" · ");
+        text.push_str(&lufs);
+        text.push_str(" LUFS");
+    }
+    text.push_str(" · ");
+    text.push_str(
+        decimal(loudness.true_peak_dbtp())
+            .as_deref()
+            .unwrap_or("−∞"),
+    );
+    text.push_str(" dBTP");
+    let Some((lufs, target)) = lufs.zip(target_lufs) else {
+        return;
+    };
+    let above = lufs - f64::from(target);
+    if above.abs() > 0.1
+        && let Some(distance) = decimal(above.abs())
+    {
+        let off_target = if above < 0. {
+            sentence!(locale, mastering::OFF_TARGET_LOW, distance)
+        } else {
+            sentence!(locale, mastering::OFF_TARGET_HIGH, distance)
+        };
+        text.push_str(" · ");
+        text.push_str(&off_target);
     }
 }
 
@@ -187,6 +238,7 @@ impl FoilApp {
             tail_seconds: 0,
             rate_hz,
             depth: ExportDepth::Pcm24,
+            mastering: true,
             error: None,
             picking: false,
         });
@@ -267,7 +319,7 @@ impl FoilApp {
             return;
         };
         let settings = ExportSettings {
-            mastering: true,
+            mastering: dialog.mastering,
             range: self.export_range(dialog),
             rate_hz: dialog.rate_hz,
             depth: dialog.depth,
@@ -785,6 +837,37 @@ impl FoilApp {
             .stems
             .as_ref()
             .map(|chosen| self.stem_choices(chosen, picking, cx));
+        let mastering_choice = self.session.mastering_on().then(|| {
+            if dialog.stems.is_some() {
+                let note = mastering::STEMS_DRY.text(cx);
+                div()
+                    .id("export-stems-unmastered")
+                    .test_support()
+                    .aria_label(note)
+                    .text_color(p.secondary)
+                    .child(note)
+                    .into_any_element()
+            } else {
+                div()
+                    // Enter starts the export here too; Space changes the choice.
+                    .on_action(cx.listener(|app, _: &StartExport, window, cx| {
+                        app.confirm_export(window, cx);
+                    }))
+                    .child(
+                        Checkbox::new("export-mastering")
+                            .small()
+                            .text_size(BODY_SIZE)
+                            .checked(dialog.mastering)
+                            .disabled(picking)
+                            .label(mastering::INCLUDE.text(cx))
+                            .on_click(cx.listener(|app, checked, _, cx| {
+                                let mastering = *checked;
+                                app.edit_export_dialog(cx, |dialog| dialog.mastering = mastering);
+                            })),
+                    )
+                    .into_any_element()
+            }
+        });
         Some(
             import_backdrop(p)
                 .id("export-dialog")
@@ -845,6 +928,7 @@ impl FoilApp {
                             pick_depth,
                             cx,
                         ))
+                        .children(mastering_choice)
                         .child(
                             div()
                                 .text_color(p.secondary)

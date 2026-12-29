@@ -1,14 +1,21 @@
 use foil_audio::{ExportDepth, ExportJob, ExportJournal, ExportRange, ExportSettings};
-use foil_dsp::wav::{SampleFormat, WavInfo, WavReader};
+use foil_dsp::{
+    loudness::LoudnessMeter,
+    wav::{SampleFormat, WavInfo, WavReader},
+};
 use foil_project::{
     session::{ImportBatch, Placement, routing::RoutingOp},
     time::Time,
 };
 
-use super::*;
+use super::{
+    super::analysis::{ANALYSIS, sine, steady, write_frames},
+    *,
+};
 use crate::{
+    analysis::decimal,
     document::ExportStems,
-    messages::{Locale, transport},
+    messages::{Locale, mastering, transport},
 };
 
 const EXPORT: &str = if cfg!(target_os = "macos") {
@@ -100,6 +107,48 @@ async fn wait_for_status(cx: &mut TestAppContext, h: AnyWindowHandle, expected: 
     .await;
 }
 
+/// The integrated loudness and true peak of a written file.
+fn measure(path: &Path) -> (f64, f64) {
+    let (info, samples) = read_wav(path);
+    let mut meter = LoudnessMeter::new(info.sample_rate_hz).unwrap();
+    meter.add_frames(&samples).unwrap();
+    let loudness = meter.finish().unwrap();
+    (
+        loudness.integrated_lufs().unwrap(),
+        loudness.true_peak_dbtp(),
+    )
+}
+
+/// The measured values that follow the sentence about a mix file.
+fn figures(path: &Path) -> String {
+    let (lufs, peak) = measure(path);
+    format!(
+        " · {} LUFS · {} dBTP",
+        decimal(lufs).unwrap(),
+        decimal(peak).unwrap()
+    )
+}
+
+async fn wait_for_report(cx: &mut TestAppContext, h: AnyWindowHandle, sentence: &str) -> String {
+    cx.wait_for(h, TIMEOUT, |w, _| {
+        w.try_find("export-status").is_some_and(|status| {
+            status
+                .label()
+                .is_some_and(|label| label.starts_with(sentence))
+        })
+    })
+    .await;
+    act(cx, h, |w, _| label(w, "export-status").to_owned())
+}
+
+/// Waits for the report of the mix at `path`, which gives what the file measures.
+async fn wait_for_export(cx: &mut TestAppContext, h: AnyWindowHandle, path: &Path) {
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let sentence = m::exported(Locale::En, name);
+    let status = wait_for_report(cx, h, &sentence).await;
+    assert_eq!(status, format!("{sentence}{}", figures(path)));
+}
+
 /// A narrow window may shorten the filename, but the controls stay inside the window in order.
 fn assert_progress_fits(w: &Window) {
     let progress = w.find("export-progress").bounds();
@@ -135,7 +184,7 @@ async fn export_dialog_writes_the_chosen_format_like_playback(cx: &mut TestAppCo
         w.click("export-start", cx);
     });
     choose_save_path(cx, &dir.path().join("mix"));
-    wait_for_status(cx, h, &m::exported(crate::messages::Locale::En, "mix.wav")).await;
+    wait_for_export(cx, h, &dir.path().join("mix.wav")).await;
 
     let (info, exported) = read_wav(&dir.path().join("mix.wav"));
     assert_eq!(info.sample_rate_hz, 48_000);
@@ -207,9 +256,9 @@ async fn launch_sweep_removes_killed_exports_and_reports_what_remains(cx: &mut T
     let job = whole_job(cx, &view, ExportDepth::Pcm16);
     let path = dir.path().join("mix.wav");
     act(cx, h, |w, cx| {
-        view.update(cx, |app, cx| app.render_export(job, path, w, cx));
+        view.update(cx, |app, cx| app.render_export(job, path.clone(), w, cx));
     });
-    wait_for_status(cx, h, &m::exported(crate::messages::Locale::En, "mix.wav")).await;
+    wait_for_export(cx, h, &path).await;
     assert_eq!(entries(records.path()).len(), 1);
 }
 
@@ -229,7 +278,7 @@ async fn background_export_pins_the_revision_while_editing_continues(cx: &mut Te
         assert!(w.try_find("export-dialog").is_none());
         assert!(w.try_find("export-progress").is_some());
     });
-    wait_for_status(cx, h, &m::exported(crate::messages::Locale::En, "mix.wav")).await;
+    wait_for_export(cx, h, &path).await;
     cx.update(|cx| assert!(view.read(cx).session.muted(ChannelId::Master)));
     let (_, exported) = read_wav(&path);
     assert!(exported[0].abs() > 0.1, "{}", exported[0]);
@@ -344,7 +393,7 @@ async fn loop_range_export_and_blocked_project_commands(cx: &mut TestAppContext)
         w.click("export-start", cx);
     });
     choose_save_path(cx, &dir.path().join("loop.wav"));
-    wait_for_status(cx, h, &m::exported(crate::messages::Locale::En, "loop.wav")).await;
+    wait_for_export(cx, h, &dir.path().join("loop.wav")).await;
     let (info, _) = read_wav(&dir.path().join("loop.wav"));
     assert_eq!(info.frame_count, frames);
 
@@ -370,7 +419,7 @@ async fn loop_range_export_and_blocked_project_commands(cx: &mut TestAppContext)
             assert_inside(w, id);
         }
     });
-    wait_for_status(cx, h, &m::exported(crate::messages::Locale::En, "mix.wav")).await;
+    wait_for_export(cx, h, &path).await;
 }
 
 #[gpui_kit::test]
@@ -688,4 +737,198 @@ async fn export_controls_stay_inside_supported_window_widths(cx: &mut TestAppCon
         cx.wait_for(h, TIMEOUT, |w, _| w.try_find("export-status").is_some())
             .await;
     }
+}
+
+/// Eight seconds at −43 LUFS with mastering turned on in its panel.
+async fn open_mastered(cx: &mut TestAppContext, dir: &Path) -> (AnyWindowHandle, Entity<FoilApp>) {
+    let (h, view) = open(cx).await;
+    import_at_start(cx, h, &view, steady(dir, "Song.wav")).await;
+    act(cx, h, |w, cx| {
+        w.click("mastering", cx);
+        w.click("mastering-on", cx);
+    });
+    cx.run_until_parked();
+    (h, view)
+}
+
+/// Types `target` in the panel, when given, and matches it.
+async fn match_target(cx: &mut TestAppContext, h: AnyWindowHandle, target: Option<&str>) {
+    if let Some(target) = target {
+        type_target(cx, h, target);
+    }
+    act(cx, h, |w, cx| w.click("mastering-match", cx));
+    cx.wait_for(h, ANALYSIS, |w, _| w.try_find("mastering-cancel").is_none())
+        .await;
+}
+
+fn type_target(cx: &mut TestAppContext, h: AnyWindowHandle, target: &str) {
+    act(cx, h, |w, cx| {
+        w.click("readout-mastering-mastering-target", cx)
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        w.input(target, cx);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+}
+
+/// Exports from the open dialog and returns the report.
+async fn export_to(cx: &mut TestAppContext, h: AnyWindowHandle, path: &Path) -> String {
+    act(cx, h, |w, cx| w.click("export-start", cx));
+    choose_save_path(cx, path);
+    let name = path.file_name().unwrap().to_str().unwrap();
+    wait_for_report(cx, h, &m::exported(Locale::En, name)).await
+}
+
+#[gpui_kit::test]
+async fn a_matched_export_reports_what_the_file_measures(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _view) = open_mastered(cx, dir.path()).await;
+    match_target(cx, h, Some("-24")).await;
+
+    let mastered = dir.path().join("mastered.wav");
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    act(cx, h, |w, _| {
+        assert_eq!(label(w, "export-depth"), "Bit depth: 24-bit");
+        assert_eq!(w.find("export-mastering").checked(), Some(true));
+        assert!(w.try_find("export-stems-unmastered").is_none());
+    });
+    let status = export_to(cx, h, &mastered).await;
+    let (info, _) = read_wav(&mastered);
+    assert_eq!(info.sample_format, SampleFormat::PcmI24);
+    let (lufs, peak) = measure(&mastered);
+    assert!((lufs + 24.).abs() <= 0.1, "{lufs}");
+    assert!(peak <= -1., "{peak}");
+    let sentence = m::exported(Locale::En, "mastered.wav");
+    assert_eq!(status, format!("{sentence}{}", figures(&mastered)));
+
+    let dry = dir.path().join("dry.wav");
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    act(cx, h, |w, cx| w.click("export-mastering", cx));
+    act(cx, h, |w, _| {
+        assert_eq!(w.find("export-mastering").checked(), Some(false));
+    });
+    let status = export_to(cx, h, &dry).await;
+    let (lufs, _) = measure(&dry);
+    assert!((lufs + 43.).abs() <= 0.1, "{lufs}");
+    let sentence = m::exported(Locale::En, "dry.wav");
+    assert_eq!(status, format!("{sentence}{}", figures(&dry)));
+
+    // The target moved without a new match, so the file is louder than asked.
+    type_target(cx, h, "-30");
+    let loud = dir.path().join("above.wav");
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    act(cx, h, |w, _| {
+        assert_eq!(w.find("export-mastering").checked(), Some(true));
+    });
+    let status = export_to(cx, h, &loud).await;
+    let sentence = m::exported(Locale::En, "above.wav");
+    assert!(
+        status.starts_with(&format!("{sentence}{}", figures(&loud))),
+        "{status}"
+    );
+    let distance = decimal(measure(&loud).0 + 30.).unwrap();
+    assert!(
+        status.ends_with(&format!("{distance} LU above the target")),
+        "{status}"
+    );
+}
+
+#[gpui_kit::test]
+async fn only_a_whole_mastered_song_is_compared_with_the_target(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open_mastered(cx, dir.path()).await;
+    // −14 LUFS is beyond the limiter's gain for this song.
+    match_target(cx, h, None).await;
+
+    let whole = dir.path().join("whole.wav");
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    let status = export_to(cx, h, &whole).await;
+    let distance = decimal(-14. - measure(&whole).0).unwrap();
+    assert!(
+        status.ends_with(&format!("{distance} LU below the target")),
+        "{status}"
+    );
+
+    act(cx, h, |_, cx| {
+        view.update(cx, |app, cx| app.set_audio_loop_beats(0., 8., cx));
+    });
+    let loop_label = cx.update(|cx| {
+        let tempo = *view.read(cx).session.tempo();
+        transport::loop_bounds(Locale::En, tempo, 0., 8.)
+    });
+    let looped = dir.path().join("loop.wav");
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    choose(cx, h, "export-range", &loop_label);
+    let status = export_to(cx, h, &looped).await;
+    // Still mastered, but a part of the song has no target to miss.
+    assert!(measure(&looped).0 > -20.);
+    let sentence = m::exported(Locale::En, "loop.wav");
+    assert_eq!(status, format!("{sentence}{}", figures(&looped)));
+}
+
+#[gpui_kit::test]
+async fn stems_are_written_without_mastering_and_say_so(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let (h, _view) = open_mastered(cx, dir.path()).await;
+    match_target(cx, h, Some("-24")).await;
+
+    open_stems(cx, h);
+    act(cx, h, |w, cx| {
+        assert_eq!(
+            label(w, "export-stems-unmastered"),
+            mastering::STEMS_DRY.in_locale(Locale::En)
+        );
+        assert!(w.try_find("export-mastering").is_none());
+        w.click("export-start", cx);
+    });
+    choose_folder(cx, out.path());
+    wait_for_status(cx, h, &m::exported_stems(Locale::En, "Untitled Stems", 1)).await;
+    let (lufs, _) = measure(
+        &out.path()
+            .join("Untitled Stems")
+            .join("Untitled - Song.wav"),
+    );
+    assert!((lufs + 43.).abs() <= 0.1, "{lufs}");
+
+    act(cx, h, |w, cx| w.click("mastering-on", cx));
+    open_stems(cx, h);
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("export-stems-unmastered").is_none());
+        w.press("escape", cx);
+    });
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    act(cx, h, |w, _| {
+        assert!(w.try_find("export-dialog").is_some());
+        assert!(w.try_find("export-mastering").is_none());
+    });
+}
+
+#[gpui_kit::test]
+async fn a_silent_mix_reports_only_the_peak(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    let silent = write_frames(dir.path(), "Silent.wav", &vec![[0.; 2]; 48_000]);
+    import_at_start(cx, h, &view, silent).await;
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    let status = export_to(cx, h, &dir.path().join("mix.wav")).await;
+    assert_eq!(status, "Exported “mix.wav”. · −∞ dBTP");
+}
+
+#[gpui_kit::test]
+async fn a_clipped_mix_still_reports_its_measurement(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    let over = write_frames(dir.path(), "Over.wav", &sine(3.));
+    import_at_start(cx, h, &view, over).await;
+
+    let path = dir.path().join("mix.wav");
+    act(cx, h, |w, cx| w.press(EXPORT, cx));
+    act(cx, h, |w, cx| w.click("export-start", cx));
+    choose_save_path(cx, &path);
+    let sentence = m::exported_clipped(Locale::En, "mix.wav", 3.);
+    let status = wait_for_report(cx, h, &sentence).await;
+    assert_eq!(status, format!("{sentence}{}", figures(&path)));
 }

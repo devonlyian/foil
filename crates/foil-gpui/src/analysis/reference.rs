@@ -27,6 +27,8 @@ use crate::{
 /// The short-term loudness needs three seconds, so a comparison starts no later.
 const MIN_TICKS: u64 = 3 * TICKS_PER_SECOND;
 const VALUE_WIDTH: f32 = 80.;
+/// How often a finished file looks whether the document can take it.
+const LOCKED_POLL: Duration = Duration::from_millis(50);
 /// Half the height of the balance.
 const BALANCE_DB: f64 = 12.;
 
@@ -70,13 +72,19 @@ struct Loaded {
 struct Passage {
     range: Range<Time>,
     measured: Option<MixMeasurement>,
-    _job: Job,
+    job: Job,
 }
 
 /// Work in the background. Dropping it cancels it.
 struct Job {
     cancelled: Arc<AtomicBool>,
     _task: Task<()>,
+}
+
+impl Job {
+    fn is(&self, token: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.cancelled, token)
+    }
 }
 
 impl Drop for Job {
@@ -92,6 +100,12 @@ enum Opening {
     Listed(ReferenceId),
     /// The new place of a listed file.
     Locate(ReferenceId),
+}
+
+impl Opening {
+    const fn changes_list(self) -> bool {
+        !matches!(self, Self::Listed(_))
+    }
 }
 
 impl ReferenceState {
@@ -113,11 +127,6 @@ impl ReferenceState {
     /// Another branch has the same references, but not the same loop.
     pub(super) fn reset(&mut self) {
         self.passage = None;
-        self.opening = None;
-        self.error = None;
-        if self.loaded.is_none() {
-            self.selected = None;
-        }
     }
 
     fn select(&mut self, id: Option<ReferenceId>) {
@@ -257,6 +266,7 @@ impl FoilApp {
     ) {
         let cancelled = Arc::new(AtomicBool::new(false));
         let token = Arc::clone(&cancelled);
+        let current = Arc::clone(&cancelled);
         let work = cx.background_spawn(async move {
             let cancelled = || token.load(Ordering::Relaxed);
             let audio = ReferenceAudio::open(&path, cancelled)?;
@@ -265,8 +275,20 @@ impl FoilApp {
         });
         let task = cx.spawn_in(window, async move |view, cx| {
             let opened = work.await;
+            // A save or a version operation may have begun meanwhile. The list waits for its end.
+            while opened.is_ok()
+                && opening.changes_list()
+                && view
+                    .update(cx, |app, _| app.references_locked())
+                    .unwrap_or(false)
+            {
+                cx.background_executor().timer(LOCKED_POLL).await;
+            }
             view.update_in(cx, |app, window, cx| {
-                app.opened_reference(opening, opened, window, cx);
+                let state = &mut app.analysis.reference;
+                if state.opening.take_if(|job| job.is(&current)).is_some() {
+                    app.opened_reference(opening, opened, window, cx);
+                }
             })
             .ok();
         });
@@ -286,7 +308,6 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.analysis.reference.opening = None;
         cx.notify();
         let (audio, whole) = match opened {
             Ok(opened) => opened,
@@ -297,11 +318,6 @@ impl FoilApp {
         };
         let id = match opening {
             Opening::Listed(id) => id,
-            // A change now would make the pending version stale.
-            _ if self.version_pending() => {
-                self.analysis.reference.error = Some(r::NOT_ADDED.into());
-                return;
-            }
             Opening::New => {
                 let added = self.session.add_reference(audio.path());
                 let Some(id) = self.changed_references(added, window, cx) else {
@@ -310,7 +326,10 @@ impl FoilApp {
                 id
             }
             Opening::Locate(id) => {
-                let located = self.session.locate_reference(id, audio.path());
+                let located = self
+                    .session
+                    .locate_reference(id, audio.path())
+                    .and_then(|()| self.shorten_reference_start(id, last_start(&audio)));
                 if self.changed_references(located, window, cx).is_none() {
                     return;
                 }
@@ -324,6 +343,17 @@ impl FoilApp {
             whole: Arc::new(whole),
         });
         self.refresh_reference_passage(cx);
+    }
+
+    /// Keeps the start within a file that is shorter than the one before.
+    fn shorten_reference_start(
+        &mut self,
+        id: ReferenceId,
+        last: Time,
+    ) -> Result<(), ReferenceError> {
+        let reference = self.session.reference(id).ok_or(ReferenceError::Missing)?;
+        let start = reference.start().min(last);
+        self.session.set_reference_start(id, start)
     }
 
     /// Follows up a change of the project's list, or shows why there was none.
@@ -435,18 +465,22 @@ impl FoilApp {
         let cancelled = Arc::new(AtomicBool::new(false));
         let token = Arc::clone(&cancelled);
         let part = range.clone();
+        let current = Arc::clone(&cancelled);
         let work = cx
             .background_spawn(async move { audio.measure(part, || token.load(Ordering::Relaxed)) });
         let task = cx.spawn(async move |view, cx| {
             let measured = work.await;
             view.update(cx, |app, cx| {
                 let state = &mut app.analysis.reference;
+                let Some(passage) = state
+                    .passage
+                    .as_mut()
+                    .filter(|passage| passage.job.is(&current))
+                else {
+                    return;
+                };
                 match measured {
-                    Ok(measured) => {
-                        if let Some(passage) = &mut state.passage {
-                            passage.measured = Some(measured);
-                        }
-                    }
+                    Ok(measured) => passage.measured = Some(measured),
                     Err(error) => state.fail(error),
                 }
                 cx.notify();
@@ -456,7 +490,7 @@ impl FoilApp {
         state.passage = Some(Passage {
             range,
             measured: None,
-            _job: Job {
+            job: Job {
                 cancelled,
                 _task: task,
             },

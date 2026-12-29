@@ -66,7 +66,7 @@ fn route(session: &mut Session, operation: RoutingOp) {
 }
 
 #[test]
-fn mix_proposals_cannot_insert_a_mastering_eq() {
+fn mix_proposals_cannot_change_mastering() {
     let mut session = Session::empty();
     route(&mut session, RoutingOp::Mastering(true));
     let op = equalizer(ChannelId::Mastering, [(None, bell(800., 2.))]);
@@ -74,6 +74,10 @@ fn mix_proposals_cannot_insert_a_mastering_eq() {
         propose_mix(&session, vec![op]),
         Err(EditError::RoutingChannel(ChannelId::Mastering))
     ));
+    for param in [Param::Gain(ChannelId::Mastering), Param::MasteringTarget] {
+        let op = MixOp::Level { param, value: -9. };
+        assert!(propose_mix(&session, vec![op]).is_err(), "{param:?}");
+    }
 }
 
 fn insert(session: &mut Session, channel: ChannelId, unit: PluginState) -> Uuid {

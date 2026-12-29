@@ -1011,6 +1011,32 @@ fn mastering_turned_on_in_one_branch_merges_without_a_question() {
 }
 
 #[test]
+fn branches_that_turn_mastering_on_apart_differ_only_in_their_target() {
+    let mut session = Session::empty();
+    let other = fork(&mut session, "Alternate");
+    edit(&mut session, other, |session| {
+        route(session, RoutingOp::Mastering(true));
+        set(session, Param::MasteringTarget, -9.);
+    });
+    route(&mut session, RoutingOp::Mastering(true));
+    set(&mut session, Param::MasteringTarget, -20.);
+
+    let mut ready = plan(&session, other);
+    let (conflict, unit) = only_conflict(&ready);
+    assert_eq!(
+        unit.rows(),
+        [Key::Channel(
+            ChannelId::Mastering,
+            ChannelProperty::Value(Param::MasteringTarget)
+        )]
+    );
+    ready.choose(conflict, MergeChoice::Incoming).unwrap();
+    apply(&mut session, merge(&ready));
+    assert_eq!(session.value(Param::MasteringTarget), Some(-9.));
+    assert_eq!(session.mastering().unwrap().inserts().len(), 1);
+}
+
+#[test]
 fn different_mastering_targets_are_one_conflict() {
     let mut session = Session::empty();
     route(&mut session, RoutingOp::Mastering(true));

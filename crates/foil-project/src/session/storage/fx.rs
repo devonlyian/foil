@@ -702,7 +702,11 @@ impl FxWire {
                     )
                 }
             };
-            if !indices.contains_key(&channel) || !add_id(ids, id) {
+            if id == MASTERING_LIMITER {
+                if channel != ChannelId::Mastering || self.mastering.is_none() || !ids.insert(id) {
+                    return Err(INVALID_MASTERING);
+                }
+            } else if !indices.contains_key(&channel) || !add_id(ids, id) {
                 return Err(StorageError::Invalid(invalid));
             }
             let unit = unit?.with_sidechain(sidechain);

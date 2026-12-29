@@ -75,6 +75,7 @@ actions!(
         Assistant,
         History,
         Analysis,
+        Mastering,
         SwitchTheme,
         PlayPause,
         UndoEdit,
@@ -261,6 +262,7 @@ pub(crate) struct FoilApp {
     pub mixer: Mixer,
     pub comparison: Comparison,
     pub(crate) analysis: AnalysisState,
+    pub(crate) mastering: crate::mixer::mastering::MasteringState,
     pub(crate) listening: crate::listening::Listening,
     pub located: Option<ChangeId>,
     previous_location: Option<EditLocation>,
@@ -427,6 +429,7 @@ impl FoilApp {
             mixer: Mixer::new(window, cx),
             comparison: Comparison::new(window, cx),
             analysis: AnalysisState::new(cx),
+            mastering: Default::default(),
             listening: Default::default(),
             assistant: AssistantState::new(&session, 0, window, cx),
             external: ExternalTools::new(cx),
@@ -517,6 +520,7 @@ impl FoilApp {
         self.session = session;
         self.comparison = Comparison::new(window, cx);
         self.analysis.forget_reference(cx);
+        self.mastering = Default::default();
         std::mem::take(&mut self.listening).release(cx);
         self.branch_locations.clear();
         self.assistant =
@@ -614,6 +618,7 @@ impl FoilApp {
     ) {
         self.mixer = Mixer::new(window, cx);
         self.analysis.reset();
+        self.mastering = Default::default();
         self.located = None;
         self.previous_location = None;
         self.adjustments = Adjustments::new(&self.session, window, cx);
@@ -1487,6 +1492,7 @@ impl FoilApp {
                     .menu(m::HISTORY.text(cx), Box::new(History))
                     .when(!demo, |menu| {
                         menu.menu(m::ANALYSIS.text(cx), Box::new(Analysis))
+                            .menu(m::mastering::MASTERING.text(cx), Box::new(Mastering))
                     })
                     .separator()
                     .menu(m::preferences::OPEN.text(cx), Box::new(OpenPreferences))
@@ -1787,6 +1793,10 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         use foil_project::review::music::{ChannelProperty, MusicChangeKey};
+        if matches!(key, MusicChangeKey::Channel(ChannelId::Mastering, _)) {
+            self.side(Some(Side::Mastering), window, cx);
+            return;
+        }
         let clip =
             crate::comparison::change_clip(key, side).filter(|id| self.session.clip(*id).is_some());
         let track = side.track.filter(|id| self.session.channel(*id).is_some());
@@ -1985,7 +1995,12 @@ impl FoilApp {
         ]
         .into_iter()
         .chain((!demo).then_some(analysis))
-        {
+        .chain((!demo).then_some((
+            "mastering",
+            m::mastering::MASTERING.text(cx),
+            StudioIcon::Mastering,
+            Side::Mastering,
+        ))) {
             tabs = tabs.child(
                 panel_tab_button(id, name, icon, self.panels.side == Some(side), cx)
                     .on_click(cx.listener(move |a, _, w, cx| a.side(Some(side), w, cx))),
@@ -2017,6 +2032,7 @@ impl FoilApp {
                 Some(Side::Browser) => self.browser_panel(cx),
                 Some(Side::Assistant) if !demo => self.assistant_panel(cx),
                 Some(Side::Analysis) if !demo => self.analysis_panel(cx),
+                Some(Side::Mastering) if !demo => self.mastering_panel(window, cx),
                 _ => self.comparison(l, window, cx),
             })
             .into_any_element()
@@ -2650,6 +2666,11 @@ impl Render for FoilApp {
             .on_action(cx.listener(|a, _: &Analysis, w, cx| {
                 if !a.session.is_demo() {
                     a.side(Some(Side::Analysis), w, cx)
+                }
+            }))
+            .on_action(cx.listener(|a, _: &Mastering, w, cx| {
+                if !a.session.is_demo() {
+                    a.side(Some(Side::Mastering), w, cx)
                 }
             }))
             .on_action(cx.listener(|app, _: &SwitchTheme, _, cx| app.quick_theme(cx)))

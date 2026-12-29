@@ -26,7 +26,11 @@ pub(crate) struct Sidechain {
 }
 
 impl Sidechain {
+    /// `None` for mastering, whose effects listen to nothing but their input.
     pub(crate) fn new(session: &Session, channel: ChannelId, device: DeviceId) -> Option<Self> {
+        if channel == ChannelId::Mastering {
+            return None;
+        }
         let selected = session.plugin_state(device)?.sidechain();
         let sources = session
             .channels()

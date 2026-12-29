@@ -15,7 +15,7 @@ use crate::{
 };
 use foil_project::session::{
     Channel, ChannelId, Command, DeviceId, Param,
-    effects::{BuiltInEffect, EffectParameter, eq},
+    effects::{BuiltInEffect, EffectParameter, MASTERING_LIMITER, eq},
 };
 use gpui_kit::{
     component::{
@@ -201,7 +201,11 @@ impl EffectWindow {
         Some((channel, app.session.bypassed(channel, self.device)))
     }
 
+    /// The limiter that ends the mastering stage has none: it cannot be bypassed.
     fn bypass_button(&self, id: &'static str, cx: &mut Context<Self>) -> Option<Button> {
+        if self.device == DeviceId::Plugin(MASTERING_LIMITER) {
+            return None;
+        }
         let (channel, bypassed) = self.bypassed(cx)?;
         let message = if bypassed {
             effects::BYPASSED
@@ -595,6 +599,7 @@ impl FoilApp {
         self.session
             .channels()
             .iter()
+            .chain(self.session.mastering())
             .find(|channel| channel.inserts().contains(&device))
     }
 

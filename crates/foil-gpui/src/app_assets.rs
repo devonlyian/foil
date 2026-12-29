@@ -69,6 +69,7 @@ studio_icons! {
     Assistant => "assistant",
     History => "history",
     Analysis => "analysis",
+    Mastering => "mastering",
     Close => "close",
     Search => "search",
     Alert => "alert",

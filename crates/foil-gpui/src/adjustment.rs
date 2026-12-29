@@ -8,7 +8,7 @@ use crate::{
 use foil_project::{
     session::{
         ChannelId, ClipId, Command, DeviceId, EditError, Param, Session,
-        effects::{EffectParameter, Scale},
+        effects::{BuiltInEffect, EffectParameter, MASTERING_LIMITER, Scale},
     },
     time::Time,
 };
@@ -78,6 +78,7 @@ pub(crate) enum Site {
     Slots,
     Transport,
     Header,
+    Mastering,
     /// A built-in effect's window. Keep it last: it closes each parameter's range.
     Effect,
 }
@@ -91,6 +92,7 @@ impl Site {
             Self::Slots => "slots",
             Self::Transport => "transport",
             Self::Header => "header",
+            Self::Mastering => "mastering",
             Self::Effect => "effect",
         }
     }
@@ -544,6 +546,17 @@ impl Adjustments {
         }
         for clip in session.clips() {
             self.add(session, clip.param(), &[Inspector, Editor], window, cx);
+        }
+        if session.mastering().is_some()
+            && let Some(ceiling) = BuiltInEffect::Limiter.parameter(1)
+        {
+            let ceiling = Param::Effect {
+                device: MASTERING_LIMITER,
+                parameter: ceiling,
+            };
+            for param in [Param::MasteringTarget, ceiling] {
+                self.add(session, param, &[Mastering], window, cx);
+            }
         }
     }
 
@@ -1427,7 +1440,7 @@ impl FoilApp {
             let label = m::parameter(&control.name, &readout_text(param, value, true));
             let units = matches!(
                 site,
-                Site::Inspector | Site::Editor | Site::Slots | Site::Effect
+                Site::Inspector | Site::Editor | Site::Slots | Site::Mastering | Site::Effect
             ) || site == Site::Strip && matches!(param, Param::Gain(_));
             return Some(
                 Button::new(control.readout_id.clone())
@@ -1471,6 +1484,7 @@ impl FoilApp {
                 self.session
                     .channels()
                     .iter()
+                    .chain(self.session.mastering())
                     .find(|channel| channel.inserts().contains(&DeviceId::Plugin(device)))?
                     .id(),
                 ChannelProperty::Value(param),
@@ -1493,7 +1507,11 @@ impl FoilApp {
                         value,
                         matches!(
                             site,
-                            Site::Inspector | Site::Editor | Site::Slots | Site::Effect
+                            Site::Inspector
+                                | Site::Editor
+                                | Site::Slots
+                                | Site::Mastering
+                                | Site::Effect
                         ),
                     )
                 }),

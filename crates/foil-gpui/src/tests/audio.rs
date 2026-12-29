@@ -22,6 +22,7 @@ mod document;
 mod editing;
 mod effects;
 mod history;
+mod mastering;
 mod music_workflow;
 mod recording;
 mod reference;

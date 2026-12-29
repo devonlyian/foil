@@ -29,6 +29,7 @@ mod import;
 pub mod media;
 pub mod midi;
 pub(crate) mod proposal;
+pub mod references;
 pub mod routing;
 pub mod storage;
 mod takes;

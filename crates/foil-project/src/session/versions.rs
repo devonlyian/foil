@@ -3,7 +3,12 @@ use std::{collections::HashSet, time::UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{media::MediaChanges, storage::ProjectFile, *};
+use super::{
+    media::MediaChanges,
+    references::{Reference, ReferenceError},
+    storage::ProjectFile,
+    *,
+};
 
 mod merge;
 mod passage;
@@ -438,6 +443,8 @@ pub struct VersionBook {
     pub(super) high_water: Counters,
     pub(super) branches: Vec<Branch>,
     pub(super) checkpoints: Vec<Checkpoint>,
+    pub(super) references: Vec<Reference>,
+    pub(super) next_reference: u64,
     instance: u64,
     generation: u64,
     explicit_generation: u64,
@@ -467,6 +474,8 @@ impl VersionBook {
                 working: None,
             }],
             checkpoints: Vec::new(),
+            references: Vec::new(),
+            next_reference: 1,
             instance,
             generation: 0,
             explicit_generation: 0,
@@ -477,6 +486,15 @@ impl VersionBook {
 
     pub(super) fn mark_loaded(&mut self) {
         self.saved_next_checkpoint = self.next_checkpoint;
+    }
+
+    /// Records a change to the document outside its music.
+    pub(super) fn touch(&mut self) -> Result<(), ReferenceError> {
+        let next = |generation: u64| generation.checked_add(1).ok_or(ReferenceError::Exhausted);
+        let (generation, explicit) = (next(self.generation)?, next(self.explicit_generation)?);
+        self.generation = generation;
+        self.explicit_generation = explicit;
+        Ok(())
     }
 
     pub const fn active_branch(&self) -> BranchId {

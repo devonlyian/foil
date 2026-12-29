@@ -2475,3 +2475,94 @@ fn a_v19_project_opens_and_cannot_contain_mix_approvals() {
         ));
     }
 }
+
+#[test]
+fn references_return_with_the_project_and_follow_its_folder() {
+    let folder = tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let home = root.join("before");
+    fs::create_dir(&home).unwrap();
+    let inside = home.join("inside.wav");
+    fs::write(&inside, b"sound").unwrap();
+    let missing = root.join("missing.wav");
+    let mut session = Session::empty();
+    let id = session.add_reference(&inside).unwrap();
+    session.set_reference_start(id, at(7)).unwrap();
+    session.add_reference(&missing).unwrap();
+    let path = save_project(
+        session.to_project_file().unwrap(),
+        SaveTarget::Existing(home.join("song.foil")),
+    )
+    .unwrap();
+    let load = |path: &Path| {
+        read_project(path)
+            .unwrap()
+            .open(path.parent(), |_| None)
+            .unwrap()
+    };
+    let listed = |session: &Session| -> Vec<_> {
+        session
+            .references()
+            .iter()
+            .map(|reference| (reference.path().to_owned(), reference.start()))
+            .collect()
+    };
+    let mut opened = load(&path);
+    assert_eq!(listed(&opened), listed(&session));
+    assert!(!opened.dirty());
+    let next = opened.add_reference(&root.join("next.wav")).unwrap();
+    assert!(
+        opened.references()[..2]
+            .iter()
+            .all(|known| known.id() != next)
+    );
+
+    let moved = root.join("after");
+    fs::rename(&home, &moved).unwrap();
+    assert_eq!(
+        listed(&load(&moved.join("song.foil"))),
+        [(moved.join("inside.wav"), at(7)), (missing, Time::ZERO)]
+    );
+}
+
+#[test]
+fn a_v20_project_opens_and_cannot_contain_references() {
+    let mut session = Session::empty();
+    let mut old = document(&session);
+    assert!(old.get("references").is_none());
+    old["format_version"] = 20.into();
+    assert!(open(&old).unwrap().references().is_empty());
+
+    let root = tempdir().unwrap();
+    session.add_reference(&root.path().join("a.wav")).unwrap();
+    let wire = document(&session);
+    assert_eq!(open(&wire).unwrap().references(), session.references());
+    let mut legacy = wire.clone();
+    legacy["format_version"] = 20.into();
+    assert_eq!(
+        invalid_reason(&legacy),
+        "legacy project contains references"
+    );
+
+    let with_path = |path: &str| {
+        let mut wire = wire.clone();
+        wire["references"][0]["absolute_path"] = path.into();
+        wire
+    };
+    for relative in ["", "a.wav", "../a.wav", "C:a.wav", "\\a.wav"] {
+        assert_eq!(
+            invalid_reason(&with_path(relative)),
+            "invalid references",
+            "{relative}"
+        );
+    }
+    // From another system.
+    for path in ["/a.wav", "C:\\a.wav", "\\\\server\\share\\a.wav"] {
+        let opened = open(&with_path(path)).unwrap();
+        assert_eq!(opened.references()[0].path(), Path::new(path));
+    }
+    let mut crowded = wire;
+    let entry = crowded["references"][0].clone();
+    crowded["references"] = vec![entry; MAX_REFERENCES + 1].into();
+    assert_eq!(invalid_reason(&crowded), "invalid references");
+}

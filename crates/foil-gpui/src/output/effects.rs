@@ -528,7 +528,12 @@ impl FoilApp {
             {
                 continue;
             }
-            let Some(channel) = self.session.channels().iter().find(|channel| {
+            let mut channels = self
+                .session
+                .channels()
+                .iter()
+                .chain(self.session.mastering());
+            let Some(channel) = channels.find(|channel| {
                 channel.instrument_device() == Some(event.device)
                     || channel.inserts().contains(&event.device)
             }) else {

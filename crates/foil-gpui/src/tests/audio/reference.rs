@@ -19,11 +19,11 @@ use super::{
 use crate::messages::{Locale, reference as m};
 
 /// Eight seconds of 1 kHz at −23 dBFS, the same on both sides.
-fn loud(dir: &Path, name: &str) -> PathBuf {
+pub(super) fn loud(dir: &Path, name: &str) -> PathBuf {
     write_frames(dir, name, &sine(-23.))
 }
 
-fn add_reference(cx: &mut TestAppContext, h: AnyWindowHandle, path: &Path) {
+pub(super) fn add_reference(cx: &mut TestAppContext, h: AnyWindowHandle, path: &Path) {
     act(cx, h, |w, cx| w.click("reference-add", cx));
     choose_open_path(cx, path);
     cx.run_until_parked();

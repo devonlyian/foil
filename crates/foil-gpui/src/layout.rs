@@ -90,7 +90,7 @@ const OVERVIEW_HEIGHT: f32 = 32.;
 const MIN_TIMELINE: f32 = 400.;
 const MIN_UPPER: f32 = 240.;
 const MIN_INSPECTOR: f32 = 160.;
-const MIN_RIGHT: f32 = 288.;
+const MIN_RIGHT: f32 = 312.;
 const MIN_DOCK: f32 = 23.;
 const DEFAULT_DOCK: f32 = 423.;
 const DOCK_FRACTION: f32 = 0.57;
@@ -110,6 +110,7 @@ pub(crate) enum Side {
     History,
     Browser,
     Analysis,
+    Mastering,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,7 +138,7 @@ pub(crate) struct Panels {
     lane_height: Option<f32>,
     workspace: Workspace,
     inspector_width: Option<f32>,
-    side_widths: [Option<f32>; 4],
+    side_widths: [Option<f32>; 5],
     dock_heights: [Option<f32>; 2],
 }
 
@@ -151,7 +152,7 @@ impl Default for Panels {
             lane_height: None,
             workspace: Workspace::Arrange,
             inspector_width: None,
-            side_widths: [None; 4],
+            side_widths: [None; 5],
             dock_heights: [None; 2],
         }
     }

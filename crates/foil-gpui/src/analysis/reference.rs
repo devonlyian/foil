@@ -758,7 +758,7 @@ impl FoilApp {
 }
 
 /// Scrolls to the section it covers when the keyboard moves the focus into it.
-fn reveal_focused(
+pub(crate) fn reveal_focused(
     focus: &FocusHandle,
     revealed: &Rc<Cell<bool>>,
     scroll: &ScrollHandle,

@@ -34,6 +34,7 @@ use gpui_kit::{
 };
 use std::{cell::RefCell, collections::BTreeSet};
 
+pub(crate) mod mastering;
 mod racks;
 mod strip;
 pub(crate) use racks::bind_keys;
@@ -367,6 +368,7 @@ enum DeviceSite {
     Inspector,
     Slots,
     Dialog,
+    Mastering,
 }
 
 enum SlotList {
@@ -390,6 +392,7 @@ impl DeviceSite {
             Self::Inspector => "inspector",
             Self::Slots => "slots",
             Self::Dialog => "device",
+            Self::Mastering => "mastering",
         }
     }
 
@@ -397,6 +400,7 @@ impl DeviceSite {
         match self {
             Self::Inspector => Site::Inspector,
             Self::Slots => Site::Slots,
+            Self::Mastering => Site::Mastering,
             _ => Site::Strip,
         }
     }
@@ -1930,7 +1934,7 @@ impl FoilApp {
             )
             .icon(icon)
             .px_2(),
-            DeviceSite::Inspector | DeviceSite::Slots => button(
+            DeviceSite::Inspector | DeviceSite::Slots | DeviceSite::Mastering => button(
                 button_id,
                 if bypassed {
                     m::OFF.text(cx)

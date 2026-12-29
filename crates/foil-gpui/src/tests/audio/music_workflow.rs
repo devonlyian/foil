@@ -243,7 +243,7 @@ fn listen(
     });
 }
 
-async fn switch_branch(cx: &mut TestAppContext, h: AnyWindowHandle, branch: &str) {
+pub(super) async fn switch_branch(cx: &mut TestAppContext, h: AnyWindowHandle, branch: &str) {
     act(cx, h, |w, cx| pick_branch(w, cx, branch));
     cx.run_until_parked();
     act(cx, h, |w, cx| w.click("history-switch", cx));
@@ -253,7 +253,7 @@ async fn switch_branch(cx: &mut TestAppContext, h: AnyWindowHandle, branch: &str
     .await;
 }
 
-async fn branch_from_original(
+pub(super) async fn branch_from_original(
     cx: &mut TestAppContext,
     h: AnyWindowHandle,
     view: &Entity<FoilApp>,

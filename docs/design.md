@@ -10,7 +10,7 @@ This file holds rules that the code cannot state. Colors, sizes and breakpoints 
 | Bar and panel sizes, breakpoints, track heights | [`layout.rs`](../crates/foil-gpui/src/layout.rs) |
 | Mixer density thresholds and the fader scale | [`mixer.rs`](../crates/foil-gpui/src/mixer.rs) |
 
-Change the value there and do not copy it here. Planned Live and mastering screens are described in the [PRD](prd.md) §3 and §6, not in this file.
+Change the value there and do not copy it here. Planned Live screens are described in the [PRD](prd.md) §6.
 
 ## 1. Principles
 
@@ -53,7 +53,7 @@ Theme packs can change only the surface colors listed in [Languages and themes](
 
 ## 5. Window
 
-- From top to bottom: title bar, toolbar, body, bottom bar. The body holds the Inspector, the track headers and timeline, and one right panel (Browser, Assistant, History or Analysis).
+- From top to bottom: title bar, toolbar, body, bottom bar. The body holds the Inspector, the track headers and timeline, and one right panel (Browser, Assistant, History, Analysis or Mastering).
 - Edit and Mix share one dock below the timeline. Pressing the active one folds it. On a large window the Inspector runs beside both the timeline and the dock.
 - The smallest window is 640×480 and the default is 1280×800. When panels do not fit, `layout.rs` folds the Inspector, moves the right panel into a band, or replaces the timeline with one panel. Never scroll the whole window.
 - Switching panels does not interrupt playback, change routing or lose the selection, loop, zoom or panel sizes.
@@ -82,6 +82,7 @@ Theme packs can change only the surface colors listed in [Languages and themes](
 
 - The fader and meter take all remaining height. When a new row costs height, raise the density thresholds instead of shrinking the fader.
 - Every strip except Master names its output on a button. That button also changes the output and creates groups.
+- Master's output button opens Mastering. It shows whether mastering is active without changing the sound.
 - The fader and its meter share one scale, from −48 to +6 dB. The fader shows gain, never level.
 - The two meter bars show left and right, with a peak-hold line. The clip light comes on only for a real overload and stays on until it is reset.
 - Faders, sends and pan take arrow keys, Shift for fine steps, Home and End for the limits, and typed values. Double-click resets.

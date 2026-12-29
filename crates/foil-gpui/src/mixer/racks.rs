@@ -765,12 +765,11 @@ impl FoilApp {
                                 .ok();
                         }),
                 );
+                // The limiter keeps the end of the mastering chain.
+                let movable = channel.inserts().len() - usize::from(id == ChannelId::Mastering);
                 for (label, target) in [
                     (m::MOVE_UP, index.checked_sub(1)),
-                    (
-                        m::MOVE_DOWN,
-                        (index + 1 < channel.inserts().len()).then_some(index + 1),
-                    ),
+                    (m::MOVE_DOWN, (index + 1 < movable).then_some(index + 1)),
                 ] {
                     if let Some(target) = target {
                         let view = view.clone();

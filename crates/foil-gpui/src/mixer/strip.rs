@@ -1,8 +1,10 @@
 use super::*;
 use crate::{
     arrange::text_input,
-    layout::{INSPECTOR_CHANNEL_HEIGHT, MIX_CHANNEL_LIST_WIDTH, MIX_NAME_HEIGHT, MIX_RACK_HEADER},
-    messages::{Message, recording as rec},
+    layout::{
+        INSPECTOR_CHANNEL_HEIGHT, MIX_CHANNEL_LIST_WIDTH, MIX_NAME_HEIGHT, MIX_RACK_HEADER, Side,
+    },
+    messages::{Message, mastering, recording as rec},
     theme::{BODY_SIZE, CAPTION_SIZE, LABEL_SIZE, numeric_font},
 };
 
@@ -843,7 +845,13 @@ impl FoilApp {
                 if site != DeviceSite::Strip || demo {
                     return column.child(numbers);
                 }
-                let output = self.channel_output_button(site, channel, owner, window, cx);
+                // Master has no output to choose: its row opens the stage that follows it.
+                let output = if master {
+                    Some(self.mastering_button(cx).into_any_element())
+                } else {
+                    self.channel_output_button(site, channel, owner, window, cx)
+                        .map(IntoElement::into_any_element)
+                };
                 if compact {
                     // A compact strip has no row to spare: the output takes the number's.
                     return match output {
@@ -851,11 +859,38 @@ impl FoilApp {
                         None => column.child(numbers),
                     };
                 }
-                // Master's empty row keeps its fader level with the others.
                 column
                     .child(row().h_5().flex_none().children(output))
                     .child(numbers)
             })
+    }
+
+    fn mastering_button(&self, cx: &mut Context<Self>) -> Div {
+        let on = self.session.mastering_on();
+        let tooltip = if on {
+            mastering::STRIP_ON
+        } else {
+            mastering::STRIP_OFF
+        }
+        .text(cx);
+        let button = button("mix-mastering", "")
+            .h_5()
+            .w_full()
+            .min_w_0()
+            .tab_stop(true)
+            .selected(on)
+            .accessibility_label(tooltip)
+            .tooltip(tooltip)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(mastering::MASTERING.text(cx)),
+            )
+            .on_click(
+                cx.listener(|app, _, window, cx| app.side(Some(Side::Mastering), window, cx)),
+            );
+        div().flex_1().min_w_0().child(button)
     }
 
     fn strip_record_buttons(

@@ -683,9 +683,11 @@ impl FoilApp {
                 let Some(target) = self.session.channel(channel) else {
                     return;
                 };
+                // Mastering ends in its limiter, so a new effect goes before it.
+                let limiter = usize::from(channel == ChannelId::Mastering);
                 RoutingOp::Insert {
                     channel,
-                    index: target.inserts().len(),
+                    index: target.inserts().len() - limiter,
                     unit,
                 }
             }

@@ -29,6 +29,7 @@ use crate::{
 
 mod reference;
 use reference::ReferenceState;
+pub(crate) use reference::reveal_focused;
 
 /// Audio per background step; the progress is updated between steps.
 const STEP_SECONDS: u64 = 10;
@@ -106,7 +107,7 @@ impl AnalysisState {
             running: None,
             result: None,
             error: None,
-            selected: ChannelId::Master,
+            selected: ChannelId::Mastering,
             list_focus: cx.focus_handle().tab_stop(true),
             action_focus: cx.focus_handle().tab_stop(true),
             list: UniformListScrollHandle::new(),
@@ -122,7 +123,7 @@ impl AnalysisState {
         self.running = None;
         self.result = None;
         self.error = None;
-        self.selected = ChannelId::Master;
+        self.selected = ChannelId::Mastering;
         self.reference.reset();
     }
 
@@ -270,6 +271,7 @@ impl FoilApp {
             .session
             .channels()
             .iter()
+            .chain(self.session.mastering())
             .map(|channel| (channel.id(), channel.shared_name().into()))
             .collect();
         let total_frames = job.frame_count();
@@ -777,7 +779,7 @@ impl FoilApp {
             },
         ];
         // Only the mix is clipped on its way out; channels have room above full scale.
-        if channel.id == ChannelId::Master && !measured.overs.is_empty() {
+        if ix == 0 && !measured.overs.is_empty() {
             details.push(
                 Detail {
                     warning: true,
@@ -825,7 +827,7 @@ impl FoilApp {
         let locale = Locale::get(cx);
         let report = &result.report;
         let channel = &report.channels[ix];
-        if channel.id == ChannelId::Master {
+        if matches!(channel.id, ChannelId::Master | ChannelId::Mastering) {
             return None;
         }
         let section = column()
@@ -979,6 +981,7 @@ impl FoilApp {
 pub(crate) fn analysis_failed(error: AnalysisError) -> Notice {
     match error {
         AnalysisError::Empty => m::EMPTY.into(),
+        AnalysisError::Unmeasurable => crate::messages::mastering::UNMEASURABLE.into(),
         AnalysisError::MasterMuted => m::MASTER_MUTED.into(),
         AnalysisError::MissingMedia { .. } => m::MISSING_MEDIA.into(),
         error => Notice::detail(m::FAILED, error),

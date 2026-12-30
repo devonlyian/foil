@@ -26,6 +26,12 @@ fn anchor(start: Time, mode: AudioTempo, map: &TempoMap) -> Result<AudioAnchor, 
 }
 
 impl AudioPlacement {
+    /// The file clock a stretched placement follows: `file`, the tempo set for the whole file,
+    /// else the recording clock of its take. Clearing the file tempo therefore restores the take's.
+    pub fn effective_timing<'a>(&'a self, file: Option<&'a FileTiming>) -> Option<&'a FileTiming> {
+        file.or(self.take_timing())
+    }
+
     pub fn at(
         source: Range<Time>,
         start: Time,
@@ -167,52 +173,8 @@ impl Session {
                 .validate_duration(self.media[index].fingerprint().duration()?)
                 .map_err(EditError::InvalidTiming)?;
         }
-        // An explicit file tempo supersedes per-pass recorded clocks, but not pinned passages.
-        fn clear_pass(placement: &mut AudioPlacement) -> Result<(), EditError> {
-            if placement.take_timing().is_some()
-                && !matches!(placement.anchor(), AudioAnchor::Pinned { .. })
-            {
-                *placement = AudioPlacement::new(
-                    placement.source(),
-                    placement.anchor().clone(),
-                    None,
-                    placement.speed_ppm(),
-                )
-                .map_err(EditError::InvalidTiming)?;
-            }
-            Ok(())
-        }
-        let clear = |clips: &mut [Arc<Clip>], takes: &mut [Take]| -> Result<(), EditError> {
-            for clip in clips
-                .iter_mut()
-                .filter(|clip| matches!(clip.material(),Material::Wav(media) if *media==id))
-            {
-                if clip.placement().is_some_and(|p| p.take_timing().is_some())
-                    && let ClipSpan::Wav { placement, .. } = &mut Arc::make_mut(clip).span
-                {
-                    clear_pass(placement)?;
-                }
-            }
-            for take in takes.iter_mut().filter(|take| take.media() == id) {
-                clear_pass(&mut take.placement)?;
-            }
-            Ok(())
-        };
+        // Take clocks stay on their placements; see `AudioPlacement::effective_timing`.
         Arc::make_mut(&mut self.media)[index].file_timing = timing;
-        clear(
-            Arc::make_mut(&mut self.clips).as_mut_slice(),
-            Arc::make_mut(&mut self.takes).as_mut_slice(),
-        )?;
-        if !self.mix.frozen.is_empty() {
-            for frozen in Arc::make_mut(&mut self.mix)
-                .frozen
-                .values_mut()
-                .filter(|f| f.content.media().any(|source| source == id))
-            {
-                let content = &mut Arc::make_mut(frozen).content;
-                clear(&mut content.clips, &mut content.takes)?;
-            }
-        }
         self.reproject_audio()
     }
 
@@ -251,6 +213,17 @@ impl Session {
                     &self.media,
                     map,
                 )?;
+                // A hidden transition has to stay valid, or the saved song would not open again.
+                if !content.crossfades.is_empty() {
+                    let mut hidden = Session::empty();
+                    hidden.media = Arc::clone(&self.media);
+                    hidden.clips = Arc::new(content.clips.clone());
+                    hidden.takes = Arc::new(content.takes.clone());
+                    hidden.crossfades = content.crossfades.as_slice().into();
+                    if let Some(&(left, right)) = hidden.fade_faults().first() {
+                        return Err(EditError::TimingFade(left, right));
+                    }
+                }
                 if content.play_overlaps {
                     let mut track = Channel::plain(owner, "".into());
                     track.play_overlaps = true;

@@ -9,10 +9,17 @@ use crate::{
     session::{
         automation::{self, AutomationPoint, Curve, Envelope},
         editing::{ClipClipboard, ClipEdit, Operation, Selection},
-        timing::{AudioAnchor, AudioPlacement, AudioTempo, AudioWarp, FileTiming, PinnedWarp},
+        timing::{
+            AudioAnchor, AudioPlacement, AudioTempo, AudioWarp, BeatAnchor, FileTiming, PinnedWarp,
+        },
     },
-    time::{TempoPoint, TempoRate, TimeError, Transition},
+    time::{MIDI_PPQ, TICKS_PER_SECOND, TempoPoint, TempoRate, TimeError, Transition},
 };
+
+/// How far, in source ticks, a sampled beat grid may stray between two anchors: a frame at 48 kHz.
+const GRID_TOLERANCE: f64 = (TICKS_PER_SECOND / 48_000) as f64;
+/// The most anchors a [`FileTiming::Grid`] holds.
+const MAX_ANCHORS: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum PassageError {
@@ -324,8 +331,7 @@ fn bring_clips(
         .repin_audio(|media, audio, warp| {
             let file = match source_mode {
                 AudioTempo::Stretch => audio
-                    .take_timing()
-                    .or_else(|| version.media(media).and_then(MediaSource::file_timing))
+                    .effective_timing(version.media(media).and_then(MediaSource::file_timing))
                     .cloned(),
                 AudioTempo::Fixed | AudioTempo::Follow => None,
             };
@@ -335,8 +341,9 @@ fn bring_clips(
                 warp,
             };
             let repinned = if fit_audio {
+                let own = draft.media(media).and_then(MediaSource::file_timing);
                 heard
-                    .fit(audio, placement, target, target_mode)
+                    .fit(audio, placement, target, target_mode, own)
                     .map(|(audio, ticks)| (audio, Some(ticks)))
             } else {
                 heard.pin(audio).map(|audio| (audio, None))
@@ -374,13 +381,15 @@ impl Heard<'_> {
     }
 
     /// Puts the beats the piece had in its version onto the same beats of the bars in `target`.
-    /// Also returns the piece's new distance from the start of the passage.
+    /// Also returns the piece's new distance from the start of the passage. `own` is the tempo the
+    /// working copy sets for the whole file.
     fn fit(
         self,
         audio: &AudioPlacement,
         placement: &PassagePlacement,
         target: &TempoMap,
         mode: AudioTempo,
+        own: Option<&FileTiming>,
     ) -> Result<(AudioPlacement, u64), TimeError> {
         let source = audio.source();
         let heard_at = self.warp.song_at(source.start)?;
@@ -393,35 +402,36 @@ impl Heard<'_> {
             .checked_sub(placement.target.start.ticks())
             .ok_or(TimeError::Overflow)?;
 
-        // The clock that carries the piece's beats, and the speed it was played at.
-        let (map, origin, file, speed_ppm) = match audio.anchor() {
-            AudioAnchor::Pinned { warp, .. } => {
-                let speed = (u64::from(warp.speed_ppm()) * u64::from(audio.speed_ppm()) + 500_000)
-                    / 1_000_000;
-                (
-                    warp.map(),
-                    warp.original_start(),
-                    warp.file().cloned(),
-                    u32::try_from(speed).map_err(|_| TimeError::Overflow)?,
-                )
+        // The clock that carries the piece's beats in its version, and the speed that goes with
+        // it. A pasted piece has the beats it is heard on there, not those of the song it first
+        // came from.
+        let (clock, speed_ppm) = match (audio.anchor(), &self.file) {
+            (AudioAnchor::Pinned { warp, .. }, _)
+                if warp.file().is_some() && !self.warp.is_identity() =>
+            {
+                (self.beat_grid(source.clone())?, 1_000_000)
             }
-            _ => (self.map, heard_at, self.file, audio.speed_ppm()),
-        };
-        let (clock, speed_ppm) = match file {
-            Some(file) => (file, speed_ppm),
-            // Natural playback: the file's beats are those of the song it played in.
-            None => {
-                let speed = f64::from(speed_ppm) / 1_000_000.;
-                let song_start = Time::from_ticks((origin.ticks() as f64 * speed).round() as u64);
+            (AudioAnchor::Time(_) | AudioAnchor::Quarter(_), Some(file)) => {
+                (file.clone(), audio.speed_ppm())
+            }
+            // Natural playback: the file's beats are those of the song it plays in.
+            (anchor, _) => {
+                let mut speed = f64::from(audio.speed_ppm()) / 1_000_000.;
+                if let AudioAnchor::Pinned { warp, .. } = anchor {
+                    speed *= f64::from(warp.speed_ppm()) / 1_000_000.;
+                }
+                let song_start = Time::from_ticks((heard_at.ticks() as f64 * speed).round() as u64);
                 let clock = FileTiming::Recorded {
-                    map: at_speed(map, speed)?,
+                    map: at_speed(self.map, speed)?,
                     song_start,
                     source_start: source.start,
                 };
                 (clock, 1_000_000)
             }
         };
-        let fitted = if mode == AudioTempo::Stretch {
+        // A file tempo would replace the clock of a placement that follows the song, so only a
+        // pinned one can carry other beats then.
+        let fitted = if mode == AudioTempo::Stretch && own.is_none_or(|own| *own == clock) {
             let anchor = AudioAnchor::quarter_at(target, start)?;
             AudioPlacement::new(source, anchor, Some(clock), speed_ppm)?
         } else {
@@ -429,6 +439,84 @@ impl Heard<'_> {
             pinned_at(source, start, pinned)?
         };
         Ok((fitted, offset))
+    }
+
+    /// The beats `source` is heard on in this song, for audio whose own clock no longer runs
+    /// evenly here because it was pasted with the clock of yet another song.
+    fn beat_grid(&self, source: Range<Time>) -> Result<FileTiming, TimeError> {
+        let first = self.warp.song_at(source.start)?;
+        let last = self.warp.song_at(source.end)?;
+        let origin = self.map.beat_at(first);
+        let pulses = |quarter: f64| (quarter - origin) * MIDI_PPQ as f64;
+        // The last anchor stays at least half a pulse inside the source, which may end with its
+        // file; the grid's final interval carries on over the rest.
+        let length = pulses(self.map.beat_at(last));
+        let end = (length - 0.5).floor() as u64;
+        if end == 0 {
+            // Too short for two anchors.
+            let seconds = source.end.seconds() - source.start.seconds();
+            let bpm = 60. * length / MIDI_PPQ as f64 / seconds;
+            return Ok(FileTiming::Constant(TempoRate::from_bpm(bpm)?));
+        }
+        let position = |pulse: u64| -> Result<Time, TimeError> {
+            let time = self.map.time_at(origin + pulse as f64 / MIDI_PPQ as f64)?;
+            self.warp.source_at(time)
+        };
+
+        // The motion changes its law where this song, the pinned one or the file does.
+        let mut quarters: Vec<_> = self
+            .map
+            .linear_segments()
+            .map(|(quarter, ..)| quarter)
+            .collect();
+        let mut at = first.seconds();
+        while let Some(next) = self
+            .warp
+            .next_boundary(at)
+            .filter(|&next| next < last.seconds())
+        {
+            let ticks = (next * TICKS_PER_SECOND as f64).round() as u64;
+            quarters.push(self.map.beat_at(Time::from_ticks(ticks)));
+            at = next;
+        }
+        let mut stops: Vec<_> = quarters
+            .into_iter()
+            .map(|quarter| pulses(quarter).round())
+            .filter(|&pulse| pulse >= 1. && pulse < end as f64)
+            .map(|pulse| pulse as u64)
+            .chain([end])
+            .collect();
+        stops.sort_unstable();
+        stops.dedup();
+
+        // Halve every stretch between two stops until a straight line follows the sound.
+        let mut anchors = vec![BeatAnchor::new(source.start, 0)];
+        let (mut pulse, mut heard) = (0, source.start);
+        let mut pending = Vec::new();
+        for stop in stops {
+            pending.push((stop, position(stop)?));
+            while let Some(&(next, to)) = pending.last() {
+                let middle = pulse + (next - pulse) / 2;
+                if middle > pulse {
+                    let actual = position(middle)?;
+                    let share = (middle - pulse) as f64 / (next - pulse) as f64;
+                    let [from, until] = [heard, to].map(|time| time.ticks() as f64);
+                    if (actual.ticks() as f64 - from - share * (until - from)).abs()
+                        > GRID_TOLERANCE
+                    {
+                        pending.push((middle, actual));
+                        continue;
+                    }
+                }
+                if anchors.len() == MAX_ANCHORS {
+                    return Err(TimeError::MapLimit);
+                }
+                pending.pop();
+                anchors.push(BeatAnchor::new(to, next));
+                (pulse, heard) = (next, to);
+            }
+        }
+        Ok(FileTiming::Grid(anchors.into()))
     }
 }
 

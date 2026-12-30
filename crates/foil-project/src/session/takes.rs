@@ -115,9 +115,35 @@ impl Take {
                     return None;
                 }
             }
+            if !moves_alike(warp, &self.warp, start.seconds()..end.seconds()) {
+                return None;
+            }
         }
         Some(start..end)
     }
+}
+
+/// Whether two warps read the same source between the ends of `song`, in seconds. Both move
+/// smoothly between their boundaries, so a few positions in every such stretch tell them apart.
+fn moves_alike(a: &AudioWarp, b: &AudioWarp, song: Range<f64>) -> bool {
+    // Rounded anchors differ by up to a tick.
+    let slack = 1.5 / TICKS_PER_SECOND as f64;
+    let mut from = song.start;
+    while from < song.end {
+        let to = [a, b]
+            .into_iter()
+            .filter_map(|warp| warp.next_boundary(from))
+            .fold(song.end, f64::min);
+        let alike = [0.25, 0.5, 0.75, 1.].into_iter().all(|share| {
+            let at = from + share * (to - from);
+            (a.source_seconds(at) - b.source_seconds(at)).abs() <= slack
+        });
+        if !alike {
+            return false;
+        }
+        from = to;
+    }
+    true
 }
 
 #[derive(Debug, Clone)]

@@ -1,6 +1,10 @@
 //! Stored form of a song's tempo map, markers and audio timing, and of the root tempo view.
 
-use std::{collections::HashSet, ops::Range, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -306,21 +310,22 @@ impl From<TempoModeEntry> for AudioTempo {
 
 /// The distinct maps of one song, which its audio timing refers to by index.
 #[derive(Default)]
-pub(super) struct SourceMaps(Vec<TempoMap>);
+pub(super) struct SourceMaps {
+    maps: Vec<TempoMap>,
+    /// Index by the cached digest, so a song with many recording clocks does not compare them all.
+    indices: HashMap<[u8; 32], usize>,
+}
 
 impl SourceMaps {
     fn index(&mut self, map: &TempoMap) -> usize {
-        self.0
-            .iter()
-            .position(|known| known == map)
-            .unwrap_or_else(|| {
-                self.0.push(map.clone());
-                self.0.len() - 1
-            })
+        *self.indices.entry(map.digest()).or_insert_with(|| {
+            self.maps.push(map.clone());
+            self.maps.len() - 1
+        })
     }
 
     pub(super) fn finish(self) -> Option<Vec<MapEntry>> {
-        (!self.0.is_empty()).then(|| self.0.iter().map(MapEntry::capture).collect())
+        (!self.maps.is_empty()).then(|| self.maps.iter().map(MapEntry::capture).collect())
     }
 }
 

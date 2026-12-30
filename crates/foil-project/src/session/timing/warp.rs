@@ -159,8 +159,9 @@ pub struct AudioPlacement {
 }
 
 impl AudioPlacement {
-    /// `take_timing` overrides the media's file timing. On a pinned anchor `speed_ppm` multiplies
-    /// the pinned speed, so a fresh paste passes 1,000,000.
+    /// `take_timing` is the clock a recording or a passage gave this audio; the media's file
+    /// timing overrides it. On a pinned anchor `speed_ppm` multiplies the pinned speed, so a fresh
+    /// paste passes 1,000,000.
     pub fn new(
         source: Range<Time>,
         anchor: AudioAnchor,
@@ -446,7 +447,7 @@ impl AudioWarp {
             }
             anchor => {
                 let timing = match mode {
-                    AudioTempo::Stretch => placement.take_timing.as_ref().or(file),
+                    AudioTempo::Stretch => placement.effective_timing(file),
                     AudioTempo::Fixed | AudioTempo::Follow => None,
                 };
                 match timing {

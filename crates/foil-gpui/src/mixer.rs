@@ -1775,7 +1775,7 @@ impl FoilApp {
         let media = self.session.media(*media)?;
         let placement = clip.placement()?;
         let colors = palette(cx);
-        let timing = placement.take_timing().or_else(|| media.file_timing());
+        let timing = placement.effective_timing(media.file_timing());
         let stretched = self
             .session
             .channel(clip.channel())

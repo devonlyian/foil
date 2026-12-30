@@ -377,7 +377,7 @@ impl Session {
                 fade_in_ticks: 0,
                 fade_out_ticks: 0,
                 ..
-            } if *time == print.time && self.places_print(placement, time))
+            } if *time == print.time && self.places_print(clip, placement, time))
             && self.value(clip.param()) == Some(0.)
             && !self
                 .crossfades
@@ -386,15 +386,14 @@ impl Session {
     }
 
     /// Whether the printed file still plays whole, unstretched and where the freeze put it.
-    fn places_print(&self, placement: &AudioPlacement, time: &Range<Time>) -> bool {
+    /// Switching the frozen track's tempo mode only changes how the start is anchored.
+    fn places_print(&self, clip: &Clip, placement: &AudioPlacement, time: &Range<Time>) -> bool {
         let length = Time::from_ticks(time.end.ticks() - time.start.ticks());
-        AudioPlacement::at(
-            Time::ZERO..length,
-            time.start,
-            AudioTempo::Fixed,
-            &self.tempo,
-        )
-        .is_ok_and(|first| first == *placement)
+        let mode = self.channel(clip.channel).map(Channel::tempo_mode);
+        mode.and_then(|mode| {
+            AudioPlacement::at(Time::ZERO..length, time.start, mode, &self.tempo).ok()
+        })
+        .is_some_and(|first| first == *placement)
     }
 
     /// The first frozen track whose original could not come back next to the rest of the song.

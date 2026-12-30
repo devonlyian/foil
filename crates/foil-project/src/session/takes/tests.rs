@@ -2,7 +2,7 @@ use super::*;
 use crate::session::{
     editing::{ClipEdit, Edge, Operation, Selection},
     fixtures::{NEW_TRACK, add, at, media, recording_source, source},
-    timing::{AudioTempo, TimingChange, TimingEdit},
+    timing::{AudioAnchor, AudioTempo, BeatAnchor, PinnedWarp, TimingChange, TimingEdit},
 };
 
 fn pass(session: &Session, range: Range<u64>, tracks: Vec<RecordedTrack>) -> RecordedPass {
@@ -47,6 +47,49 @@ fn clip_at(session: &Session, track: ChannelId, time: Time) -> &Arc<Clip> {
 
 fn edit(session: &mut Session, operation: Operation) -> Result<(), EditError> {
     session.execute(Command::EditClips(ClipEdit::new(session, operation)))
+}
+
+#[test]
+fn tempo_map_review_a_take_is_not_heard_through_other_inner_motion() {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let id = track(&session, 0);
+    // Source 0..2 s is heard over 2..4 s.
+    record(&mut session, id, "A.wav", 0, 2, true);
+    let take = session.takes()[0].id();
+    // A clip pinned to the same ends, with its second second of source after `quarters`.
+    for (quarters, range) in [(2, Some(at(2)..at(4))), (1, None)] {
+        let beats = [(0, 0), (1, quarters), (2, 4)]
+            .map(|(second, quarter)| BeatAnchor::new(at(second), quarter * 960));
+        let pinned = PinnedWarp::new(
+            session.tempo().clone(),
+            at(2),
+            Some(FileTiming::Grid(beats.into())),
+            1_000_000,
+        )
+        .unwrap();
+        let anchor = AudioAnchor::Pinned {
+            start: at(2),
+            warp: Arc::new(pinned),
+        };
+        let next = AudioPlacement::new(at(0)..at(2), anchor, None, 1_000_000).unwrap();
+        let mapping = AudioWarp::new(&next, AudioTempo::Follow, None, session.tempo()).unwrap();
+        let clips = Arc::make_mut(&mut session.clips);
+        let ClipSpan::Wav {
+            placement, warp, ..
+        } = &mut Arc::make_mut(&mut clips[0]).span
+        else {
+            panic!("an audio clip");
+        };
+        (*placement, *warp) = (next, mapping);
+        assert_eq!(
+            session
+                .take(take)
+                .unwrap()
+                .active_range(&session.clips()[0]),
+            range
+        );
+    }
 }
 
 #[test]

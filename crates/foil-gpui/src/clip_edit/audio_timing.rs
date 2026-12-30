@@ -5,7 +5,7 @@ use std::ops::Range;
 use foil_project::{
     session::{
         ChannelId, Clip, ClipId, Command, EditError, Material, MediaId, Session,
-        timing::{AudioTempo, FileTiming, TimingChange, TimingEdit},
+        timing::{AudioAnchor, AudioTempo, FileTiming, TimingChange, TimingEdit},
     },
     time::{TempoMap, Time},
 };
@@ -249,17 +249,17 @@ fn track_list(session: &Session, tracks: &[ChannelId]) -> String {
 
 /// Clips and takes that follow the file's own tempo, and the tracks they are on.
 pub(crate) fn file_impact(session: &Session, media: MediaId, locale: Locale) -> String {
-    // A take's own recording clock wins over the file's.
+    let follows_file = |anchor: &AudioAnchor| !matches!(anchor, AudioAnchor::Pinned { .. });
     let clips = session.clips().iter().filter(|clip| {
         *clip.material() == Material::Wav(media)
             && clip
                 .placement()
-                .is_some_and(|placement| placement.take_timing().is_none())
+                .is_some_and(|placement| follows_file(placement.anchor()))
     });
     let takes = session
         .takes()
         .iter()
-        .filter(|take| take.media() == media && take.placement().take_timing().is_none());
+        .filter(|take| take.media() == media && follows_file(take.placement().anchor()));
     let tracks = affected_tracks(
         session,
         clips
@@ -433,7 +433,11 @@ impl FoilApp {
         };
         let source = media.fingerprint();
         let map = self.session.tempo();
-        let candidates = if media.file_timing().is_some() {
+        let Some(placement) = clip.placement() else {
+            return;
+        };
+        let timing = placement.effective_timing(media.file_timing());
+        let candidates = if timing.is_some() {
             Vec::new()
         } else {
             let name = source
@@ -449,7 +453,7 @@ impl FoilApp {
             };
             tempo_candidates(&name, length.seconds(), map, pulse)
         };
-        let initial = match media.file_timing() {
+        let initial = match timing {
             Some(FileTiming::Constant(rate)) => bpm_text(rate.bpm()),
             _ => String::new(),
         };

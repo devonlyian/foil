@@ -354,6 +354,126 @@ fn tempo_map_moved_and_pasted_crossfades_stay_joined_across_a_tempo_change() {
     }
 }
 
+#[test]
+fn tempo_map_review_pasting_into_another_tempo_keeps_the_beats_between_clips() {
+    // Two 2 s clips, four beats apart at 120 BPM, pasted at 60 BPM.
+    for (mode, pasted) in [
+        (AudioTempo::Fixed, [(20, 22, 0), (22, 24, 0)]),
+        (AudioTempo::Follow, [(20, 22, 0), (24, 26, 0)]),
+        (AudioTempo::Stretch, [(20, 24, 0), (24, 28, 0)]),
+    ] {
+        let (mut session, a, track) = audio(2);
+        set_mode(&mut session, track, mode);
+        commit(
+            &mut session,
+            Operation::Duplicate(whole(&[a])),
+            ClipAction::Duplicate,
+        );
+        let b = session.clips()[1].id();
+        let content = Arc::new(session.copy_clips(&whole(&[a, b])).unwrap());
+        timing(&mut session, TimingChange::Map(TempoMap::with_bpm(60)));
+        commit(
+            &mut session,
+            Operation::Paste {
+                content,
+                at: at(20),
+                track,
+            },
+            ClipAction::Paste,
+        );
+        assert_eq!(stack(&session, track)[2..], pasted, "{mode:?}");
+    }
+}
+
+#[test]
+fn tempo_map_review_a_pasted_rectangle_replaces_as_long_as_its_track_keeps_it() {
+    // Four beats copied at 60 BPM hold 1 s of audio and silence, and take 2 s at 120 BPM.
+    for (mode, resumes) in [(AudioTempo::Follow, 16), (AudioTempo::Fixed, 18)] {
+        let (mut session, _, track) = audio(1);
+        set_mode(&mut session, track, mode);
+        timing(&mut session, TimingChange::Map(TempoMap::with_bpm(60)));
+        let content = Arc::new(session.copy_clips(&range(&[track], 0, 4)).unwrap());
+        timing(&mut session, TimingChange::Map(TempoMap::with_bpm(120)));
+        add(
+            &mut session,
+            vec![wav("B.wav", 20)],
+            at(10),
+            Placement::Sequence {
+                target: Some(track),
+            },
+        );
+        commit(
+            &mut session,
+            Operation::Paste {
+                content,
+                at: at(14),
+                track,
+            },
+            ClipAction::Paste,
+        );
+        assert_eq!(
+            stack(&session, track),
+            [(0, 1, 0), (10, 14, 0), (14, 15, 0), (resumes, 30, 0)],
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn tempo_map_review_overlapping_placements_replace_a_clip_once() {
+    let (mut session, _, track) = audio(20);
+    for (name, second) in [("B.wav", 30), ("C.wav", 40)] {
+        add(
+            &mut session,
+            vec![wav(name, 4)],
+            at(second),
+            Placement::Sequence {
+                target: Some(track),
+            },
+        );
+    }
+    let [b, c] = [1, 2].map(|ix| session.clips()[ix].id());
+    layered(&mut session, move_to(whole(&[c]), track, 32)).unwrap();
+
+    let operation = move_to(whole(&[b, c]), track, 5);
+    let preview = session
+        .preview_clips(&ClipEdit::new(&session, operation.clone()))
+        .unwrap();
+    assert_eq!(preview.replaced(), &[(track, at(5)..at(11))]);
+    commit(&mut session, operation, ClipAction::Move);
+    assert_eq!(
+        stack(&session, track),
+        [(0, 5, 0), (5, 9, 0), (7, 11, 1), (11, 20, 0)]
+    );
+}
+
+#[test]
+fn tempo_map_review_unlinking_the_last_clip_keeps_the_song_end() {
+    let (mut session, a, track) = audio(10);
+    set_mode(&mut session, track, AudioTempo::Follow);
+    commit(&mut session, split(&[a], 2), ClipAction::Split);
+    let b = session.clips()[1].id();
+    commit(
+        &mut session,
+        Operation::SetCrossfade {
+            left: a,
+            right: b,
+            duration: at(1),
+        },
+        ClipAction::Crossfade,
+    );
+    // The transition holds the right clip away from its anchor, so deleting the left one
+    // rewrites it even though the edit never selected it.
+    timing(&mut session, TimingChange::Map(TempoMap::with_bpm(60)));
+    commit(
+        &mut session,
+        Operation::Delete(whole(&[a])),
+        ClipAction::Delete,
+    );
+    assert_clip(&session, b, 2..10, 2..10, 0.);
+    assert_eq!(session.end_time(), at(10));
+}
+
 fn wav(path: &str, seconds: u64) -> SourceInfo {
     source(path, 48_000, 48_000 * seconds)
 }

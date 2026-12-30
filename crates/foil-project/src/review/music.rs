@@ -18,7 +18,7 @@ use crate::{
         midi::{EventId, MidiCc, MidiNote, MidiPhrase, MidiTake},
         output_groups,
         routing::{PluginKey, PluginState, SendMode},
-        timing::{MarkerBase, MarkerTrack},
+        timing::{AudioAnchor, AudioPlacement, AudioTempo, FileTiming, MarkerBase, MarkerTrack},
         versions::{BranchId, CheckpointId, SongSnapshot},
     },
     time::{MeterChange, TempoMap, TempoPoint, Time},
@@ -48,6 +48,8 @@ pub enum ChannelProperty {
     Frozen,
     /// Whether overlapping audio on the track plays together.
     PlayOverlaps,
+    /// How the track's audio follows the song tempo.
+    TempoMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -62,6 +64,8 @@ pub enum ClipProperty {
     FadeOut,
     /// Which overlapping audio is in front.
     Layer,
+    /// The part of the source that plays and its manual speed.
+    Placement,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -71,6 +75,7 @@ pub enum TakeProperty {
     Kind,
     Source,
     Gain,
+    Placement,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -101,6 +106,10 @@ pub enum MusicChangeKey {
     Meter,
     /// The marker track as one column.
     Markers,
+    /// The musical clock of an audio source both versions use.
+    FileTiming(MediaId),
+    /// Whether added audio tracks stretch to the song tempo.
+    StretchNewTracks,
     Channel(ChannelId, ChannelProperty),
     Clip(ClipId, ClipProperty),
     Crossfade(ClipId, ClipId),
@@ -254,6 +263,11 @@ pub enum MusicValue {
         plugin: Option<AutomatedParameter>,
     },
     Toggle(bool),
+    TempoMode(AudioTempo),
+    /// `None` when the file's tempo is unknown.
+    FileTiming(Option<FileTiming>),
+    /// Where the source range sits is carried by the position row, not by this value.
+    Placement(AudioPlacement),
     /// The original a frozen track set aside, by an ID of its own.
     Frozen {
         source: ChannelId,
@@ -633,9 +647,10 @@ impl Playback {
 }
 
 /// Compares real project snapshots. Output is sorted by B's track order (then A-only tracks),
-/// earliest affected absolute time, and typed object/property ID. Global tempo, time signatures
-/// and markers come first, each as one row.
-/// Parent placement and tempo changes are not repeated as edits of unchanged relative MIDI data.
+/// earliest affected absolute time, and typed object/property ID. Global tempo, time signatures,
+/// markers, file timings and song options come first.
+/// Parent placement and tempo changes are not repeated as edits of unchanged relative MIDI data,
+/// nor as moves of audio that kept its anchor.
 pub fn compare(before: &SongSnapshot, after: &SongSnapshot) -> Vec<MusicChange> {
     let songs = [before, after];
     let mut changes = Vec::new();
@@ -643,6 +658,7 @@ pub fn compare(before: &SongSnapshot, after: &SongSnapshot) -> Vec<MusicChange> 
     compare_clips(songs, &mut changes);
     compare_takes(songs, &mut changes);
     compare_crossfades(songs, &mut changes);
+    compare_file_timings(songs, &mut changes);
 
     let mut track_order = HashMap::new();
     for track in [after, before].into_iter().flat_map(rows).map(Channel::id) {
@@ -1006,6 +1022,11 @@ fn compare_channels(songs: [&SongSnapshot; 2], changes: &mut Vec<MusicChange>) {
             channels.map(Channel::play_overlaps),
             MusicValue::Toggle,
         );
+        out.property(
+            key(P::TempoMode),
+            channels.map(Channel::tempo_mode),
+            MusicValue::TempoMode,
+        );
         let solo = songs.map(|song| song.solo(id));
         if solo[0] != solo[1] {
             if solo_mode[0] != solo_mode[1] {
@@ -1042,9 +1063,16 @@ fn compare_channels(songs: [&SongSnapshot; 2], changes: &mut Vec<MusicChange>) {
     });
 }
 
-/// The time signature and marker columns. Each side's range is empty and marks the first place
-/// the columns differ, so it can be revealed without adding to what has to be heard.
+/// The time signature and marker columns and the song's audio option. Each column side's range is
+/// empty and marks the first place the columns differ, so it can be revealed without adding to
+/// what has to be heard.
 fn compare_timing(songs: [&SongSnapshot; 2], changes: &mut Vec<MusicChange>) {
+    Rows::new(changes, Default::default()).property(
+        MusicChangeKey::StretchNewTracks,
+        songs.map(SongSnapshot::stretch_new_tracks),
+        MusicValue::Toggle,
+    );
+
     let tempos = songs.map(SongSnapshot::tempo);
     let meters = tempos.map(TempoMap::meters);
     if meters[0] != meters[1] {
@@ -1110,25 +1138,99 @@ fn clip_range(clip: &Clip) -> Option<MusicRange> {
         .map(|time| MusicRange::new(time, clip.pulse_range()))
 }
 
-fn clip_position(clip: &Clip) -> (ChannelId, Option<Range<u64>>, Option<Range<Time>>) {
-    let pulses = clip.pulse_range();
-    let time = if pulses.is_none() {
-        clip.time_range()
+/// Whether audio was moved on the timeline. Its seconds also change when the tempo map does,
+/// which is no move, so anchors of one kind are compared as written. A change of the track's
+/// tempo mode rewrites the anchor in another kind; then only a different start is a move.
+fn audio_moved(placements: [&AudioPlacement; 2], starts: [Time; 2]) -> bool {
+    let [old, new] = placements.map(AudioPlacement::anchor);
+    if std::mem::discriminant::<AudioAnchor>(old) == std::mem::discriminant(new) {
+        old != new
     } else {
-        None
-    };
-    (clip.channel(), pulses, time)
+        starts[0] != starts[1]
+    }
+}
+
+/// The source range, manual speed and own clock of a placement, without its position.
+fn same_audio(a: &AudioPlacement, b: &AudioPlacement) -> bool {
+    a.source() == b.source() && a.speed_ppm() == b.speed_ppm() && a.take_timing() == b.take_timing()
+}
+
+fn clip_moved(old: &Clip, new: &Clip) -> bool {
+    if old.channel() != new.channel() {
+        return true;
+    }
+    match (old.placement(), new.placement()) {
+        (Some(a), Some(b)) => audio_moved(
+            [a, b],
+            [old, new].map(|clip| clip.time_range().expect("WAV clip").start),
+        ),
+        _ => old.pulse_range() != new.pulse_range(),
+    }
+}
+
+/// Whether two sources are other audio. Where the source starts belongs to the placement.
+fn other_audio(a: WavSource, b: WavSource) -> bool {
+    (a.media, a.fingerprint) != (b.media, b.fingerprint)
+}
+
+fn media_source(song: &SongSnapshot, media: MediaId) -> Option<&MediaSource> {
+    let sources = song.media_sources();
+    let ix = sources.binary_search_by_key(&media, MediaSource::id).ok()?;
+    Some(&sources[ix])
 }
 
 fn wav_source(song: &SongSnapshot, media: MediaId, start: Time) -> WavSource {
-    let sources = song.media_sources();
-    let ix = sources
-        .binary_search_by_key(&media, MediaSource::id)
-        .expect("referenced WAV source");
     WavSource {
         media,
         start,
-        fingerprint: sources[ix].fingerprint().into(),
+        fingerprint: media_source(song, media)
+            .expect("referenced WAV source")
+            .fingerprint()
+            .into(),
+    }
+}
+
+/// The clock of each source both versions have. A source only one has arrives with its clips
+/// and takes.
+fn compare_file_timings(songs: [&SongSnapshot; 2], changes: &mut Vec<MusicChange>) {
+    for source in songs[1].media_sources() {
+        let media = source.id();
+        let Some(old) = media_source(songs[0], media) else {
+            continue;
+        };
+        let timings = [old.file_timing(), source.file_timing()];
+        if timings[0] == timings[1] {
+            continue;
+        }
+        let mut tracks = BTreeSet::new();
+        let locations = songs.map(|song| {
+            let mut range: Option<MusicRange> = None;
+            let clips = song
+                .clips()
+                .iter()
+                .filter(|clip| matches!(clip.material(), Material::Wav(used) if *used == media))
+                .filter_map(|clip| Some((clip.channel(), clip.time_range()?)));
+            for (track, time) in clips {
+                tracks.insert(track);
+                match &mut range {
+                    Some(range) => cover(&mut range.time, &time),
+                    None => range = Some(MusicRange::new(time, None)),
+                }
+            }
+            tracks.extend(
+                song.takes()
+                    .iter()
+                    .filter(|take| take.media() == media)
+                    .map(Take::track),
+            );
+            Location { track: None, range }
+        });
+        let mut out = Rows::new(changes, locations);
+        out.extra_tracks = tracks.into_iter().collect();
+        out.row(
+            MusicChangeKey::FileTiming(media),
+            timings.map(|timing| Some(MusicValue::FileTiming(timing.cloned()))),
+        );
     }
 }
 
@@ -1199,9 +1301,35 @@ fn compare_clips(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
                 [old, new].map(|clip| Some(MusicValue::Name(clip.shared_name()))),
             );
         }
-        out.position(key(P::Position), clip_position(old) != clip_position(new));
+        out.position(key(P::Position), clip_moved(old, new));
         let sources = sources.map(|source| source.expect("present clip"));
-        out.property(key(P::Source), sources, MusicValue::ClipSource);
+        let replaced = match sources {
+            [
+                ClipSource::Wav {
+                    source: a,
+                    take: old_take,
+                },
+                ClipSource::Wav {
+                    source: b,
+                    take: new_take,
+                },
+            ] => other_audio(a, b) || old_take != new_take,
+            [a, b] => a != b,
+        };
+        if replaced {
+            out.row(
+                key(P::Source),
+                sources.map(|source| Some(MusicValue::ClipSource(source))),
+            );
+        }
+        if let [Some(a), Some(b)] = [old.placement(), new.placement()]
+            && !same_audio(a, b)
+        {
+            out.row(
+                key(P::Placement),
+                [a, b].map(|placement| Some(MusicValue::Placement(placement.clone()))),
+            );
+        }
         out.property(key(P::Mute), [old.muted(), new.muted()], MusicValue::Toggle);
         out.property(key(P::Layer), [old.layer(), new.layer()], MusicValue::Layer);
         if old.param() == new.param() {
@@ -1405,7 +1533,7 @@ impl TakeRef<'_> {
         match self {
             Self::Wav(take) => MusicValue::WavTake {
                 kind: take.kind(),
-                source: wav_source(song, take.media(), take.source_start()),
+                source: wav_source(song, take.media(), take.placement().source().start),
                 gain_db: take.gain_db(),
             },
             Self::Midi(take) => MusicValue::MidiTake(take.clone()),
@@ -1436,19 +1564,29 @@ fn compare_takes(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
         );
         match takes {
             [Some(TakeRef::Wav(old)), Some(TakeRef::Wav(new))] => {
+                let placements = [old.placement(), new.placement()];
                 out.position(
                     key(P::Position),
-                    old.track() != new.track() || old.time_range() != new.time_range(),
+                    old.track() != new.track()
+                        || audio_moved(placements, [old, new].map(|take| take.time_range().start)),
                 );
                 out.property(key(P::Kind), [old.kind(), new.kind()], MusicValue::TakeKind);
-                out.property(
-                    key(P::Source),
-                    [
-                        wav_source(songs[0], old.media(), old.source_start()),
-                        wav_source(songs[1], new.media(), new.source_start()),
-                    ],
-                    MusicValue::WavSource,
-                );
+                let sources = [
+                    wav_source(songs[0], old.media(), placements[0].source().start),
+                    wav_source(songs[1], new.media(), placements[1].source().start),
+                ];
+                if other_audio(sources[0], sources[1]) {
+                    out.row(
+                        key(P::Source),
+                        sources.map(|source| Some(MusicValue::WavSource(source))),
+                    );
+                }
+                if !same_audio(placements[0], placements[1]) {
+                    out.row(
+                        key(P::Placement),
+                        placements.map(|placement| Some(MusicValue::Placement(placement.clone()))),
+                    );
+                }
                 out.property(
                     key(P::Gain),
                     [old.gain_db(), new.gain_db()],

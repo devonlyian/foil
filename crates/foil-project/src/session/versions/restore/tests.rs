@@ -550,6 +550,9 @@ pub(in crate::session::versions) fn arrangements() -> [SongSnapshot; 2] {
         );
     }
     let [a, b] = [0, 1].map(|ix| session.channels()[ix].id());
+    for id in [a, b] {
+        timing(&mut session, TimingChange::TrackMode(id, AudioTempo::Fixed));
+    }
     let left = session.clips()[0].id();
     let other = session.clips()[1].id();
     clip_edit(

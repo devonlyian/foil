@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 pub(crate) mod actions;
 mod form;
+pub(crate) use form::{bpm_text, parse_bpm};
 mod pointer;
 mod rows;
 use self::{form::Form, pointer::Drag};

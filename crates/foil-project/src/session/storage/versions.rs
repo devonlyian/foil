@@ -128,16 +128,24 @@ impl CapturedVersions {
         &self,
         working: &SongSnapshot,
     ) -> (Vec<MediaEntry>, BTreeMap<Key, MediaEntry>) {
-        let capture = |media: &MediaSource| {
-            MediaEntry::capture(media).expect("capture validated media paths")
+        // Map indices count per song, so each entry matches the one `encode` writes.
+        let capture = |media: &MediaSource, maps: &mut SourceMaps| {
+            MediaEntry::capture(media, maps).expect("capture validated media paths")
         };
-        let root = working.media_in_use().map(capture).collect();
+        let mut maps = SourceMaps::default();
+        let root = working
+            .media_in_use()
+            .map(|media| capture(media, &mut maps))
+            .collect();
         let mut objects = BTreeMap::new();
-        for media in self.songs().flat_map(SongSnapshot::media_in_use) {
-            let entry = Object::Media(capture(media));
-            let (key, _) = digest(&entry).expect("serialize a media entry");
-            if let Object::Media(entry) = entry {
-                objects.entry(key).or_insert(entry);
+        for song in self.songs() {
+            let mut maps = SourceMaps::default();
+            for media in song.media_in_use() {
+                let entry = Object::Media(capture(media, &mut maps));
+                let (key, _) = digest(&entry).expect("serialize a media entry");
+                if let Object::Media(entry) = entry {
+                    objects.entry(key).or_insert(entry);
+                }
             }
         }
         (root, objects)
@@ -282,6 +290,18 @@ struct SongEntry {
         skip_serializing_if = "Option::is_none"
     )]
     timing: Option<TimingEntry>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source_maps: Option<Vec<MapEntry>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    stretch_new_tracks: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -397,6 +417,8 @@ impl SongEntry {
             versions: None,
             timing: self.timing.clone(),
             tempo_view: None,
+            source_maps: self.source_maps.clone(),
+            stretch_new_tracks: self.stretch_new_tracks,
         }
     }
 }
@@ -434,6 +456,8 @@ impl Encoder {
                 .transpose()?,
             merged: snapshot.0.merged.to_vec(),
             timing: song.timing,
+            source_maps: song.source_maps,
+            stretch_new_tracks: song.stretch_new_tracks,
         };
         let (key, bytes) = digest(&entry)?;
         if let std::collections::btree_map::Entry::Vacant(slot) = self.songs.entry(key.clone()) {
@@ -694,6 +718,19 @@ impl VersionWire {
 
     pub(super) fn has_timing(&self) -> bool {
         self.songs.values().any(|song| song.timing.is_some())
+    }
+
+    pub(super) fn has_audio_timing(&self) -> bool {
+        self.songs
+            .values()
+            .any(|song| song.source_maps.is_some() || song.stretch_new_tracks.is_some())
+            || self.objects.values().any(|object| match object {
+                Object::Track(track) => track.tempo_mode.is_some(),
+                Object::Media(media) => media.file_timing.is_some(),
+                Object::Clip(clip) => clip.placement.is_some(),
+                Object::Take(take) => take.placement.is_some(),
+                _ => false,
+            })
     }
 
     pub(super) fn has_layers(&self) -> bool {

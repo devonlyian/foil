@@ -10,6 +10,7 @@ use foil_project::{
         Command, EditError,
         editing::{ClipEdit, ClipPreview, Edge, EditBasis, Operation, Selection},
         midi::MidiEdit,
+        timing::{AudioTempo, FileTiming},
     },
     time::TempoMap,
 };
@@ -160,6 +161,8 @@ struct MoveFrom {
     selection: Selection,
     at: Time,
     row: usize,
+    /// Where the grabbed clip's first detected downbeat sounds; it snaps instead of `at`.
+    sync: Option<Time>,
 }
 
 enum Kind {
@@ -323,10 +326,44 @@ impl Gesture {
                     .checked_add_signed(delta)
                     .and_then(|ix| app.time.tracks().get(ix).copied())
                     .ok_or(EditError::TrackBounds)?;
-                Ok(Target::Move {
-                    at: offset(from.at, false)?,
-                    track,
-                })
+                let snapping = horizontal && self.geometry.viewport.snap_enabled && !shift;
+                let at = match from.sync.filter(|_| snapping) {
+                    None => offset(from.at, false)?,
+                    Some(sync) => {
+                        let raw = tempo.beat_at(from.at) + (beat - self.beat);
+                        if raw < 0. {
+                            return Err(EditError::ClipBounds);
+                        }
+                        let at_beat =
+                            |beat: f64| tempo.time_at(beat).map_err(|_| EditError::ClipBounds);
+                        let snap = |beat| self.geometry.viewport.snap_beat(beat, false, tempo);
+                        // The downbeat's lead is musical where the length follows the
+                        // tempo, and elapsed time otherwise.
+                        if app
+                            .session
+                            .channel(track)
+                            .is_some_and(|track| track.tempo_mode() == AudioTempo::Stretch)
+                        {
+                            let lead = tempo.beat_at(sync) - tempo.beat_at(from.at);
+                            let start = snap(raw + lead) - lead;
+                            if start < 0. {
+                                return Err(EditError::ClipBounds);
+                            }
+                            at_beat(start)?
+                        } else {
+                            let lead = sync.ticks() - from.at.ticks();
+                            let point = tempo.beat_at(Time::from_ticks(
+                                at_beat(raw)?.ticks().saturating_add(lead),
+                            ));
+                            at_beat(snap(point))?
+                                .ticks()
+                                .checked_sub(lead)
+                                .map(Time::from_ticks)
+                                .ok_or(EditError::ClipBounds)?
+                        }
+                    }
+                };
+                Ok(Target::Move { at, track })
             }
             Kind::Trim { from, .. } => Ok(Target::At(offset(*from, false)?)),
             Kind::Split(_) => Ok(Target::At(time(beat, shift)?)),
@@ -554,6 +591,32 @@ impl FoilApp {
         Some((self.time.order[ix], beat))
     }
 
+    /// The song position of the first detected downbeat inside an audio clip.
+    fn downbeat_sync(&self, id: ClipId) -> Option<Time> {
+        let clip = self.session.clip(id)?;
+        let Material::Wav(media) = *clip.material() else {
+            return None;
+        };
+        let placement = clip.placement()?;
+        let timing = placement
+            .take_timing()
+            .or_else(|| self.session.media(media)?.file_timing())?;
+        let FileTiming::Grid(anchors) = timing else {
+            return None;
+        };
+        // The file stores no signature: its bars are those of the song under the clip.
+        let tempo = self.session.tempo();
+        let pulse = tempo.pulse_at(clip.time_range()?.start).ok()?;
+        let bar = tempo.meter_at(pulse).bar_pulses();
+        let source = placement.source();
+        let first = anchors.partition_point(|anchor| anchor.source() < source.start);
+        let downbeat = anchors[first..]
+            .iter()
+            .take_while(|anchor| anchor.source() < source.end)
+            .find(|anchor| anchor.pulse().is_multiple_of(bar))?;
+        clip.audio_warp()?.song_at(downbeat.source()).ok()
+    }
+
     pub(super) fn begin_clip_gesture(
         &mut self,
         track: ChannelId,
@@ -648,6 +711,7 @@ impl FoilApp {
                 selection: edit.selection.as_ref().unwrap().clone(),
                 at: time.start,
                 row: self.time.track_index(tracks[0]).unwrap(),
+                sync: None,
             })
         } else {
             match (tool, clip) {
@@ -703,6 +767,7 @@ impl FoilApp {
                             selection: Selection::Clips(ids.cloned().unwrap_or_else(|| vec![id])),
                             at,
                             row: top_row,
+                            sync: self.downbeat_sync(id),
                         })
                     }
                 }

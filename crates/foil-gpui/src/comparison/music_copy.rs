@@ -7,7 +7,7 @@ use foil_project::{
     session::{
         ChannelId, Param, Session, TakeKind,
         automation::Interpolation,
-        timing::{Marker, MarkerBase},
+        timing::{AudioPlacement, AudioTempo, FileTiming, Marker, MarkerBase},
         versions::{PassagePlacement, SongSnapshot},
     },
     time::{TempoMap, TempoRate, Time, Transition},
@@ -319,6 +319,25 @@ catalog! { "changes":
         "{read} · 점 {points}개 · {pulse}펄스: {value} · {shape}";
     pub(super) const PLAY_OVERLAPS = "Play overlaps", "겹친 오디오 함께 재생";
     pub(super) const LAYER = "Layer", "겹침 순서";
+    pub(super) const TRACK_TEMPO = "Track tempo mode", "트랙 템포 방식";
+    pub(super) const TEMPO_FIXED = "Don’t follow", "고정";
+    pub(super) const TEMPO_FOLLOW = "Follow", "시작만 따라가기";
+    pub(super) const TEMPO_STRETCH = "Timestretch", "길이도 맞추기";
+    pub(super) const FILE_TEMPO = "File tempo", "파일 템포";
+    pub(super) const NO_FILE_TEMPO = "No file tempo", "파일 템포 없음";
+    pub(super) const DETECTED_BEATS = "Detected beats · {count}", "감지한 박 · {count}개";
+    pub(super) const RECORDED_TEMPO = "Recorded tempo map", "녹음 템포 맵";
+    pub(super) const STRETCH_NEW_TRACKS =
+        "Stretch audio files to song tempo",
+        "새 트랙의 오디오를 곡 템포에 맞추기";
+    pub(super) const AUDIO_PLACEMENT = "Audio range and speed", "오디오 구간·속도";
+    pub(super) const STRETCH_RANGE =
+        "“{clip}” would stretch too far. Choose a closer tempo or Follow.",
+        "‘{clip}’의 늘임 비율이 범위를 벗어납니다. 더 가까운 템포나 시작만 따라가기를 선택하세요.";
+    pub(super) const FIT_AUDIO = "Fit audio to beats", "오디오를 박에 맞추기";
+    pub(super) const AUDIO_FITS =
+        "Audio fits the bars: it ends at {position}.",
+        "오디오를 박에 맞춥니다: {position}에서 끝납니다.";
     pub(super) const TOGGLED_ON = "On", "켜짐";
     pub(super) const TOGGLED_OFF = "Off", "꺼짐";
 }
@@ -574,6 +593,16 @@ pub(super) fn audio_end(
     })
 }
 
+pub(super) fn stretch_range(locale: Locale, clip: &str) -> String {
+    sentence!(locale, STRETCH_RANGE, clip)
+}
+
+/// Where audio stretched over the replaced bars ends.
+pub(super) fn audio_fits(locale: Locale, tempo: &TempoMap, placement: &PassagePlacement) -> String {
+    let position = position(placement.target.end, tempo);
+    sentence!(locale, AUDIO_FITS, position)
+}
+
 /// The effect of taking a change back from A.
 pub(super) const fn reversed(kind: MusicChangeKind) -> MusicChangeKind {
     match kind {
@@ -768,6 +797,8 @@ pub(super) fn property(key: MusicChangeKey) -> Message {
         MusicChangeKey::Tempo => TEMPO,
         MusicChangeKey::Meter => TIME_SIGNATURE,
         MusicChangeKey::Markers => MARKERS,
+        MusicChangeKey::FileTiming(_) => FILE_TEMPO,
+        MusicChangeKey::StretchNewTracks => STRETCH_NEW_TRACKS,
         MusicChangeKey::Channel(ChannelId::Mastering, ChannelProperty::Presence) => {
             messages::mastering::MASTERING
         }
@@ -793,6 +824,7 @@ pub(super) fn property(key: MusicChangeKey) -> Message {
             ChannelProperty::Active => messages::mastering::APPLY,
             ChannelProperty::Frozen => FREEZE,
             ChannelProperty::PlayOverlaps => PLAY_OVERLAPS,
+            ChannelProperty::TempoMode => TRACK_TEMPO,
         },
         MusicChangeKey::Clip(_, property) => match property {
             ClipProperty::Presence => CLIP,
@@ -804,6 +836,7 @@ pub(super) fn property(key: MusicChangeKey) -> Message {
             ClipProperty::FadeIn => messages::adjustment::FADE_IN,
             ClipProperty::FadeOut => messages::adjustment::FADE_OUT,
             ClipProperty::Layer => LAYER,
+            ClipProperty::Placement => AUDIO_PLACEMENT,
         },
         MusicChangeKey::Crossfade(..) => messages::adjustment::CROSSFADE,
         MusicChangeKey::Take(_, property) => match property {
@@ -811,6 +844,7 @@ pub(super) fn property(key: MusicChangeKey) -> Message {
             TakeProperty::Position => POSITION,
             TakeProperty::Source => SOURCE,
             TakeProperty::Gain => messages::adjustment::GAIN,
+            TakeProperty::Placement => AUDIO_PLACEMENT,
         },
         MusicChangeKey::Note(_, property) => match property {
             NoteProperty::Presence => NOTE,
@@ -841,6 +875,33 @@ fn source_label(source: ClipSource) -> String {
             )
         }
     }
+}
+
+fn file_timing_label(locale: Locale, timing: Option<&FileTiming>) -> String {
+    match timing {
+        None => NO_FILE_TEMPO.in_locale(locale).into(),
+        Some(FileTiming::Constant(rate)) => format!("{} BPM", round_bpm(rate.bpm())),
+        Some(FileTiming::Grid(beats)) => {
+            let count = beats.len();
+            sentence!(locale, DETECTED_BEATS, count)
+        }
+        Some(FileTiming::Recorded { .. }) => RECORDED_TEMPO.in_locale(locale).into(),
+    }
+}
+
+fn placement_label(locale: Locale, placement: &AudioPlacement) -> String {
+    let source = placement.source();
+    let mut label = format!(
+        "{:.3}–{:.3}s · {}×",
+        source.start.seconds(),
+        source.end.seconds(),
+        f64::from(placement.speed_ppm()) / 1e6
+    );
+    if let Some(timing) = placement.take_timing() {
+        label.push_str(" · ");
+        label.push_str(&file_timing_label(locale, Some(timing)));
+    }
+    label
 }
 
 fn take_label(locale: Locale, kind: TakeKind) -> &'static str {
@@ -1073,6 +1134,15 @@ pub(super) fn value(
         MusicValue::Toggle(on) => if *on { TOGGLED_ON } else { TOGGLED_OFF }
             .in_locale(locale)
             .into(),
+        MusicValue::TempoMode(mode) => match mode {
+            AudioTempo::Fixed => TEMPO_FIXED,
+            AudioTempo::Follow => TEMPO_FOLLOW,
+            AudioTempo::Stretch => TEMPO_STRETCH,
+        }
+        .in_locale(locale)
+        .into(),
+        MusicValue::FileTiming(timing) => file_timing_label(locale, timing.as_ref()),
+        MusicValue::Placement(placement) => placement_label(locale, placement),
         MusicValue::Position => side.range.as_ref().map_or_else(
             || "—".into(),
             |span| {

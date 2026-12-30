@@ -1,7 +1,8 @@
 use crate::session::fixtures::{NEW_TRACK, add, at, batch, media, source};
 
 use super::*;
-use crate::session::timing::{TimingChange, TimingEdit};
+use crate::session::timing::{AudioTempo, FileTiming, TimingChange, TimingEdit};
+use crate::time::TempoRate;
 
 fn wav(path: &str) -> SourceInfo {
     source(path, 48_000, 48_000)
@@ -190,6 +191,90 @@ fn tempo_map_layered_import_refuses_more_voices_than_a_track_can_play() {
     );
     assert_eq!(session.revision(), revision);
     assert_eq!(session.clips().len(), MAX_WAV_VOICES_PER_TRACK);
+}
+
+fn rate(bpm: f64) -> TempoRate {
+    TempoRate::from_bpm(bpm).unwrap()
+}
+
+fn change(session: &mut Session, change: TimingChange) {
+    let edit = TimingEdit::new(session, change).unwrap();
+    session.execute(Command::Timing(Box::new(edit))).unwrap();
+}
+
+fn import_at_tempo(session: &mut Session, sources: &[SourceInfo], at: Time, to: Placement) {
+    let tempos = vec![Some(rate(120.)); sources.len()];
+    let (origin, revision) = (session.origin(), session.revision());
+    let batch = ImportBatch::new(origin, revision, sources.to_vec(), at, to)
+        .with_tempos(tempos)
+        .unwrap();
+    session.execute(Command::Import(batch)).unwrap();
+}
+
+#[test]
+fn tempo_map_new_tracks_follow_or_stretch_and_sequences_start_at_the_heard_end() {
+    let files = [wav("a.wav"), wav("b.wav")];
+    for (stretch, mode, ranges) in [
+        (false, AudioTempo::Follow, [at(0)..at(1), at(1)..at(2)]),
+        (true, AudioTempo::Stretch, [at(0)..at(2), at(2)..at(4)]),
+    ] {
+        let mut session = Session::empty();
+        session.execute(Command::SetTempo(60)).unwrap();
+        change(&mut session, TimingChange::StretchNewTracks(stretch));
+        import_at_tempo(&mut session, &files, Time::ZERO, NEW_TRACK);
+        let target = session.clips()[0].channel();
+        assert_eq!(session.channel(target).unwrap().tempo_mode(), mode);
+        let heard: Vec<_> = session
+            .clips()
+            .iter()
+            .map(|clip| clip.time_range().unwrap())
+            .collect();
+        assert_eq!(heard, ranges);
+        assert_eq!(session.end_time(), ranges[1].end);
+
+        // The track keeps its own mode when the setting for new tracks changes.
+        change(&mut session, TimingChange::StretchNewTracks(!stretch));
+        let lane = Placement::Sequence {
+            target: Some(target),
+        };
+        import_at_tempo(&mut session, &files[..1], at(8), lane);
+        let added = session.clips()[2].time_range().unwrap();
+        assert_eq!(
+            added.end.ticks() - added.start.ticks(),
+            ranges[0].end.ticks()
+        );
+
+        session.execute(Command::Undo).unwrap();
+        session.execute(Command::Undo).unwrap();
+        session.execute(Command::Undo).unwrap();
+        assert!(session.clips().is_empty());
+        assert!(session.media_sources().is_empty());
+        assert_eq!(session.channels().len(), 1);
+        session.execute(Command::Redo).unwrap();
+        assert_eq!(session.clips()[1].time_range(), Some(ranges[1].clone()));
+    }
+}
+
+#[test]
+fn tempo_map_reimport_shares_media_and_keeps_the_tempo_given_by_the_user() {
+    let mut session = Session::empty();
+    let file = [wav("loop.wav")];
+    import_at_tempo(&mut session, &file, Time::ZERO, NEW_TRACK);
+    let id = media(&session.clips()[0]);
+    let timing = |session: &Session| session.media(id).unwrap().file_timing().cloned();
+    assert_eq!(timing(&session), Some(FileTiming::Constant(rate(120.))));
+
+    let chosen = Some(FileTiming::Constant(rate(90.)));
+    change(&mut session, TimingChange::File(id, chosen.clone()));
+    import_at_tempo(&mut session, &file, at(2), NEW_TRACK);
+    assert_eq!(media(&session.clips()[1]), id);
+    assert_eq!(session.media_sources().len(), 1);
+    assert_eq!(timing(&session), chosen);
+
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(timing(&session), chosen);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(timing(&session), Some(FileTiming::Constant(rate(120.))));
 }
 
 #[test]

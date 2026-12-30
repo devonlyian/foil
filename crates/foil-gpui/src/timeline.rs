@@ -34,7 +34,7 @@ use crate::{
     app_assets::StudioIcon,
     arrange::{FoilApp, Inspector, Overview, button, column, row, toolbar_icon_button},
     browser::InstrumentDrag,
-    clip_edit::{ToggleClipSelection, Tool, menu::tool_menu},
+    clip_edit::{ToggleClipSelection, Tool, audio_timing::track_tempo_menu, menu::tool_menu},
     document::PrintRequest,
     editor::material,
     import::ImportTarget,
@@ -43,9 +43,10 @@ use crate::{
         RULER_STRIP_HEIGHT, RULER_TICKS_HEIGHT,
     },
     messages::{
-        self, Locale, analysis as analysis_copy, clip_edit as edit_copy, editor as piano_copy,
-        import as import_copy, mixer as mixer_copy, overlaps as overlap_copy, print as print_copy,
-        recording as rec, timeline as m, transport::elapsed_time,
+        self, Locale, analysis as analysis_copy, audio_timing as timing_copy,
+        clip_edit as edit_copy, editor as piano_copy, import as import_copy, mixer as mixer_copy,
+        overlaps as overlap_copy, print as print_copy, recording as rec, timeline as m,
+        transport::elapsed_time,
     },
     recording::RecordingSetup,
     theme::{CAPTION_SIZE, MONO, Palette, RULER_TEXT_SIZE, palette, unit},
@@ -2173,6 +2174,7 @@ impl FoilApp {
             .read(cx)
             .clone();
         let globals = (!demo).then(|| self.global_controls(layout, window, cx));
+        let stretch_new = self.session.stretch_new_tracks();
         let settings = toolbar_icon_button(
             "arrange-track-options",
             StudioIcon::Settings,
@@ -2198,6 +2200,21 @@ impl FoilApp {
             } else {
                 let menu =
                     menu.menu_with_enable(rec::SETUP.text(cx), Box::new(RecordingSetup), !busy);
+                let view = menu_view.clone();
+                let menu = menu.item(
+                    PopupMenuItem::new(timing_copy::STRETCH_NEW.text(cx))
+                        .checked(stretch_new)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            let view = view.clone();
+                            window.defer(cx, move |window, cx| {
+                                view.update(cx, |app, cx| {
+                                    app.toggle_stretch_new_tracks(window, cx)
+                                })
+                                .ok();
+                            });
+                        }),
+                );
                 let menu = Self::automation_menu(menu, menu_view.clone(), options.clone(), cx);
                 match menu_view.upgrade().map(|app| app.read(cx).selected) {
                     Some(track) if track.is_source() => {
@@ -3778,15 +3795,20 @@ impl FoilApp {
         let safe = self.session.solo_safe(id);
         let instrument = !self.session.is_demo() && channel.is_instrument();
         let prints = !self.session.is_demo() && id.is_source();
-        let overlaps = (!self.session.is_demo() && channel.is_audio_track())
-            .then(|| (channel.play_overlaps(), self.recording_busy()));
+        let audio = (!self.session.is_demo() && channel.is_audio_track()).then(|| {
+            (
+                channel.play_overlaps(),
+                channel.tempo_mode(),
+                self.recording_busy(),
+            )
+        });
         let focus = focus.clone();
         button(timeline_id("header-actions", id), "…")
             .track_focus(&focus)
             .h(unit(HEADER_ROW_HEIGHT))
             .accessibility_label(edit_copy::TRACK_ACTIONS.text(cx))
             .tooltip(edit_copy::TRACK_ACTIONS.text(cx))
-            .dropdown_menu(move |menu, _, cx| {
+            .dropdown_menu(move |menu, window, cx| {
                 let mut menu = menu.action_context(focus.clone());
                 if let Some((arm, monitor)) = toggles {
                     let labels = [
@@ -3828,7 +3850,14 @@ impl FoilApp {
                     }
                     menu = Self::print_menu(menu, id, &app, &focus, cx);
                 }
-                if let Some((checked, busy)) = overlaps {
+                if let Some((checked, mode, busy)) = audio {
+                    let view = app.clone();
+                    menu = menu.submenu(
+                        timing_copy::TRACK_TEMPO.text(cx),
+                        window,
+                        cx,
+                        move |menu, _, cx| track_tempo_menu(menu, &view, id, mode, busy, cx),
+                    );
                     let app = app.clone();
                     menu = menu.item(
                         PopupMenuItem::new(overlap_copy::PLAY_OVERLAPS.text(cx))

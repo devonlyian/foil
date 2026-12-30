@@ -53,7 +53,7 @@ pub use midi::{MidiInputRoute, MidiInputSource, MidiMessage, MidiPort};
 pub use monitor::EffectMonitor;
 pub use preview::{PreviewPhase, PreviewStatus};
 pub use print::{PrintError, PrintJob, PrintedFiles};
-pub use project::{pcm_format, probe_wav};
+pub use project::{pcm_format, probe_wav, probe_wav_timing};
 pub use recording::{
     FrameSchedule, InputAccess, InputAccessError, InputChoice, InputConfig, InputMeter, InputRoute,
     InputSelectionError, InputSetup, RecordSchedule, RecordingDestination, RecordingEnd,

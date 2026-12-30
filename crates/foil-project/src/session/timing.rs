@@ -8,6 +8,8 @@ use super::{
 use crate::time::TempoMap;
 
 mod marker;
+mod project;
+pub(super) use project::warp_error;
 mod warp;
 pub use marker::{Marker, MarkerBase, MarkerTrack};
 pub use warp::{
@@ -19,6 +21,10 @@ pub enum TimingChange {
     Map(TempoMap),
     Markers(MarkerTrack),
     PlayOverlaps(ChannelId, bool),
+    TrackMode(ChannelId, AudioTempo),
+    File(super::MediaId, Option<FileTiming>),
+    Speed(ClipId, u32),
+    StretchNewTracks(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +34,10 @@ pub enum TimingAction {
     Markers,
     Import,
     PlayOverlaps,
+    TrackMode,
+    File,
+    Speed,
+    StretchNewTracks,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +115,22 @@ impl TimingEdit {
                 }
                 TimingAction::PlayOverlaps
             }
+            TimingChange::TrackMode(id, mode) => {
+                draft.set_track_mode(id, mode)?;
+                TimingAction::TrackMode
+            }
+            TimingChange::File(id, timing) => {
+                draft.set_file_timing(id, timing)?;
+                TimingAction::File
+            }
+            TimingChange::Speed(id, speed) => {
+                draft.set_speed(id, speed)?;
+                TimingAction::Speed
+            }
+            TimingChange::StretchNewTracks(enabled) => {
+                draft.stretch_new_tracks = enabled;
+                TimingAction::StretchNewTracks
+            }
             TimingChange::Markers(markers) => {
                 markers.validate(draft.tempo())?;
                 draft.markers = markers;
@@ -160,14 +186,6 @@ impl TimingEdit {
 }
 
 impl Session {
-    pub fn audio_warp(&self, clip: &super::Clip) -> Result<AudioWarp, crate::time::TimeError> {
-        use crate::time::TimeError;
-        let source = clip.source_time_range().ok_or(TimeError::InvalidBeat)?;
-        let start = clip.time_range().ok_or(TimeError::InvalidBeat)?.start;
-        let placement = AudioPlacement::new(source, AudioAnchor::Time(start), None, 1_000_000)?;
-        AudioWarp::new(&placement, AudioTempo::Fixed, None, self.tempo())
-    }
-
     pub(super) fn check_layers(&self) -> Result<(), EditError> {
         super::check_layers(
             &self.channels,
@@ -181,6 +199,7 @@ impl Session {
         if self.tempo() != map {
             let delta = self.prepare_tempo(map)?;
             self.write_midi(&delta, true);
+            self.reproject_audio()?;
         }
         Ok(())
     }
@@ -214,7 +233,11 @@ impl Session {
         });
         self.push_edit(match edit.action {
             TimingAction::Markers => Edit::Markers(delta),
-            TimingAction::PlayOverlaps => Edit::AudioTiming(delta),
+            TimingAction::PlayOverlaps
+            | TimingAction::TrackMode
+            | TimingAction::File
+            | TimingAction::Speed
+            | TimingAction::StretchNewTracks => Edit::AudioTiming(delta),
             TimingAction::Import
                 if delta.added.is_empty() && delta.before.tempo() == delta.after.tempo() =>
             {
@@ -237,6 +260,50 @@ mod tests {
 
     fn command(session: &Session, change: TimingChange) -> Command {
         Command::Timing(Box::new(TimingEdit::new(session, change).unwrap()))
+    }
+
+    #[test]
+    fn tempo_map_rejects_unusable_file_grids_and_stretch_without_changing_any_event() {
+        use crate::session::fixtures::{NEW_TRACK, add, at, source};
+        let mut session = Session::empty();
+        let wav = source("loop.wav", 48_000, 96_000);
+        add(&mut session, vec![wav.clone(), wav], at(0), NEW_TRACK);
+        let track = session.clips()[0].channel();
+        let media = session.media_sources()[0].id();
+        session
+            .execute(command(
+                &session,
+                TimingChange::TrackMode(track, AudioTempo::Stretch),
+            ))
+            .unwrap();
+        let old = session.song_snapshot();
+        let revision = session.revision();
+        let bad_grid = FileTiming::Grid(Arc::from([
+            BeatAnchor::new(at(0), 0),
+            BeatAnchor::new(at(2), 3840),
+        ]));
+        assert!(TimingEdit::new(&session, TimingChange::File(media, Some(bad_grid))).is_err());
+        let extreme = FileTiming::Constant(TempoRate::from_bpm(999.).unwrap());
+        assert!(matches!(
+            TimingEdit::new(&session, TimingChange::File(media, Some(extreme))),
+            Err(EditError::StretchRange(_))
+        ));
+        assert!(matches!(
+            TimingEdit::new(
+                &session,
+                TimingChange::Speed(session.clips()[1].id(), 8_000_001)
+            ),
+            Err(EditError::StretchRange(_))
+        ));
+        assert!(old.matches(&session));
+        assert_eq!(session.revision(), revision);
+        let good = FileTiming::Constant(TempoRate::from_bpm(60.).unwrap());
+        session
+            .execute(command(&session, TimingChange::File(media, Some(good))))
+            .unwrap();
+        assert_eq!(session.clips()[1].time_range(), Some(at(2)..at(3)));
+        session.execute(Command::Undo).unwrap();
+        assert!(old.matches(&session));
     }
 
     #[test]

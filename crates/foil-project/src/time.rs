@@ -6,9 +6,9 @@ mod tempo;
 pub use meter::{MeterChange, MusicalPosition};
 use std::{
     hash::{Hash, Hasher},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
-use tempo::Segment;
+pub(crate) use tempo::Segment;
 pub use tempo::{TempoPoint, TempoRate, Transition};
 
 pub const TICKS_PER_SECOND: u64 = 28_224_000;
@@ -94,6 +94,7 @@ struct Map {
     meter_index: meter::MeterIndex,
     segments: Vec<Segment>,
     integer_bpm: Option<u16>,
+    digest: OnceLock<[u8; 32]>,
 }
 
 impl PartialEq for TempoMap {
@@ -107,12 +108,15 @@ impl Eq for TempoMap {}
 
 impl Hash for TempoMap {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.points().hash(state);
-        self.meters().hash(state);
+        self.digest().hash(state);
     }
 }
 
 impl TempoMap {
+    pub(crate) fn segments(&self) -> &[Segment] {
+        &self.0.segments
+    }
+
     /// Quarter position, rounded start, BPM and BPM per quarter of each linear piece.
     pub fn linear_segments(&self) -> impl Iterator<Item = (f64, Time, f64, f64)> + '_ {
         self.0
@@ -133,6 +137,10 @@ impl TempoMap {
 
     /// Stable recovery identity independent of derived floating-point tables.
     pub fn digest(&self) -> [u8; 32] {
+        *self.0.digest.get_or_init(|| self.compute_digest())
+    }
+
+    fn compute_digest(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update((self.points().len() as u32).to_le_bytes());
@@ -199,6 +207,7 @@ impl TempoMap {
             meter_index,
             segments,
             integer_bpm,
+            digest: OnceLock::new(),
         })))
     }
 

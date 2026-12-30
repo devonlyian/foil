@@ -14,7 +14,7 @@ use crate::{
     session::{
         midi::{EventId, MidiCc, MidiNote, MidiTake},
         routing::{self, MAX_FX_RETURNS, MAX_GROUPS, PluginState, RouteKind},
-        timing::MarkerBase,
+        timing::{AudioPlacement, MarkerBase},
     },
 };
 
@@ -74,6 +74,8 @@ pub enum RestoreReason {
     ClipOverlap(ClipId, ClipId),
     /// Too much overlapping audio would have to play at once on this track.
     TooManyLayers(ChannelId),
+    /// The clip's audio would have to be stretched too far.
+    StretchRange(ClipId),
     /// The clip would extend beyond its media.
     ClipSource(ClipId),
     /// Notes would leave the clip, or two controller values would share a position.
@@ -142,6 +144,7 @@ pub(super) fn merge_rows(
     merge.clips();
     merge.crossfades();
     merge.media();
+    merge.reproject();
     merge.check_arrangement();
     merge.finish()
 }
@@ -200,13 +203,17 @@ impl Merge<'_> {
         }
     }
 
-    /// Tempo, time signatures and markers are independent columns of the song.
+    /// Tempo, time signatures, markers and the new track setting are independent columns of
+    /// the song.
     fn timing(&mut self) {
         let (source, working) = (self.source, self.working);
         let pick = |key| if self.has(key) { source } else { working };
         let (tempo, meter) = (&pick(Key::Tempo).tempo, &pick(Key::Meter).tempo);
         if self.has(Key::Markers) {
             self.song.markers = source.markers.clone();
+        }
+        if self.has(Key::StretchNewTracks) {
+            self.song.stretch_new_tracks = source.stretch_new_tracks;
         }
         if tempo == meter {
             self.song.tempo = tempo.clone();
@@ -423,6 +430,7 @@ impl Merge<'_> {
                 }
                 P::Frozen => copy(&source.mix.frozen, &mut mix.frozen, id),
                 P::PlayOverlaps => row.play_overlaps = old.play_overlaps,
+                P::TempoMode => row.tempo_mode = old.tempo_mode,
             }
         }
         place_channels(&mut channels, &source.channels, &placed);
@@ -555,18 +563,23 @@ impl Merge<'_> {
             }
             self.together(
                 RestoreReason::TakeAlignment(id),
-                &[P::Position, P::Source].map(|property| Key::Take(id, property)),
+                &[P::Position, P::Source, P::Placement].map(|property| Key::Take(id, property)),
             );
             if let (Some(old), Some(take)) = (
                 find(&source.takes, id, Take::id),
                 find_mut(&mut takes, id, Take::id),
             ) {
                 match property {
-                    P::Position => (take.track, take.time) = (old.track, old.time.clone()),
+                    P::Position => {
+                        (take.track, take.time) = (old.track, old.time.clone());
+                        take.placement = placed(&old.placement, &take.placement);
+                        take.warp = old.warp.clone();
+                    }
                     P::Source => {
                         self.check_relinked(old.media, take.media, key);
-                        (take.media, take.source_start) = (old.media, old.source_start);
+                        take.media = old.media;
                     }
+                    P::Placement => take.placement = placed(&take.placement, &old.placement),
                     P::Kind => take.kind = old.kind,
                     P::Gain => take.gain_db = old.gain_db,
                     P::Presence => {}
@@ -579,7 +592,7 @@ impl Merge<'_> {
                     P::Position => (take.track, take.pulses) = (old.track, old.pulses.clone()),
                     P::Source => take.clips.clone_from(&old.clips),
                     P::Kind => take.kind = old.kind,
-                    P::Gain | P::Presence => {}
+                    P::Gain | P::Placement | P::Presence => {}
                 }
             }
         }
@@ -648,16 +661,11 @@ impl Merge<'_> {
                 continue;
             };
             let side = |property| old.filter(|_| self.has(key(property))).unwrap_or(base);
-            let placement = side(P::Position);
-            let (name, channel) = (side(P::Name).shared_name(), placement.channel);
+            let positioned = side(P::Position);
+            let (name, channel) = (side(P::Name).shared_name(), positioned.channel);
             let muted = side(P::Mute).muted;
             let (span, material) = match &side(P::Source).span {
-                &ClipSpan::Wav {
-                    source_start,
-                    rate_hz,
-                    take,
-                    ..
-                } => {
+                &ClipSpan::Wav { rate_hz, take, .. } => {
                     let layer = side(P::Layer).layer();
                     let fade = |property, entry: bool| {
                         let (fade_in, fade_out) =
@@ -665,9 +673,21 @@ impl Merge<'_> {
                         if entry { fade_in } else { fade_out }.ticks()
                     };
                     let media = wav_media(side(P::Source));
+                    let ClipSpan::Wav {
+                        time,
+                        placement,
+                        warp,
+                        ..
+                    } = &positioned.span
+                    else {
+                        unreachable!("a clip keeps its kind");
+                    };
+                    let content = side(P::Placement).placement().expect("WAV clip");
+                    // The time and warp of a combined placement are derived by `reproject`.
                     let span = ClipSpan::Wav {
-                        time: placement.time_range().expect("WAV clip has a time range"),
-                        source_start,
+                        time: time.clone(),
+                        placement: placed(placement, content),
+                        warp: warp.clone(),
                         rate_hz,
                         take,
                         fade_in_ticks: fade(P::FadeIn, true),
@@ -682,14 +702,14 @@ impl Merge<'_> {
                         if start(old) != start(new) || wav_media(old) != wav_media(new) {
                             self.together(
                                 RestoreReason::ClipAlignment(id),
-                                &[P::Position, P::Source].map(key),
+                                &[P::Position, P::Source, P::Placement].map(key),
                             );
                         }
                     }
                     (span, Material::Wav(media))
                 }
                 ClipSpan::Midi { .. } => {
-                    let pulses = placement.pulse_range().expect("MIDI clip has pulses");
+                    let pulses = positioned.pulse_range().expect("MIDI clip has pulses");
                     let length = pulses.end - pulses.start;
                     let Ok(span) = midi::span(&self.song.tempo, pulses.start, length) else {
                         self.blame(RestoreReason::TimeRange, [Key::Tempo, key(P::Position)]);
@@ -883,6 +903,96 @@ impl Merge<'_> {
             );
             media.sort_unstable_by_key(MediaSource::id);
         }
+        for &key in self.picked {
+            let Key::FileTiming(id) = key else {
+                continue;
+            };
+            if let (Some(old), Some(media)) = (
+                find(&self.source.media, id, MediaSource::id),
+                find_mut(
+                    Arc::make_mut(&mut self.song.media).as_mut_slice(),
+                    id,
+                    MediaSource::id,
+                ),
+            ) {
+                media.file_timing.clone_from(&old.file_timing);
+            }
+        }
+    }
+
+    /// Audio positions follow from the merged placements, tempo, track modes and file tempos.
+    fn reproject(&mut self) {
+        let tracks: HashSet<_> = self.song.channels.iter().map(Channel::id).collect();
+        let song = &self.song;
+        let placed = song
+            .clips
+            .iter()
+            .filter(|clip| matches!(clip.material, Material::Wav(_)))
+            .map(|clip| clip.channel)
+            .chain(song.takes.iter().map(|take| take.track));
+        // Audio without its track has no mode; `check_arrangement` reports it.
+        if !{ placed }.all(|track| tracks.contains(&track)) {
+            return;
+        }
+        let mut draft = SongSnapshot(Arc::new(self.song.clone())).open();
+        match draft.reproject_audio() {
+            Ok(()) => {
+                let projected = draft.song_snapshot();
+                self.song.clips = Arc::clone(&projected.0.clips);
+                self.song.takes = Arc::clone(&projected.0.takes);
+                self.song.mix = Arc::clone(&projected.0.mix);
+                self.song.end_time = projected.0.end_time;
+            }
+            Err(EditError::TooManyLayers(track)) => self.blame_layers(track),
+            Err(EditError::StretchRange(id)) => {
+                let rows = self.timing_rows(&[id]);
+                self.blame(RestoreReason::StretchRange(id), rows);
+            }
+            Err(EditError::TimingFade(left, right)) => {
+                let rows = self.timing_rows(&[left, right]);
+                self.blame(RestoreReason::Fades(left, right), rows);
+            }
+            Err(_) => {
+                let rows: Vec<_> = self
+                    .changed
+                    .iter()
+                    .copied()
+                    .filter(|key| {
+                        matches!(
+                            key,
+                            Key::Tempo
+                                | Key::FileTiming(_)
+                                | Key::Channel(_, ChannelProperty::TempoMode)
+                                | Key::Clip(_, ClipProperty::Position | ClipProperty::Placement)
+                                | Key::Take(_, TakeProperty::Position | TakeProperty::Placement)
+                        )
+                    })
+                    .collect();
+                self.blame(RestoreReason::TimeRange, rows);
+            }
+        }
+    }
+
+    /// The changed rows that decide where the audio of these clips plays.
+    fn timing_rows(&self, ids: &[ClipId]) -> Vec<Key> {
+        let clips: Vec<_> = [self.source, self.working]
+            .into_iter()
+            .flat_map(|song| ids.iter().filter_map(|&id| clip(song, id)))
+            .collect();
+        self.changed
+            .iter()
+            .copied()
+            .filter(|key| match *key {
+                Key::Tempo => true,
+                Key::Clip(id, _) => ids.contains(&id),
+                Key::Crossfade(left, right) => ids.contains(&left) || ids.contains(&right),
+                Key::Channel(track, ChannelProperty::TempoMode) => {
+                    clips.iter().any(|clip| clip.channel == track)
+                }
+                Key::FileTiming(media) => clips.iter().any(|clip| wav_media(clip) == media),
+                _ => false,
+            })
+            .collect()
     }
 
     fn check_arrangement(&mut self) {
@@ -1024,25 +1134,40 @@ impl Merge<'_> {
         let clips = self.song.clips.iter().map(Arc::as_ref);
         match check_layers(&self.song.channels, clips, &self.song.crossfades) {
             Ok(()) => {}
-            Err(EditError::TooManyLayers(track)) => {
-                let rows = self.changed.iter().copied().filter(|key| match *key {
-                    Key::Channel(id, property) => {
-                        id == track
-                            && matches!(
-                                property,
-                                ChannelProperty::Presence | ChannelProperty::PlayOverlaps
-                            )
-                    }
-                    Key::Clip(id, _) => [self.source, self.working]
-                        .into_iter()
-                        .any(|song| clip(song, id).is_some_and(|clip| clip.channel == track)),
-                    _ => false,
-                });
-                let rows: Vec<_> = rows.collect();
-                self.blame(RestoreReason::TooManyLayers(track), rows);
-            }
+            Err(EditError::TooManyLayers(track)) => self.blame_layers(track),
             Err(_) => unreachable!("only the layer limit is checked"),
         }
+    }
+
+    fn blame_layers(&mut self, track: ChannelId) {
+        let on_track: Vec<_> = [self.source, self.working]
+            .into_iter()
+            .flat_map(|song| song.clips.iter())
+            .filter(|clip| clip.channel == track)
+            .collect();
+        let rows: Vec<_> = self
+            .changed
+            .iter()
+            .copied()
+            .filter(|key| match *key {
+                Key::Tempo => true,
+                Key::Channel(id, property) => {
+                    id == track
+                        && matches!(
+                            property,
+                            ChannelProperty::Presence
+                                | ChannelProperty::PlayOverlaps
+                                | ChannelProperty::TempoMode
+                        )
+                }
+                Key::Clip(id, _) => on_track.iter().any(|clip| clip.id == id),
+                Key::FileTiming(media) => on_track
+                    .iter()
+                    .any(|clip| clip.material == Material::Wav(media)),
+                _ => false,
+            })
+            .collect();
+        self.blame(RestoreReason::TooManyLayers(track), rows);
     }
 
     /// The original of every frozen track has to fit the merged song too.
@@ -1334,6 +1459,7 @@ pub(super) fn content_rows(songs: [&Song; 2], id: ChannelId, changed: &HashSet<K
                         | P::InsertState(_)
                         | P::Sidechain(_)
                         | P::PlayOverlaps
+                        | P::TempoMode
                         | P::Automation(Param::Plugin { .. }) => true,
                         P::Presence => alone,
                         _ => false,
@@ -1343,7 +1469,9 @@ pub(super) fn content_rows(songs: [&Song; 2], id: ChannelId, changed: &HashSet<K
             Key::Crossfade(left, right) => clips.contains(&left) || clips.contains(&right),
             Key::Take(take, _) => takes.contains(&take),
             Key::Note(event, _) | Key::Cc(event, _) => events.contains(&event),
-            Key::Tempo | Key::Meter | Key::Markers => false,
+            Key::Tempo | Key::Meter | Key::Markers | Key::StretchNewTracks | Key::FileTiming(_) => {
+                false
+            }
         })
         .collect();
     rows.sort_unstable();
@@ -1388,6 +1516,17 @@ fn place_channels(channels: &mut Vec<Channel>, source: &[Channel], placed: &BTre
         let channel = moved.remove(&old.id).unwrap_or_else(|| old.clone());
         channels.insert(at, channel);
     }
+}
+
+/// `content` starting where `position` is anchored.
+fn placed(position: &AudioPlacement, content: &AudioPlacement) -> AudioPlacement {
+    AudioPlacement::new(
+        content.source(),
+        position.anchor().clone(),
+        content.take_timing().cloned(),
+        content.speed_ppm(),
+    )
+    .expect("the parts of valid placements are valid")
 }
 
 fn wav_media(clip: &Clip) -> MediaId {

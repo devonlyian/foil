@@ -31,6 +31,14 @@ catalog! { "import":
     pub(crate) const SEPARATE = "Separate tracks", "각각 별도 트랙";
     pub(crate) const SEQUENCE = "One track in sequence", "한 트랙에 순서대로";
     pub(crate) const IMPORT = "Import", "가져오기";
+    pub(crate) const NEXT_TEMPO = "Next guess", "다음 후보";
+    pub(crate) const UNKNOWN_TEMPO =
+        "No file tempo — only the start follows",
+        "파일 템포가 없어 시작 위치만 따라갑니다";
+    const METADATA_TEMPO = "{bpm} BPM · from the file", "{bpm} BPM · 파일 정보";
+    const NAMED_TEMPO = "Use {bpm} BPM · from the file name", "{bpm} BPM 사용 · 파일 이름";
+    const ONE_BAR_TEMPO = "Use {bpm} BPM · {bars} bar", "{bpm} BPM 사용 · {bars}마디";
+    const BARS_TEMPO = "Use {bpm} BPM · {bars} bars", "{bpm} BPM 사용 · {bars}마디";
     pub(crate) const MEDIA_EMPTY = "No WAV files in this project", "이 프로젝트에는 WAV 파일이 없습니다";
     pub(crate) const BUILDING = "Building waveform…", "파형 생성 중…";
     pub(crate) const UNAVAILABLE = "Media unavailable", "미디어를 사용할 수 없음";
@@ -143,6 +151,20 @@ pub(crate) fn placement_file(
         start = format_args!("{start:.3}"),
         end = format_args!("{end:.3}")
     )
+}
+fn rounded(bpm: f64) -> f64 {
+    (bpm * 1000.).round() / 1000.
+}
+pub(crate) fn metadata_tempo(locale: Locale, bpm: f64) -> String {
+    sentence!(locale, METADATA_TEMPO, bpm = rounded(bpm))
+}
+pub(crate) fn use_tempo(locale: Locale, bpm: f64, bars: Option<u8>) -> String {
+    let bpm = rounded(bpm);
+    match bars {
+        None => sentence!(locale, NAMED_TEMPO, bpm),
+        Some(bars @ 1) => sentence!(locale, ONE_BAR_TEMPO, bpm, bars),
+        Some(bars) => sentence!(locale, BARS_TEMPO, bpm, bars),
+    }
 }
 pub(crate) fn position_error(locale: Locale, error: &impl std::fmt::Display) -> String {
     sentence!(locale, POSITION_FAILED, error)

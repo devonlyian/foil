@@ -189,7 +189,7 @@ fn parse_seconds(text: &str) -> Option<u64> {
 }
 
 /// Two decimals, or three when the third carries a value.
-fn bpm_text(bpm: f64) -> String {
+pub(crate) fn bpm_text(bpm: f64) -> String {
     let mut text = format!("{bpm:.3}");
     if text.ends_with('0') {
         text.pop();
@@ -197,7 +197,7 @@ fn bpm_text(bpm: f64) -> String {
     text
 }
 
-fn parse_bpm(text: &str) -> Option<TempoRate> {
+pub(crate) fn parse_bpm(text: &str) -> Option<TempoRate> {
     let text = text.trim();
     if text
         .split_once('.')

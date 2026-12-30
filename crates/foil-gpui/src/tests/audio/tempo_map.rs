@@ -758,3 +758,171 @@ async fn tempo_map_play_overlaps_switch_keeps_layered_clips_and_undoes_once(
     assert!(!overlaps(cx));
     act(cx, h, |w, _| assert!(w.try_find(covered.clone()).is_some()));
 }
+
+/// The `(start, length)` of each clip in seconds, in clip ID order.
+fn clip_spans(view: &Entity<FoilApp>, cx: &App) -> Vec<(f64, f64)> {
+    view.read(cx)
+        .session
+        .clips()
+        .iter()
+        .map(|clip| {
+            let time = clip.time_range().unwrap();
+            let start = time.start.seconds();
+            (start, time.end.seconds() - start)
+        })
+        .collect()
+}
+
+fn assert_span(actual: (f64, f64), expected: (f64, f64)) {
+    assert!(
+        (actual.0 - expected.0).abs() < 1e-3 && (actual.1 - expected.1).abs() < 1e-3,
+        "{actual:?} is not {expected:?}"
+    );
+}
+
+fn tempo_mode(
+    view: &Entity<FoilApp>,
+    cx: &App,
+    track: ChannelId,
+) -> foil_project::session::timing::AudioTempo {
+    view.read(cx).session.channel(track).unwrap().tempo_mode()
+}
+
+#[gpui_kit::test]
+async fn tempo_map_track_modes_and_file_tempo_move_and_stretch_clips(cx: &mut TestAppContext) {
+    use foil_project::session::timing::AudioTempo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    let track = import_at_start(cx, h, &view, wav(dir.path(), "Bed.wav", 48_000, 96_000)).await;
+    let lane = format!("timeline-lane-{track:?}");
+    let later = wav(dir.path(), "Later.wav", 48_000, 96_000);
+    act(cx, h, |w, cx| {
+        let bounds = w.find(lane.clone()).bounds();
+        let x = bounds.left() + bounds.size.width * beat_fraction(&view, cx, 8.);
+        drop_files(w, cx, point(x, bounds.center().y), vec![later]);
+    });
+    wait_for_clips(cx, h, &view, 2).await;
+    let placed = cx.update(|cx| {
+        assert_eq!(tempo_mode(&view, cx, track), AudioTempo::Follow);
+        clip_spans(&view, cx)[1]
+    });
+    assert!(placed.0 > 0.);
+
+    // Follow keeps the quarter position of the start and the length in seconds.
+    install_map(cx, h, &view, vec![hold(0, 150.)]);
+    let followed = (placed.0 * 120. / 150., 2.);
+    cx.update(|cx| assert_span(clip_spans(&view, cx)[1], followed));
+
+    let before = cx.update(|cx| history(&view, cx));
+    act(cx, h, |w, cx| w.press("f4", cx));
+    choose(cx, h, "track-tempo", "Timestretch");
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert_eq!(tempo_mode(&view, cx, track), AudioTempo::Stretch);
+        // Without a file tempo only the start can follow.
+        assert_span(clip_spans(&view, cx)[1], followed);
+        assert!(w.find("inspector-no-file-tempo").visible());
+        assert_eq!(history(&view, cx), before + 1);
+        w.click("file-tempo", cx);
+        assert!(w.find("timing-form-impact").visible());
+        w.input("120", cx);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("timing-form").is_none());
+        assert!(w.try_find("inspector-no-file-tempo").is_none());
+        assert_span(clip_spans(&view, cx)[1], (followed.0, 1.6));
+        assert_eq!(history(&view, cx), before + 2);
+    });
+
+    choose(cx, h, "track-tempo", "Don’t follow");
+    cx.run_until_parked();
+    act(cx, h, |_, cx| {
+        assert_eq!(tempo_mode(&view, cx, track), AudioTempo::Fixed);
+        assert_span(clip_spans(&view, cx)[1], followed);
+    });
+    install_map(cx, h, &view, vec![hold(0, 100.)]);
+    cx.update(|cx| assert_span(clip_spans(&view, cx)[1], followed));
+}
+
+#[gpui_kit::test]
+async fn tempo_map_speed_and_file_tempo_entries_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    import_at_start(cx, h, &view, wav(dir.path(), "Bed.wav", 48_000, 96_000)).await;
+    let before = cx.update(|cx| history(&view, cx));
+    let open_entry = |cx: &mut TestAppContext, item: &str| {
+        act(cx, h, |w, cx| w.click("clip-actions", cx));
+        cx.run_until_parked();
+        act(cx, h, |w, cx| select_menu_item(w, cx, item));
+        cx.run_until_parked();
+    };
+
+    open_entry(cx, "Speedup…");
+    act(cx, h, |w, cx| {
+        assert!(w.find("timing-form").visible());
+        w.press("secondary-a", cx);
+        w.input("9", cx);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(w.find("timing-form-error").visible());
+        assert_eq!(history(&view, cx), before);
+        w.click("timing-form-value", cx);
+        w.press("secondary-a", cx);
+        w.input("2", cx);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("timing-form").is_none());
+        assert_span(clip_spans(&view, cx)[0], (0., 1.));
+        assert_eq!(history(&view, cx), before + 1);
+    });
+
+    open_entry(cx, "File tempo…");
+    act(cx, h, |w, cx| {
+        w.input("90", cx);
+        w.press("escape", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("timing-form").is_none());
+        assert_eq!(history(&view, cx), before + 1);
+        view.update(cx, |app, cx| app.time.focus_ruler(w, cx));
+        w.press(UNDO, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| assert_span(clip_spans(&view, cx)[0], (0., 2.)));
+}
+
+#[gpui_kit::test]
+async fn tempo_map_stretch_new_tracks_option_applies_to_later_imports(cx: &mut TestAppContext) {
+    use foil_project::session::timing::AudioTempo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    let first = import_at_start(cx, h, &view, wav(dir.path(), "One.wav", 48_000, 48_000)).await;
+    choose(
+        cx,
+        h,
+        "arrange-track-options",
+        "Stretch audio files to song tempo",
+    );
+    cx.run_until_parked();
+    cx.update(|cx| assert!(view.read(cx).session.stretch_new_tracks()));
+    let file = wav(dir.path(), "Two.wav", 48_000, 48_000);
+    act(cx, h, |w, cx| {
+        let position = ruler_at(w, 0.);
+        drop_files(w, cx, position, vec![file]);
+    });
+    wait_for_clips(cx, h, &view, 2).await;
+    cx.update(|cx| {
+        let second = view.read(cx).selected;
+        assert_eq!(tempo_mode(&view, cx, first), AudioTempo::Follow);
+        assert_eq!(tempo_mode(&view, cx, second), AudioTempo::Stretch);
+    });
+}

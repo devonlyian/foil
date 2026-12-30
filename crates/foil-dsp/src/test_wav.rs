@@ -461,3 +461,59 @@ fn resamples_a_two_hour_seek_through_virtual_rf64_without_scanning() {
     assert!(seek.get() > 1 << 32);
     assert!(bytes.get() < 100 * 1024);
 }
+
+fn acid(bpm: f32) -> Vec<u8> {
+    let mut body = vec![0; 20];
+    body.extend(bpm.to_le_bytes());
+    body
+}
+
+fn with_chunks(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    riff(|wav| {
+        append_chunk(wav, b"fmt ", &format(1, 1, 48_000, 16));
+        for (id, body) in chunks {
+            append_chunk(wav, id, body);
+        }
+        append_chunk(wav, b"data", &[0; 4]);
+    })
+}
+
+fn acid_tempo(chunks: &[(&[u8; 4], Vec<u8>)]) -> Option<u64> {
+    let reader = WavReader::from_reader(Cursor::new(with_chunks(chunks))).unwrap();
+    reader.info().acid_nano_bpm
+}
+
+#[test]
+fn tempo_map_reads_the_tempo_of_an_acid_header() {
+    assert_eq!(acid_tempo(&[(b"acid", acid(120.0))]), Some(120_000_000_000));
+    assert_eq!(acid_tempo(&[(b"acid", acid(92.5))]), Some(92_500_000_000));
+    // A longer odd-sized chunk keeps the tempo offset and the following chunks aligned.
+    let mut long = acid(65_535.0);
+    long.push(7);
+    assert_eq!(acid_tempo(&[(b"acid", long)]), Some(65_535_000_000_000));
+    assert_eq!(acid_tempo(&[]), None);
+}
+
+#[test]
+fn tempo_map_ignores_short_repeated_and_out_of_range_acid_tempos() {
+    for bpm in [0.0, 0.5, -120.0, 65_536.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(acid_tempo(&[(b"acid", acid(bpm))]), None, "{bpm}");
+    }
+    assert_eq!(acid_tempo(&[(b"acid", acid(120.0)[..23].to_vec())]), None);
+    let twice = [(b"acid", acid(120.0)), (b"acid", acid(120.0))];
+    assert_eq!(acid_tempo(&twice), None);
+    let thrice = [
+        (b"acid", Vec::new()),
+        (b"acid", acid(120.0)),
+        (b"acid", acid(120.0)),
+    ];
+    assert_eq!(acid_tempo(&thrice), None);
+}
+
+#[test]
+fn tempo_map_keeps_rejecting_an_acid_chunk_past_the_riff_bounds() {
+    let mut wav = with_chunks(&[(b"acid", acid(120.0))]);
+    let at = wav.windows(4).position(|id| id == b"acid").unwrap();
+    wav[at + 4..at + 8].copy_from_slice(&1_000_u32.to_le_bytes());
+    reject(wav);
+}

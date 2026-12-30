@@ -265,6 +265,13 @@ fn tempo_changes_only_musical_positions_cache_and_end() {
         at(1),
         NEW_TRACK,
     );
+    let track = session.clips()[0].channel();
+    let fixed = timing::TimingEdit::new(
+        &session,
+        timing::TimingChange::TrackMode(track, AudioTempo::Fixed),
+    )
+    .unwrap();
+    session.execute(Command::Timing(Box::new(fixed))).unwrap();
     let wav = Arc::clone(&session.clips()[0]);
     run(
         &mut session,

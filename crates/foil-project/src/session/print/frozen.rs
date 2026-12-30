@@ -3,7 +3,10 @@
 use std::{borrow::Cow, iter::once};
 
 use super::*;
-use crate::session::midi::MidiTake;
+use crate::session::{
+    midi::MidiTake,
+    timing::{AudioPlacement, AudioTempo},
+};
 
 /// What a track plays and what processes it, apart from its place in the mix.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -11,6 +14,8 @@ pub(crate) struct Content {
     pub instrument: Option<Instrument>,
     /// Whether overlapping clips of the track all play.
     pub play_overlaps: bool,
+    /// How the audio follows the song tempo. The printed audio never does.
+    pub tempo_mode: AudioTempo,
     pub inserts: Arc<[DeviceId]>,
     pub units: BTreeMap<Uuid, PluginState>,
     pub bypassed: BTreeSet<DeviceId>,
@@ -94,6 +99,48 @@ impl Content {
         Ok(())
     }
 
+    /// Gives `other` the times that its song derived for the same placements, so that only what
+    /// was set aside compares.
+    fn align_times(&self, other: &mut Self) {
+        for (own, clip) in self.clips.iter().zip(&mut other.clips) {
+            let (
+                ClipSpan::Wav {
+                    time,
+                    placement,
+                    warp,
+                    ..
+                },
+                ClipSpan::Wav {
+                    time: their_time,
+                    placement: theirs,
+                    warp: their_warp,
+                    ..
+                },
+            ) = (&own.span, &clip.span)
+            else {
+                continue;
+            };
+            if placement != theirs || (time == their_time && warp == their_warp) {
+                continue;
+            }
+            if let ClipSpan::Wav {
+                time: their_time,
+                warp: their_warp,
+                ..
+            } = &mut Arc::make_mut(clip).span
+            {
+                their_time.clone_from(time);
+                their_warp.clone_from(warp);
+            }
+        }
+        for (own, take) in self.takes.iter().zip(&mut other.takes) {
+            if own.placement == take.placement {
+                take.time.clone_from(&own.time);
+                take.warp.clone_from(&own.warp);
+            }
+        }
+    }
+
     fn check_tempo(&self, tempo: &TempoMap) -> Result<(), EditError> {
         let clips = self.clips.iter().filter_map(|clip| clip.pulse_range());
         for pulses in clips.chain(self.midi_takes.iter().map(MidiTake::pulse_range)) {
@@ -125,6 +172,7 @@ impl FrozenSource {
     /// Whether both set the same original aside. `self` is timed by `tempo`.
     pub fn same_original(&self, other: &Self, tempo: &TempoMap) -> bool {
         let mut other = other.clone();
+        self.content.align_times(&mut other.content);
         other.content.retime(tempo).is_ok() && *self == other
     }
 }
@@ -221,6 +269,7 @@ impl Session {
         let mut content = Content {
             instrument: channel.instrument.take(),
             play_overlaps: std::mem::take(&mut channel.play_overlaps),
+            tempo_mode: std::mem::take(&mut channel.tempo_mode),
             inserts: std::mem::take(&mut channel.inserts),
             clips: split(&mut self.clips, |clip| clip.channel == track),
             takes: split(&mut self.takes, |take| take.track == track),
@@ -263,6 +312,7 @@ impl Session {
             let channel = &mut Arc::make_mut(&mut self.channels)[ix];
             channel.instrument = content.instrument;
             channel.play_overlaps = content.play_overlaps;
+            channel.tempo_mode = content.tempo_mode;
             channel.inserts = content.inserts;
         }
         let mix = Arc::make_mut(&mut self.mix);
@@ -322,17 +372,29 @@ impl Session {
             && matches!(clip.material, Material::Wav(media) if media == print.media)
             && matches!(&clip.span, ClipSpan::Wav {
                 time,
-                source_start: Time::ZERO,
+                placement,
                 take: None,
                 fade_in_ticks: 0,
                 fade_out_ticks: 0,
                 ..
-            } if *time == print.time)
+            } if *time == print.time && self.places_print(placement, time))
             && self.value(clip.param()) == Some(0.)
             && !self
                 .crossfades
                 .iter()
                 .any(|fade| [fade.left, fade.right].contains(&clip.id))
+    }
+
+    /// Whether the printed file still plays whole, unstretched and where the freeze put it.
+    fn places_print(&self, placement: &AudioPlacement, time: &Range<Time>) -> bool {
+        let length = Time::from_ticks(time.end.ticks() - time.start.ticks());
+        AudioPlacement::at(
+            Time::ZERO..length,
+            time.start,
+            AudioTempo::Fixed,
+            &self.tempo,
+        )
+        .is_ok_and(|first| first == *placement)
     }
 
     /// The first frozen track whose original could not come back next to the rest of the song.

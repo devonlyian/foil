@@ -94,6 +94,9 @@ catalog! { "clip_edit":
     pub(crate) const IMPORT_TARGET_UNAVAILABLE =
         "The selected import track is unavailable",
         "지정한 트랙으로 가져올 수 없습니다. 다른 트랙을 선택하세요.";
+    const TIMING_FADE =
+        "The fade between {left} and {right} no longer fits. Shorten it before changing the timing.",
+        "{left}~{right} 사이의 페이드가 너무 깁니다. 페이드를 줄인 뒤 템포를 바꾸세요.";
     const STRETCH_RANGE =
         "Clip {clip} cannot stretch this far. Choose a closer tempo or Follow.",
         "{clip} 클립의 길이 조정 범위를 벗어났습니다. 더 가까운 템포나 시작만 따라가기를 선택하세요.";
@@ -373,6 +376,14 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         }
         EditError::MediaMismatch(path) => {
             return sentence!(locale, MEDIA_MISMATCH, path = display_path(path));
+        }
+        EditError::TimingFade(a, b) => {
+            return sentence!(
+                locale,
+                TIMING_FADE,
+                left = format_args!("{a:?}"),
+                right = format_args!("{b:?}")
+            );
         }
         EditError::StretchRange(id) => {
             return sentence!(locale, STRETCH_RANGE, clip = format_args!("{id:?}"));

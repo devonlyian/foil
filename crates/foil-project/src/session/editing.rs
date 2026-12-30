@@ -9,8 +9,11 @@ use super::{
     Session, Take, TakeId, TakeKind, check_layers,
     import::{Names, next_id},
     midi::{self, MidiPhrase},
+    timing::{
+        AudioAnchor, AudioPlacement, AudioTempo, AudioWarp, FileTiming, PinnedWarp, warp_error,
+    },
 };
-use crate::time::{TempoMap, Time};
+use crate::time::{TempoMap, Time, TimeError};
 
 mod fades;
 use super::Crossfade;
@@ -139,6 +142,36 @@ impl ClipClipboard {
             && self.matches_rows(|row| destination[row].is_instrument())
     }
 
+    /// Rewrites how each copied WAV maps to the song before it is pasted, given its placement
+    /// and the warp it had where it was copied. Returned ticks put the piece that far after the
+    /// paste position on every track; `None` leaves its spacing to the track mode.
+    pub(super) fn repin_audio(
+        &mut self,
+        mut repin: impl FnMut(
+            MediaId,
+            &AudioPlacement,
+            &AudioWarp,
+        ) -> Result<(AudioPlacement, Option<u64>), EditError>,
+    ) -> Result<(), EditError> {
+        for piece in &mut self.pieces {
+            if let SoundKind::Wav {
+                media,
+                placement,
+                warp,
+                ..
+            } = &mut piece.sound.kind
+            {
+                let (next, ticks) = repin(*media, placement, warp)?;
+                *placement = next;
+                if let Some(ticks) = ticks {
+                    piece.offset = ticks;
+                    piece.quarters = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Lets a copy from another version of the same project be pasted into `session`.
     /// The caller supplies the media and takes named by [`Self::recordings`].
     pub(super) fn adopt(&mut self, session: &Session) {
@@ -197,22 +230,26 @@ struct CopiedPiece {
     // Pulses on instrument rows; ticks on audio rows.
     offset: u64,
     length: u64,
+    /// Quarter notes from the selection start, which audio that follows the tempo keeps.
+    /// Without them the tick offset applies on every track.
+    quarters: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Sound<N, P> {
     id: ClipId,
     name: N,
     kind: SoundKind<P>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum SoundKind<P> {
     Wav {
         media: MediaId,
         take: Option<TakeId>,
         gain: f32,
-        source_start: Time,
+        placement: AudioPlacement,
+        warp: AudioWarp,
         fades: [u64; 2],
         layer: u64,
     },
@@ -236,14 +273,16 @@ impl<P> SoundKind<P> {
                 media,
                 take,
                 gain,
-                source_start,
+                placement,
+                warp,
                 fades,
                 layer,
             } => SoundKind::Wav {
                 media,
                 take,
                 gain,
-                source_start,
+                placement,
+                warp,
                 fades,
                 layer,
             },
@@ -272,14 +311,16 @@ impl Sound<Arc<str>, Arc<MidiPhrase>> {
                 media,
                 take,
                 gain,
-                source_start,
+                placement,
+                warp,
                 fades,
                 layer,
             } => SoundKind::Wav {
                 media: *media,
                 take: *take,
                 gain: *gain,
-                source_start: *source_start,
+                placement: placement.clone(),
+                warp: warp.clone(),
                 fades: *fades,
                 layer: *layer,
             },
@@ -400,7 +441,83 @@ impl<'a> EditSources<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+/// The same mapping rooted at `source.start`, a position that `warp` places in the song.
+fn rebase(
+    placement: &AudioPlacement,
+    warp: &AudioWarp,
+    source: Range<Time>,
+    map: &TempoMap,
+) -> Result<AudioPlacement, TimeError> {
+    let anchor = if source.start == placement.source().start {
+        placement.anchor().clone()
+    } else {
+        match placement.anchor() {
+            AudioAnchor::Time(_) => AudioAnchor::Time(warp.song_at(source.start)?),
+            AudioAnchor::Quarter(_) => warp.anchor_at(source.start, map)?,
+            AudioAnchor::Pinned { warp: pinned, .. } => {
+                let at = warp.song_at(source.start)?;
+                // A crossfade can hold the clip away from its anchor, so measure what is heard.
+                let was = warp.song_at(placement.source().start)?;
+                // The pinned song ran at this placement's speed relative to the new one.
+                let moved = difference(at, was) * i128::from(placement.speed_ppm()) / 1_000_000;
+                let original = u64::try_from(i128::from(pinned.original_start().ticks()) + moved)
+                    .map_err(|_| TimeError::Overflow)?;
+                AudioAnchor::Pinned {
+                    start: at,
+                    warp: Arc::new(PinnedWarp::new(
+                        pinned.map().clone(),
+                        Time::from_ticks(original),
+                        pinned.file().cloned(),
+                        pinned.speed_ppm(),
+                    )?),
+                }
+            }
+        }
+    };
+    AudioPlacement::new(
+        source,
+        anchor,
+        placement.take_timing().cloned(),
+        placement.speed_ppm(),
+    )
+}
+
+/// A clip outside a transition stays where it sounds: an anchor that no longer says so moves
+/// to its actual `start`.
+fn settled(
+    placement: &AudioPlacement,
+    start: Time,
+    mode: AudioTempo,
+    file: Option<&FileTiming>,
+    map: &TempoMap,
+) -> Result<Option<(AudioPlacement, AudioWarp)>, TimeError> {
+    let own = AudioWarp::new(placement, mode, file, map)
+        .and_then(|warp| warp.song_at(placement.source().start));
+    if own.is_ok_and(|at| at.ticks().abs_diff(start.ticks()) <= 1) {
+        return Ok(None);
+    }
+    let placement = placement.reanchor(start, mode, map)?;
+    let warp = AudioWarp::new(&placement, mode, file, map)?;
+    Ok(Some((placement, warp)))
+}
+
+/// Where audio `ticks` and `quarters` after a selection start lands when that start moves to `at`.
+fn spaced_start(
+    map: &TempoMap,
+    mode: AudioTempo,
+    at: Time,
+    ticks: i128,
+    quarters: f64,
+) -> Result<Time, EditError> {
+    if mode == AudioTempo::Fixed || ticks == 0 || map.is_constant() {
+        offset(at, ticks)
+    } else {
+        map.time_at(map.beat_at(at) + quarters)
+            .map_err(|_| EditError::ClipBounds)
+    }
+}
+
+#[derive(Clone)]
 struct Piece<'a> {
     sound: Sound<&'a Arc<str>, &'a Arc<MidiPhrase>>,
     row: usize,
@@ -408,21 +525,57 @@ struct Piece<'a> {
 }
 
 impl Piece<'_> {
-    fn slice(mut self, time: Span, tempo: &TempoMap) -> Result<Self, EditError> {
-        match &mut self.sound.kind {
+    /// Audio keeps its warp, so both sides of a cut read on from the same source position.
+    /// Its new edges are where that warp plays the source positions nearest `time`.
+    fn slice(&self, time: Span, tempo: &TempoMap) -> Result<Self, EditError> {
+        let mut piece = self.clone();
+        piece.time = time;
+        match &mut piece.sound.kind {
             SoundKind::Wav {
-                source_start,
+                placement,
+                warp,
                 fades,
                 ..
             } => {
-                *source_start = offset(*source_start, difference(time.start, self.time.start))?;
+                let failed = |error| warp_error(self.sound.id, error);
+                let old = placement.source();
+                let mut source = old.clone();
+                // Rounding must not carry a cut inside the clip past its source edges.
+                if time.start != self.time.start {
+                    source.start = warp.source_at(time.start).map_err(failed)?;
+                    if time.start > self.time.start {
+                        source.start = source.start.max(old.start);
+                    }
+                }
+                if time.end != self.time.end {
+                    source.end = warp.source_at(time.end).map_err(failed)?;
+                    if time.end < self.time.end {
+                        source.end = source.end.min(old.end);
+                    }
+                }
+                if source != old {
+                    let start = if source.start == old.start {
+                        self.time.start
+                    } else {
+                        warp.song_at(source.start).map_err(failed)?
+                    };
+                    let end = if source.end == old.end {
+                        self.time.end
+                    } else {
+                        warp.song_at(source.end).map_err(failed)?
+                    };
+                    *placement = rebase(placement, warp, source, tempo).map_err(failed)?;
+                    piece.time = Span::new(start, end)?;
+                } else {
+                    piece.time = self.time;
+                }
                 fades[0] = if time.start == self.time.start {
-                    fades[0].min(time.len())
+                    fades[0].min(piece.time.len())
                 } else {
                     0
                 };
                 fades[1] = if time.end == self.time.end {
-                    fades[1].min(time.len() - fades[0])
+                    fades[1].min(piece.time.len() - fades[0])
                 } else {
                     0
                 };
@@ -432,49 +585,96 @@ impl Piece<'_> {
                     - i128::from(pulse(tempo, self.time.start)?);
             }
         }
-        self.time = time;
-        Ok(self)
+        Ok(piece)
     }
 
-    fn validate(self, sources: &EditSources<'_>) -> Result<(), EditError> {
+    /// Whether `time` reaches at least one source tick. A stretch can leave less than that.
+    fn has_audio(&self, time: Span) -> bool {
+        match &self.sound.kind {
+            SoundKind::Wav { warp, .. } => !matches!(
+                (warp.source_at(time.start), warp.source_at(time.end)),
+                (Ok(start), Ok(end)) if start >= end
+            ),
+            SoundKind::Midi { .. } => true,
+        }
+    }
+
+    /// Re-bases audio at `start` as a track in `mode` places it. A pinned passage keeps its
+    /// mapping and only moves.
+    fn relocate(
+        &mut self,
+        start: Time,
+        mode: AudioTempo,
+        sources: &EditSources<'_>,
+        map: &TempoMap,
+    ) -> Result<(), EditError> {
+        let id = self.sound.id;
+        let failed = |error| warp_error(id, error);
+        let SoundKind::Wav {
+            media,
+            placement,
+            warp,
+            fades,
+            ..
+        } = &mut self.sound.kind
+        else {
+            return Err(EditError::TrackBounds);
+        };
+        *placement = placement.reanchor(start, mode, map).map_err(failed)?;
+        let file = sources
+            .media(*media)
+            .ok_or(EditError::Invalid)?
+            .file_timing();
+        *warp = AudioWarp::new(placement, mode, file, map).map_err(failed)?;
+        let heard = warp.song_range(placement.source()).map_err(failed)?;
+        self.time = Span::new(heard.start, heard.end)?;
+        fades[0] = fades[0].min(self.time.len());
+        fades[1] = fades[1].min(self.time.len() - fades[0]);
+        Ok(())
+    }
+
+    fn validate(&self, sources: &EditSources<'_>) -> Result<(), EditError> {
         let SoundKind::Wav {
             media,
             take,
             gain,
-            source_start,
+            placement,
+            warp,
             fades: [fade_in, fade_out],
             ..
-        } = self.sound.kind
+        } = &self.sound.kind
         else {
             let tempo = sources.session.tempo();
             return (pulse(tempo, self.time.start)? < pulse(tempo, self.time.end)?)
                 .then_some(())
                 .ok_or(EditError::ClipBounds);
         };
-        if fade_in > self.time.len() || fade_out > self.time.len() - fade_in {
+        if *fade_in > self.time.len() || *fade_out > self.time.len() - fade_in {
             return Err(EditError::FadeBounds);
         }
-        let source_media = sources.media(media).ok_or(EditError::Invalid)?;
+        let source_media = sources.media(*media).ok_or(EditError::Invalid)?;
         let source = source_media.fingerprint();
         let rate = source.rate_hz();
         let duration =
             Time::from_frames(source.total_frames(), rate).map_err(|_| EditError::Invalid)?;
-        let source_end = offset(source_start, i128::from(self.time.len()))?;
-        if source_end > duration {
+        let range = placement.source();
+        if range.end > duration {
             return Err(EditError::ClipBounds);
         }
-        if let Some(id) = take {
+        if let Some(id) = *take {
             let take = sources.take(id).ok_or(EditError::Invalid)?;
-            if take.media() != media {
+            if take.media() != *media {
                 return Err(EditError::Invalid);
             }
             let span = take.source_time_range();
-            if source_start < span.start || source_end > span.end {
+            if range.start < span.start || range.end > span.end {
                 return Err(EditError::ClipBounds);
             }
         }
+        warp.validate_range(range)
+            .map_err(|error| warp_error(self.sound.id, error))?;
         let (min, max) = Param::ClipGain(self.sound.id).bounds();
-        if !(min..=max).contains(&gain) {
+        if !(min..=max).contains(gain) {
             return Err(EditError::Invalid);
         }
         Ok(())
@@ -500,6 +700,7 @@ struct Entry {
 struct Row {
     track: ChannelId,
     instrument: bool,
+    mode: AudioTempo,
     clips: Vec<Entry>,
 }
 
@@ -546,6 +747,7 @@ impl Session {
             rows.push(Row {
                 track: channel.id(),
                 instrument: channel.is_instrument(),
+                mode: channel.tempo_mode(),
                 clips: Vec::new(),
             });
         }
@@ -609,10 +811,12 @@ impl Session {
                 )
             } else {
                 (
-                    piece.time.start.ticks() - layout.time.start.ticks(),
+                    hit.time.start.ticks() - layout.time.start.ticks(),
                     piece.time.len(),
                 )
             };
+            let quarters =
+                Some(basis.tempo.beat_at(hit.time.start) - basis.tempo.beat_at(layout.time.start));
             pieces.push(CopiedPiece {
                 sound: Sound {
                     id: piece.sound.id,
@@ -622,6 +826,7 @@ impl Session {
                 row: piece.row - layout.top,
                 offset,
                 length,
+                quarters,
             });
         }
         let instrument_rows: Vec<_> = basis.rows[layout.top..layout.top + layout.height]
@@ -672,7 +877,8 @@ impl EditBasis {
             (
                 Material::Wav(media),
                 ClipSpan::Wav {
-                    source_start,
+                    placement,
+                    warp,
                     take,
                     fade_in_ticks,
                     fade_out_ticks,
@@ -682,7 +888,8 @@ impl EditBasis {
                 media: *media,
                 take: *take,
                 gain: value,
-                source_start: *source_start,
+                placement: placement.clone(),
+                warp: warp.clone(),
                 fades: [*fade_in_ticks, *fade_out_ticks],
                 layer: entry.layer,
             },
@@ -1032,10 +1239,10 @@ impl<'a> Plan<'a> {
                     )
                 })
         });
+        // Audio that follows the tempo can end past the rectangle it was copied as.
         let pieces = self
             .outputs
             .iter()
-            .filter(|output| self.result_range.is_none() || stacks(output.piece.row))
             .map(|output| (output.piece.row, output.piece.time));
         self.replaced = basis.replacements(rectangle.chain(pieces), source, None);
         if layers {
@@ -1062,8 +1269,8 @@ impl<'a> Plan<'a> {
                 .outputs
                 .iter()
                 .filter(|output| output.piece.row == row)
-                .filter_map(|output| match output.piece.sound.kind {
-                    SoundKind::Wav { layer, .. } => Some(layer),
+                .filter_map(|output| match &output.piece.sound.kind {
+                    SoundKind::Wav { layer, .. } => Some(*layer),
                     SoundKind::Midi { .. } => None,
                 })
                 .min()
@@ -1133,7 +1340,7 @@ impl<'a> Plan<'a> {
                 .map(|span| (span.start, span.end))
                 .chain([(piece.time.end, piece.time.end)])
             {
-                if start < left {
+                if start < left && piece.has_audio(Span { start, end: left }) {
                     self.outputs.push(Output {
                         piece: piece.slice(Span { start, end: left }, &basis.tempo)?,
                         keep_id: retain_id,
@@ -1155,6 +1362,40 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
+    /// Audio moved together with its crossfade partner stays joined to it, wherever the
+    /// tempo puts the left clip's end. `crossfades` join outputs that abutted before.
+    fn keep_joined(
+        &mut self,
+        crossfades: &[Crossfade],
+        basis: &EditBasis,
+        sources: &EditSources<'_>,
+    ) -> Result<(), EditError> {
+        if crossfades.is_empty() {
+            return Ok(());
+        }
+        let indices: HashMap<_, _> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(ix, output)| (output.piece.sound.id, ix))
+            .collect();
+        let mut joins: Vec<_> = crossfades
+            .iter()
+            .filter_map(|fade| Some((*indices.get(&fade.left)?, *indices.get(&fade.right)?)))
+            .collect();
+        // Left to right, so a chain of transitions follows its first clip.
+        joins.sort_unstable_by_key(|&(left, _)| self.outputs[left].piece.time.start);
+        for (left, right) in joins {
+            let end = self.outputs[left].piece.time.end;
+            let piece = &mut self.outputs[right].piece;
+            if piece.time.start != end {
+                let mode = basis.rows[piece.row].mode;
+                piece.relocate(end, mode, sources, &basis.tempo)?;
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&mut self, basis: &EditBasis, sources: &EditSources<'_>) -> Result<(), EditError> {
         self.outputs.sort_unstable_by_key(|output| {
             (
@@ -1163,9 +1404,9 @@ impl<'a> Plan<'a> {
                 output.piece.sound.id,
             )
         });
-        let mut previous: Option<Piece<'_>> = None;
+        let mut previous: Option<&Piece<'_>> = None;
         for output in &self.outputs {
-            let piece = output.piece;
+            let piece = &output.piece;
             // Audio clips may stack; instrument parts may not.
             if basis.rows[piece.row].instrument
                 && previous
@@ -1276,7 +1517,8 @@ impl<'a> Plan<'a> {
                     media,
                     take,
                     gain,
-                    source_start,
+                    placement,
+                    warp,
                     fades: [fade_in_ticks, fade_out_ticks],
                     layer,
                 } => {
@@ -1288,7 +1530,8 @@ impl<'a> Plan<'a> {
                     (
                         ClipSpan::Wav {
                             time: time.range(),
-                            source_start,
+                            placement,
+                            warp,
                             rate_hz,
                             take,
                             fade_in_ticks,
@@ -1361,6 +1604,14 @@ impl<'a> Plan<'a> {
             &after,
             &placements,
         )?;
+        if let Some((previous, next)) = &fades.crossfades {
+            for fade in previous.iter() {
+                if next.iter().any(|joined| joined.right == fade.right) {
+                    continue;
+                }
+                basis.unlink(sources, fade.right, &mut before, &mut after)?;
+            }
+        }
         // Without a track that sounds its overlaps, no edit can exceed the voice limits.
         if session.channels().iter().any(Channel::play_overlaps) {
             let crossfades = fades
@@ -1549,7 +1800,6 @@ impl EditBasis {
         }
         plan.input_range = layout.rectangular.then_some(layout);
         let moving = action == ClipAction::Move;
-        let tick_delta = difference(to.time.start, layout.time.start);
         let source_rows = &self.rows[layout.top..layout.top + layout.height];
         if layout.rectangular
             && source_rows
@@ -1584,24 +1834,52 @@ impl EditBasis {
         {
             return Ok(plan);
         }
+        let sources = EditSources::existing(session);
         for hit in &hits {
             let mut piece = self
                 .piece(session, hit.position)?
                 .slice(hit.time, &self.tempo)?;
             plan.input_ids.push(piece.sound.id);
             piece.row = to.top + (piece.row - layout.top);
-            if self.rows[piece.row].instrument != piece.sound.kind.is_midi() {
+            let row = &self.rows[piece.row];
+            if row.instrument != piece.sound.kind.is_midi() {
                 return Err(EditError::TrackBounds);
             }
-            piece.time = if piece.sound.kind.is_midi() {
-                shift(piece.time)?
+            if row.instrument {
+                piece.time = shift(piece.time)?;
             } else {
-                Span {
-                    start: offset(piece.time.start, tick_delta)?,
-                    end: offset(piece.time.end, tick_delta)?,
+                let start = spaced_start(
+                    &self.tempo,
+                    row.mode,
+                    to.time.start,
+                    difference(hit.time.start, layout.time.start),
+                    self.tempo.beat_at(hit.time.start) - self.tempo.beat_at(layout.time.start),
+                )?;
+                if start != piece.time.start || row.mode != self.rows[hit.position.row].mode {
+                    piece.relocate(start, row.mode, &sources, &self.tempo)?;
                 }
-            };
+            }
             plan.add(piece, moving, true);
+        }
+        if !session.crossfades().is_empty() {
+            let spans: HashMap<_, _> = plan
+                .input_ids
+                .iter()
+                .copied()
+                .zip(hits.iter().map(|hit| hit.time))
+                .collect();
+            let abutting: Vec<_> = session
+                .crossfades()
+                .iter()
+                .copied()
+                .filter(|fade| {
+                    spans
+                        .get(&fade.left)
+                        .zip(spans.get(&fade.right))
+                        .is_some_and(|(left, right)| left.end == right.start)
+                })
+                .collect();
+            plan.keep_joined(&abutting, self, &sources)?;
         }
         let source = if moving { &hits[..] } else { &[] };
         plan.place(self, Some(to), midi_time, source, layers)?;
@@ -1669,27 +1947,43 @@ impl EditBasis {
                     .transpose()?;
                 let mut plan = Plan::new(ClipAction::Paste);
                 plan.fade_intent = FadeIntent::Paste(&content.crossfades);
+                let sources = EditSources::existing(session);
                 for copied in &content.pieces {
-                    let time = if copied.sound.kind.is_midi() {
-                        let start = shift_pulse(midi_at, i128::from(copied.offset))?;
-                        pulse_span(
-                            &self.tempo,
-                            start,
-                            shift_pulse(start, i128::from(copied.length))?,
-                        )?
-                    } else {
-                        Span::starting(offset(*at, i128::from(copied.offset))?, copied.length)?
+                    let row = layout.top + copied.row;
+                    let sound = copied.sound.borrowed();
+                    let piece = match &sound.kind {
+                        SoundKind::Midi { .. } => {
+                            let start = shift_pulse(midi_at, i128::from(copied.offset))?;
+                            let time = pulse_span(
+                                &self.tempo,
+                                start,
+                                shift_pulse(start, i128::from(copied.length))?,
+                            )?;
+                            Piece { sound, row, time }
+                        }
+                        SoundKind::Wav { placement, .. } => {
+                            let mode = self.rows[row].mode;
+                            let ticks = i128::from(copied.offset);
+                            let start = match copied.quarters {
+                                Some(quarters)
+                                    if !matches!(
+                                        placement.anchor(),
+                                        AudioAnchor::Pinned { .. }
+                                    ) =>
+                                {
+                                    spaced_start(&self.tempo, mode, *at, ticks, quarters)?
+                                }
+                                _ => offset(*at, ticks)?,
+                            };
+                            let time = Span::starting(start, copied.length)?;
+                            let mut piece = Piece { sound, row, time };
+                            piece.relocate(start, mode, &sources, &self.tempo)?;
+                            piece
+                        }
                     };
-                    plan.add(
-                        Piece {
-                            sound: copied.sound.borrowed(),
-                            row: layout.top + copied.row,
-                            time,
-                        },
-                        false,
-                        true,
-                    );
+                    plan.add(piece, false, true);
                 }
+                plan.keep_joined(&content.crossfades, self, &sources)?;
                 plan.place(self, Some(layout), midi_time, &[], edit.layers)?;
                 plan.retain_survivors(self, session, &[])?;
                 plan
@@ -1787,6 +2081,7 @@ impl EditBasis {
                 if time != old {
                     plan.input_ids.push(*clip);
                     let mut trimmed = piece.slice(time, &self.tempo)?;
+                    let time = trimmed.time;
                     let extension = match edge {
                         Edge::Start if time.start < old.start => Some(Span {
                             start: time.start,
@@ -1923,6 +2218,80 @@ impl EditBasis {
     }
 }
 
+impl EditBasis {
+    /// Re-anchors a clip that lost the transition holding it, joining it to the delta if the
+    /// edit did not touch it otherwise.
+    fn unlink(
+        &self,
+        sources: &EditSources<'_>,
+        id: ClipId,
+        before: &mut Vec<(Arc<Clip>, f32)>,
+        after: &mut Vec<(Arc<Clip>, f32)>,
+    ) -> Result<(), EditError> {
+        let session = sources.session;
+        let found = after.binary_search_by_key(&id, |(clip, _)| clip.id());
+        let current = match found {
+            Ok(ix) => &after[ix].0,
+            // Removed by this edit.
+            Err(_)
+                if before
+                    .binary_search_by_key(&id, |(clip, _)| clip.id())
+                    .is_ok() =>
+            {
+                return Ok(());
+            }
+            Err(_) => match session.clips().binary_search_by_key(&id, |clip| clip.id()) {
+                Ok(ix) => &session.clips()[ix],
+                Err(_) => return Ok(()),
+            },
+        };
+        let (
+            Material::Wav(media),
+            ClipSpan::Wav {
+                time, placement, ..
+            },
+        ) = (&current.material, &current.span)
+        else {
+            return Ok(());
+        };
+        let mode = self.rows[self.track(current.channel(), 1)?].mode;
+        let file = sources
+            .media(*media)
+            .ok_or(EditError::Invalid)?
+            .file_timing();
+        let failed = |error| warp_error(id, error);
+        let Some((placement, warp)) =
+            settled(placement, time.start, mode, file, &self.tempo).map_err(failed)?
+        else {
+            return Ok(());
+        };
+        let heard = warp.song_range(placement.source()).map_err(failed)?;
+        let mut clip = Clip::clone(current);
+        if let ClipSpan::Wav {
+            time,
+            placement: placed,
+            warp: clock,
+            ..
+        } = &mut clip.span
+        {
+            *time = heard;
+            *placed = placement;
+            *clock = warp;
+        }
+        match found {
+            Ok(ix) => after[ix].0 = Arc::new(clip),
+            Err(ix) => {
+                let gain = session.value(clip.param()).ok_or(EditError::Invalid)?;
+                let original = Arc::clone(current);
+                let at = before.partition_point(|(clip, _)| clip.id() < id);
+                before.insert(at, (original, gain));
+                after.insert(ix, (Arc::new(clip), gain));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Session {
     pub fn preview_clips(&self, edit: &ClipEdit) -> Result<ClipPreview, EditError> {
         self.edit_basis().preview(self, edit)
@@ -1960,6 +2329,7 @@ impl Session {
                 .channel(take.track())
                 .filter(|channel| channel.is_audio_track())
                 .ok_or(EditError::TrackBounds)?;
+            let lane = take.time_range();
             let piece = Piece {
                 sound: Sound {
                     id: ClipId::Project(self.next_clip),
@@ -1970,14 +2340,16 @@ impl Session {
                         gain: take.gain_db(),
                         fades: [0; 2],
                         layer: 0,
-                        source_start: take
-                            .source_start_at(time.start)
-                            .ok_or(EditError::ClipBounds)?,
+                        placement: take.placement().clone(),
+                        warp: take.audio_warp().clone(),
                     },
                 },
                 row,
-                time,
+                time: Span::new(lane.start, lane.end)?,
             };
+            if time.start < piece.time.start || time.end > piece.time.end {
+                return Err(EditError::ClipBounds);
+            }
             let mut start = time.start;
             if action == ClipAction::Comp {
                 // Keep already matching pieces (and their IDs) even when the swipe also
@@ -2035,9 +2407,11 @@ impl Session {
         for &(position, time) in &plan.replaced {
             let clip = &self.clips[basis.entry(position).clip_index];
             let piece = basis.piece(self, position)?.slice(time, &basis.tempo)?;
+            let heard = piece.time;
             let SoundKind::Wav {
                 media,
-                source_start,
+                placement,
+                warp,
                 gain,
                 ..
             } = piece.sound.kind
@@ -2052,12 +2426,22 @@ impl Session {
             if active.is_some_and(|active| active.start <= time.start && active.end >= time.end) {
                 continue;
             }
+            // A lane stands alone, even when its clip was held by a transition.
+            let file = self.media(media).ok_or(EditError::Invalid)?.file_timing();
+            let mode = basis.rows[position.row].mode;
+            let (placement, warp) = match settled(&placement, heard.start, mode, file, &basis.tempo)
+                .map_err(|error| warp_error(clip.id(), error))?
+            {
+                Some(moved) => moved,
+                None => (placement, warp),
+            };
             originals.push(Take {
                 id: TakeId(next_id(next_take)?),
                 track: clip.channel(),
                 media,
-                time: time.range(),
-                source_start,
+                time: heard.range(),
+                placement,
+                warp,
                 gain_db: gain,
                 kind: TakeKind::Original,
             });

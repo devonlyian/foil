@@ -1,6 +1,7 @@
 use super::{
     editing::{ClipAction, ClipDelta},
     import::next_id,
+    timing::{AudioPlacement, AudioWarp, FileTiming, warp_error},
     *,
 };
 
@@ -24,8 +25,10 @@ pub struct Take {
     pub(super) id: TakeId,
     pub(super) track: ChannelId,
     pub(super) media: MediaId,
+    /// The song range `warp` gives the placed source.
     pub(super) time: Range<Time>,
-    pub(super) source_start: Time,
+    pub(super) placement: AudioPlacement,
+    pub(super) warp: AudioWarp,
     pub(super) gain_db: f32,
     pub(super) kind: TakeKind,
 }
@@ -47,13 +50,20 @@ impl Take {
         self.time.clone()
     }
 
-    pub const fn source_start(&self) -> Time {
-        self.source_start
+    pub fn source_start(&self) -> Time {
+        self.placement.source().start
     }
 
     pub fn source_time_range(&self) -> Range<Time> {
-        let length = self.time.end.ticks() - self.time.start.ticks();
-        self.source_start..Time::from_ticks(self.source_start.ticks() + length)
+        self.placement.source()
+    }
+
+    pub fn placement(&self) -> &AudioPlacement {
+        &self.placement
+    }
+
+    pub fn audio_warp(&self) -> &AudioWarp {
+        &self.warp
     }
 
     pub const fn gain_db(&self) -> f32 {
@@ -64,11 +74,25 @@ impl Take {
         self.kind
     }
 
-    pub(super) fn source_start_at(&self, at: Time) -> Option<Time> {
-        self.time.contains(&at).then(|| {
-            let offset = at.ticks() - self.time.start.ticks();
-            Time::from_ticks(self.source_start.ticks() + offset)
-        })
+    /// The source heard over `range`, which has to lie inside the take.
+    pub(super) fn source_range(&self, range: &Range<Time>) -> Option<Range<Time>> {
+        if range.start < self.time.start || range.end > self.time.end {
+            return None;
+        }
+        let source = self.placement.source();
+        let position = |at: Time| {
+            // The take's edges are exact; rounding through the warp could miss them by a tick.
+            if at == self.time.start {
+                Some(source.start)
+            } else if at == self.time.end {
+                Some(source.end)
+            } else {
+                let at = self.warp.source_at(at).ok()?;
+                Some(at.clamp(source.start, source.end))
+            }
+        };
+        let heard = position(range.start)?..position(range.end)?;
+        (heard.start < heard.end).then_some(heard)
     }
 
     /// The intersection played at the take's original track and source alignment.
@@ -82,9 +106,17 @@ impl Take {
         if start >= end {
             return None;
         }
-        let clip_source =
-            clip.source_time_range()?.start.ticks() + (start.ticks() - time.start.ticks());
-        (self.source_start_at(start)?.ticks() == clip_source).then_some(start..end)
+        let warp = clip.audio_warp()?;
+        if *warp != self.warp {
+            // Pieces cut at a manual speed round their own anchors by up to a tick.
+            let heard = self.source_range(&(start..end))?;
+            for (at, source) in [(start, heard.start), (end, heard.end)] {
+                if warp.source_at(at).ok()?.ticks().abs_diff(source.ticks()) > 1 {
+                    return None;
+                }
+            }
+        }
+        Some(start..end)
     }
 }
 
@@ -368,20 +400,40 @@ impl Session {
             if self.is_frozen(track) {
                 return Err(EditError::FrozenTrack(track));
             }
-            if !self.channel(track).is_some_and(Channel::is_audio_track) || !seen.insert(track) {
-                return Err(EditError::InvalidRecordingTrack(track));
-            }
+            let mode = self
+                .channel(track)
+                .filter(|channel| channel.is_audio_track() && seen.insert(track))
+                .ok_or(EditError::InvalidRecordingTrack(track))?
+                .tempo_mode();
             if source.format() != PcmFormat::F32 {
                 return Err(EditError::InvalidSource(source.canonical_path));
             }
             let duration = source.duration()?;
-            if source_start
+            let source_end = source_start
                 .checked_add(length)
-                .map_err(|_| EditError::ClipBounds)?
-                > duration
-            {
+                .map_err(|_| EditError::ClipBounds)?;
+            if source_end > duration {
                 return Err(EditError::ClipBounds);
             }
+            // Each pass keeps its own origin on the map it was recorded against.
+            let clock = FileTiming::Recorded {
+                map: self.tempo().clone(),
+                song_start: time.start,
+                source_start,
+            };
+            let (placement, warp) =
+                AudioPlacement::at(source_start..source_end, time.start, mode, self.tempo())
+                    .and_then(|placed| {
+                        let placement = AudioPlacement::new(
+                            placed.source(),
+                            placed.anchor().clone(),
+                            Some(clock),
+                            placed.speed_ppm(),
+                        )?;
+                        let warp = AudioWarp::new(&placement, mode, None, self.tempo())?;
+                        Ok((placement, warp))
+                    })
+                    .map_err(|error| warp_error(ClipId::Project(self.next_clip), error))?;
             let media = if let Some(existing) = self
                 .media
                 .iter()
@@ -396,6 +448,7 @@ impl Session {
                     fingerprint: Arc::new(source),
                     offline: false,
                     rendered: false,
+                    file_timing: None,
                 });
                 id
             };
@@ -405,7 +458,8 @@ impl Session {
                 track,
                 media,
                 time: time.clone(),
-                source_start,
+                placement,
+                warp,
                 gain_db: 0.,
                 kind: TakeKind::Recorded,
             });

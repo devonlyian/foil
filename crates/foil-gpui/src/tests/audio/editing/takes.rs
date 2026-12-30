@@ -539,8 +539,6 @@ async fn inactive_waveforms_and_preserved_originals_remain_available(cx: &mut Te
         let app = view.read(cx);
         let take = app.session.take(a2).unwrap();
         let wave = w.find(format!("take-wave-{}", a2.get())).bounds();
-        let start = RATE as u64 / 2;
-        let end = start + 4 * RATE as u64;
         let tempo = app.session.tempo();
         let range = take.time_range();
         let beats = tempo.beat_at(range.start)..tempo.beat_at(range.end);
@@ -548,16 +546,8 @@ async fn inactive_waveforms_and_preserved_originals_remain_available(cx: &mut Te
         let visible = beats.start.max(vp.first)..beats.end.min(vp.first + vp.span);
         let axis = vp.axis(wave.size.width.into(), tempo);
         let pixels = f64::from((axis.x(visible.end) - axis.x(visible.start)) * w.scale_factor());
-        let level = crate::waveforms::WaveSpan::from_frames(
-            take.media(),
-            start as f64..end as f64,
-            start..end,
-            range,
-            &axis,
-            visible,
-            pixels,
-        )
-        .unwrap();
+        let level =
+            crate::waveforms::WaveSpan::for_take(take, RATE, &axis, visible, pixels).unwrap();
         level
             .peak(0, 8, app.waveforms.as_ref().unwrap())
             .is_some_and(|peak| peak.min == -0.25 && peak.max == -0.25)

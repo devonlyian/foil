@@ -4,7 +4,10 @@ use super::{
     frozen::{FirstPrint, FrozenSource},
     *,
 };
-use crate::session::import::{Names, next_id};
+use crate::session::{
+    import::{Names, next_id},
+    timing::{AudioPlacement, AudioTempo, AudioWarp, FileTiming, warp_error},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrintAction {
@@ -303,9 +306,24 @@ impl Session {
     ) -> Result<FirstPrint, EditError> {
         let clip = ClipId::Project(next_id(&mut self.next_clip)?);
         let media = MediaId(next_id(&mut self.next_media)?);
+        let mode = self.channel(track).ok_or(EditError::Invalid)?.tempo_mode();
+        let length = Time::from_ticks(time.end.ticks() - time.start.ticks());
+        // The file sounds as this map plays it, so a stretched track plays it unchanged until
+        // the tempo does.
+        let file_timing = FileTiming::Recorded {
+            map: self.tempo.clone(),
+            song_start: time.start,
+            source_start: Time::ZERO,
+        };
+        let failed = |error| warp_error(clip, error);
+        let placement = AudioPlacement::at(Time::ZERO..length, time.start, mode, &self.tempo)
+            .map_err(failed)?;
+        let warp =
+            AudioWarp::new(&placement, mode, Some(&file_timing), &self.tempo).map_err(failed)?;
         let span = ClipSpan::Wav {
             time: time.clone(),
-            source_start: Time::ZERO,
+            placement,
+            warp,
             rate_hz: file.rate_hz,
             take: None,
             fade_in_ticks: 0,
@@ -317,6 +335,7 @@ impl Session {
             fingerprint: Arc::new(file),
             offline: false,
             rendered: true,
+            file_timing: Some(file_timing),
         });
         // The newest IDs, so both lists stay sorted.
         Arc::make_mut(&mut self.clips).push(Arc::new(Clip {
@@ -383,14 +402,16 @@ impl Session {
             return Err(EditError::OfflineOriginal(track));
         }
         if edited {
-            let copy = self.add_track_below(track, "Freeze")?;
             // The edits have to sound as they did on the frozen track.
-            let play_overlaps = self.channel(track).is_some_and(Channel::play_overlaps);
+            let shown = self.channel(track).ok_or(EditError::Invalid)?;
+            let (play_overlaps, tempo_mode) = (shown.play_overlaps(), shown.tempo_mode());
+            let copy = self.add_track_below(track, "Freeze")?;
             if let Some(row) = Arc::make_mut(&mut self.channels)
                 .iter_mut()
                 .find(|row| row.id == copy)
             {
                 row.play_overlaps = play_overlaps;
+                row.tempo_mode = tempo_mode;
             }
             self.move_clips(track, copy);
             self.silence(copy);
@@ -481,7 +502,8 @@ impl Session {
         Ok(self.add_print(target, name, file, time)?.clip)
     }
 
-    /// Adds an audio track with the mix of `old`, except its solo, right below it.
+    /// Adds an audio track for printed audio with the mix of `old`, except its solo, right below
+    /// it.
     fn add_track_below(&mut self, old: ChannelId, label: &str) -> Result<ChannelId, EditError> {
         let ix = self
             .channels
@@ -493,6 +515,7 @@ impl Session {
         let old = self.channels[ix].clone();
         let mut names = Names::new(self.channels.iter().map(Channel::shared_name));
         channel.name = names.reserve(format!("{} ({label})", old.name).into());
+        channel.tempo_mode = AudioTempo::Fixed;
         let mix = Arc::clone(&self.mix);
         copy_mix(
             &mix,

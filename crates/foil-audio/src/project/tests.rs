@@ -15,7 +15,7 @@ use foil_project::session::{
     midi::{CcInput, MidiClipInput, MidiEdit, MidiOp, NoteInput},
     routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
     storage::{SaveTarget, read_project, save_project},
-    timing::{Marker, MarkerBase, MarkerTrack, TimingChange, TimingEdit},
+    timing::{AudioTempo, FileTiming, Marker, MarkerBase, MarkerTrack, TimingChange, TimingEdit},
 };
 use foil_project::time::{TempoMap, TempoPoint, TempoRate, Transition};
 
@@ -2759,5 +2759,222 @@ fn tempo_map_offline_render_places_and_seeks_notes_across_a_tempo_change() {
         for start in [4 * second - 1_000, 4 * second, 4 * second + 1_000] {
             assert_audio(&render(start..6 * second), &full[start as usize..]);
         }
+    }
+}
+
+#[test]
+fn tempo_map_probe_reports_an_acid_tempo_without_changing_the_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.wav");
+    let plain = write_wav(&path, RATE_HZ, 16, |_| [0, 0]);
+    assert_eq!(probe_wav_timing(&path).unwrap(), (plain, None));
+
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.extend(b"acid");
+    bytes.extend(24_u32.to_le_bytes());
+    bytes.extend([0; 20]);
+    bytes.extend(98.5_f32.to_le_bytes());
+    let riff_bytes = bytes.len() as u32 - 8;
+    bytes[4..8].copy_from_slice(&riff_bytes.to_le_bytes());
+    fs::write(&path, bytes).unwrap();
+
+    let (fingerprint, tempo) = probe_wav_timing(&path).unwrap();
+    assert_eq!(fingerprint, source_info(&path, RATE_HZ, 16));
+    assert_eq!(fingerprint, probe_wav(&path).unwrap());
+    assert_eq!(tempo, Some(TempoRate::from_bpm(98.5).unwrap()));
+}
+
+/// Two seconds of 440 Hz with the right channel inverted.
+fn tone_440(frame: u32) -> [i16; 2] {
+    let phase = f64::from(frame) * 440. * std::f64::consts::TAU / f64::from(RATE_HZ);
+    let sample = (12_000. * phase.sin()) as i16;
+    [sample, -sample]
+}
+
+/// One track playing the whole 440 Hz file once per given start second.
+fn tone_project(dir: &Path, seconds: &[u64]) -> (Session, ChannelId) {
+    let source = write_wav(&dir.join("tone.wav"), RATE_HZ, 96_000, tone_440);
+    let mut session = Session::empty();
+    let mut track = None;
+    for &second in seconds {
+        import(
+            &mut session,
+            vec![source.clone()],
+            time(second * 48_000),
+            Placement::Sequence { target: track },
+        );
+        track = Some(session.clips()[0].channel());
+    }
+    assert_eq!(session.media_sources().len(), 1);
+    (session, track.unwrap())
+}
+
+fn set_file_bpm(session: &mut Session, bpm: f64) {
+    let media = session.media_sources()[0].id();
+    let timing = FileTiming::Constant(TempoRate::from_bpm(bpm).unwrap());
+    edit_timing(session, TimingChange::File(media, Some(timing)));
+}
+
+fn clip_ranges(session: &Session) -> Vec<Range<Time>> {
+    let mut ranges: Vec<_> = session
+        .clips()
+        .iter()
+        .map(|clip| clip.time_range().unwrap())
+        .collect();
+    ranges.sort_by_key(|range| range.start);
+    ranges
+}
+
+/// Silence of `frames` with the unchanged file at each of `starts`, a later one covering.
+fn placed_tone(frames: usize, starts: &[usize]) -> Vec<[f32; 2]> {
+    let mut out = vec![[0.; 2]; frames];
+    for &start in starts {
+        for (offset, frame) in out[start..].iter_mut().take(96_000).enumerate() {
+            *frame = pcm(tone_440(offset as u32));
+        }
+    }
+    out
+}
+
+/// The window holds 440 Hz from rising zero crossings and keeps the channels in opposite phase.
+fn assert_tone_440(frames: &[[f32; 2]]) {
+    let crossings: Vec<f64> = frames
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| pair[0][0] < 0. && pair[1][0] >= 0.)
+        .map(|(at, pair)| at as f64 + f64::from(-pair[0][0] / (pair[1][0] - pair[0][0])))
+        .collect();
+    assert!(crossings.len() > 1, "no tone");
+    let hz = (crossings.len() - 1) as f64 * f64::from(RATE_HZ)
+        / (crossings[crossings.len() - 1] - crossings[0]);
+    assert!((hz - 440.).abs() < 2., "{hz} Hz");
+    assert!(
+        frames
+            .iter()
+            .all(|[left, right]| (left + right).abs() < 0.02)
+    );
+    let peak = frames
+        .iter()
+        .fold(0_f32, |peak, frame| peak.max(frame[0].abs()));
+    assert!(peak > 0.2, "peak {peak}");
+}
+
+#[test]
+fn tempo_map_fixed_and_follow_keep_source_samples_and_move_only_follow_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, track) = tone_project(dir.path(), &[0, 2]);
+    // Without a file tempo, Stretch moves like Follow.
+    for (mode, bpm, second) in [
+        (AudioTempo::Fixed, 150., 96_000),
+        (AudioTempo::Fixed, 60., 96_000),
+        (AudioTempo::Follow, 150., 76_800),
+        (AudioTempo::Follow, 60., 192_000),
+        (AudioTempo::Stretch, 150., 76_800),
+    ] {
+        let mut session = base.song_snapshot().open();
+        edit_timing(&mut session, TimingChange::TrackMode(track, mode));
+        set_tempo_points(&mut session, &[(0, bpm)]);
+        assert_eq!(
+            clip_ranges(&session),
+            [
+                Time::ZERO..time(96_000),
+                time(second)..time(second + 96_000)
+            ],
+            "{mode:?} at {bpm}"
+        );
+        let second = second as usize;
+        assert_audio(
+            &render_from(&session, RATE_HZ, 0),
+            &placed_tone(second + 96_000, &[0, second]),
+        );
+    }
+}
+
+#[test]
+fn tempo_map_file_tempo_stretches_shared_clips_at_the_same_pitch_in_one_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, track) = tone_project(dir.path(), &[0, 2]);
+    edit_timing(
+        &mut session,
+        TimingChange::TrackMode(track, AudioTempo::Stretch),
+    );
+    set_tempo_points(&mut session, &[(0, 150.)]);
+    let unknown = clip_ranges(&session);
+    set_file_bpm(&mut session, 120.);
+    assert_eq!(
+        clip_ranges(&session),
+        [Time::ZERO..time(76_800), time(76_800)..time(153_600)]
+    );
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(clip_ranges(&session), unknown);
+    session.execute(Command::Redo).unwrap();
+
+    for (bpm, length) in [(150., 76_800), (60., 192_000)] {
+        set_tempo_points(&mut session, &[(0, bpm)]);
+        assert_eq!(
+            clip_ranges(&session),
+            [Time::ZERO..time(length), time(length)..time(2 * length)],
+            "{bpm} BPM"
+        );
+        assert!(
+            session
+                .clips()
+                .iter()
+                .all(|clip| { clip.source_time_range() == Some(Time::ZERO..time(96_000)) })
+        );
+        let pcm = render_from(&session, RATE_HZ, 0);
+        let length = length as usize;
+        assert_eq!(pcm.len(), 2 * length);
+        for start in [0, length] {
+            assert_tone_440(&pcm[start + 14_400..start + length - 14_400]);
+        }
+    }
+}
+
+#[test]
+fn tempo_map_stretch_follows_a_tempo_step_inside_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, track) = tone_project(dir.path(), &[0]);
+    edit_timing(
+        &mut session,
+        TimingChange::TrackMode(track, AudioTempo::Stretch),
+    );
+    set_file_bpm(&mut session, 120.);
+    // Two quarters at 120 BPM take one second, the other two at 60 BPM take two.
+    set_tempo_points(&mut session, &[(0, 120.), (1_920, 60.)]);
+    assert_eq!(clip_ranges(&session), [Time::ZERO..time(144_000)]);
+    let pcm = render_from(&session, RATE_HZ, 0);
+    assert_eq!(pcm.len(), 144_000);
+    assert_tone_440(&pcm[4_800..43_200]);
+    assert_tone_440(&pcm[57_600..134_400]);
+}
+
+#[test]
+fn tempo_map_split_and_seek_of_a_stretched_file_match_continuous_playback() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, track) = tone_project(dir.path(), &[0]);
+    edit_timing(
+        &mut session,
+        TimingChange::TrackMode(track, AudioTempo::Stretch),
+    );
+    set_file_bpm(&mut session, 120.);
+    set_tempo_points(&mut session, &[(0, 150.), (1_920, 90.)]);
+    let whole = render_from(&session, RATE_HZ, 0);
+    let clip = session.clips()[0].id();
+    edit(
+        &mut session,
+        Operation::Split {
+            clips: vec![clip],
+            at: time(33_333),
+        },
+    );
+    assert_eq!(session.clips().len(), 2);
+    assert_audio(&render_from(&session, RATE_HZ, 0), &whole);
+    // Both sides of the split, a tile join and the tempo step.
+    for start in [20_000, 33_333, 38_400, 47_999, 70_001] {
+        assert_audio(
+            &render_from(&session, RATE_HZ, start),
+            &whole[start as usize..],
+        );
     }
 }

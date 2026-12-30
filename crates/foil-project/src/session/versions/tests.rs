@@ -52,6 +52,87 @@ fn versions_restore_preserves_the_checkpoint_tree_and_is_one_edit() {
 }
 
 #[test]
+fn versions_tempo_map_stretch_setting_and_track_mode_restore_independently_of_tempo() {
+    use crate::{
+        review::music::{ChannelProperty, MusicChangeKey as Key},
+        session::timing::{AudioTempo, TimingChange, TimingEdit},
+    };
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    let mode = session.channels()[0].tempo_mode();
+    apply(
+        &mut session,
+        VersionOp::Checkpoint {
+            label: "Original".into(),
+            reason: VersionReason::Manual,
+        },
+    );
+    let original = session.versions().current().head().unwrap();
+    for change in [
+        TimingChange::TrackMode(track, AudioTempo::Stretch),
+        TimingChange::StretchNewTracks(true),
+    ] {
+        let edit = TimingEdit::new(&session, change).unwrap();
+        session.execute(Command::Timing(Box::new(edit))).unwrap();
+    }
+    session.execute(Command::SetTempo(90)).unwrap();
+
+    let picked = [
+        Key::Channel(track, ChannelProperty::TempoMode),
+        Key::StretchNewTracks,
+    ];
+    let selection =
+        ChangeSelection::new(&session, RestoreSource::Checkpoint(original), picked.into());
+    apply(&mut session, VersionOp::RestoreChanges(selection));
+    assert_eq!(session.channels()[0].tempo_mode(), mode);
+    assert!(!session.stretch_new_tracks());
+    assert_eq!(session.tempo().initial_rate().bpm(), 90.);
+}
+
+#[test]
+fn versions_tempo_map_merge_keeps_independent_columns_and_disputes_the_same_one() {
+    use crate::{
+        review::music::MusicChangeKey as Key,
+        session::timing::{TimingChange, TimingEdit},
+    };
+    let mut session = Session::empty();
+    let main = session.versions().active_branch();
+    apply(
+        &mut session,
+        VersionOp::CreateBranch {
+            name: "Faster".into(),
+            from: VersionFrom::Working,
+            switch: true,
+        },
+    );
+    let faster = session.versions().active_branch();
+    session.execute(Command::SetTempo(150)).unwrap();
+    apply(&mut session, VersionOp::Switch(main));
+    let edit = TimingEdit::new(&session, TimingChange::StretchNewTracks(true)).unwrap();
+    session.execute(Command::Timing(Box::new(edit))).unwrap();
+
+    let independent = session.merge_request(faster).unwrap().plan().unwrap();
+    assert_eq!(independent.unresolved(), 0);
+    assert_eq!(independent.taken(), [Key::Tempo].into());
+    assert!(independent.song().stretch_new_tracks());
+    assert_eq!(independent.song().tempo().initial_rate().bpm(), 150.);
+
+    session.execute(Command::SetTempo(90)).unwrap();
+    let mut conflicting = session.merge_request(faster).unwrap().plan().unwrap();
+    assert_eq!(conflicting.unresolved(), 1);
+    let (number, conflict) = conflicting.conflicts().next().unwrap();
+    assert_eq!(conflict.rows(), [Key::Tempo]);
+    assert_eq!(
+        conflicting.choose(number, MergeChoice::Both),
+        Err(VersionError::Unresolved(1))
+    );
+    conflicting.choose(number, MergeChoice::Incoming).unwrap();
+    assert_eq!(conflicting.song().tempo().initial_rate().bpm(), 150.);
+    assert!(conflicting.song().stretch_new_tracks());
+}
+
+#[test]
 fn automation_restore_and_undo_move_curve_and_base_together() {
     use crate::session::automation::{
         AutomationEdit, AutomationOp, AutomationPoint, Interpolation,

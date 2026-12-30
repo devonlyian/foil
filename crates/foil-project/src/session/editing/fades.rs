@@ -49,22 +49,16 @@ pub(super) fn copy_crossfades(session: &Session, pieces: &[CopiedPiece]) -> Vec<
             let Some((left, right)) = copied.get(&fade.left).zip(copied.get(&fade.right)) else {
                 return false;
             };
-            let (
-                SoundKind::Wav {
-                    source_start: a, ..
-                },
-                SoundKind::Wav {
-                    source_start: b, ..
-                },
-            ) = (&left.sound.kind, &right.sound.kind)
+            let (SoundKind::Wav { placement: a, .. }, SoundKind::Wav { placement: b, .. }) =
+                (&left.sound.kind, &right.sound.kind)
             else {
                 return false;
             };
             let (old_a, old_b) = session
                 .fade_edges(fade.left, fade.right)
                 .expect("stored crossfade boundary");
-            a.ticks() + left.length == old_a.source_end
-                && b.ticks() == old_b.source_start
+            a.source().end.ticks() == old_a.source_end
+                && b.source().start.ticks() == old_b.source_start
                 && left.length >= fade.before_ticks
                 && right.length >= fade.after_ticks
         })

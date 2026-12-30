@@ -2,11 +2,15 @@ use crate::{
     adjustment::{Site, ratio},
     app_assets::StudioIcon,
     arrange::{FoilApp, button, chrome_group, column, row, text_input, toolbar_icon_button},
+    clip_edit::audio_timing::{file_tempo_text, mode_message, speed_text, track_tempo_menu},
     layout::{
         Dock, FOOTER_OUTPUT_WIDTH, FOOTER_OUTPUT_WITH_BUTTON_WIDTH, Layout, MIN_MIX_STRIPS,
         MIX_CHANNEL_LIST_WIDTH, MIX_OVERVIEW_HEIGHT, MIX_STRIP_WIDTH, PANEL_HEADER_HEIGHT,
     },
-    messages::{self, editor, mixer as m, overlaps as overlap_copy, timeline as track_copy},
+    messages::{
+        self, audio_timing as timing_copy, editor, mixer as m, overlaps as overlap_copy,
+        timeline as track_copy,
+    },
     theme::{CAPTION_SIZE, MONO, Palette, TITLE, palette, unit},
 };
 use foil_project::{
@@ -15,7 +19,7 @@ use foil_project::{
         Channel, ChannelId, Clip, Command, DeviceId, Material, Param,
         editing::Selection,
         routing::RoutingOp,
-        timing::{TimingChange, TimingEdit},
+        timing::{AudioTempo, TimingChange, TimingEdit},
     },
     time::Time,
 };
@@ -1592,15 +1596,39 @@ impl FoilApp {
             })
             .child(output)
             .when(channel.is_audio_track(), |settings| {
-                settings.child(
-                    Checkbox::new("play-overlaps")
-                        .label(overlap_copy::PLAY_OVERLAPS.text(cx))
-                        .checked(channel.play_overlaps())
-                        .disabled(self.recording_busy())
-                        .on_click(cx.listener(move |app, _: &bool, window, cx| {
-                            app.toggle_play_overlaps(id, window, cx)
-                        })),
-                )
+                let mode = channel.tempo_mode();
+                let busy = self.recording_busy();
+                let view = cx.weak_entity();
+                let name = timing_copy::TRACK_TEMPO.text(cx);
+                let value = mode_message(mode).text(cx);
+                settings
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(div().flex_none().text_color(colors.secondary).child(name))
+                            .child(
+                                button("track-tempo", value)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .justify_end()
+                                    .tab_stop(true)
+                                    .dropdown_caret(true)
+                                    .disabled(busy)
+                                    .accessibility_label(format!("{name} · {value}"))
+                                    .dropdown_menu(move |menu, _, cx| {
+                                        track_tempo_menu(menu, &view, id, mode, busy, cx)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Checkbox::new("play-overlaps")
+                            .label(overlap_copy::PLAY_OVERLAPS.text(cx))
+                            .checked(channel.play_overlaps())
+                            .disabled(self.recording_busy())
+                            .on_click(cx.listener(move |app, _: &bool, window, cx| {
+                                app.toggle_play_overlaps(id, window, cx)
+                            })),
+                    )
             })
             .when_some(channel.instrument(), |settings, name| {
                 settings.child(
@@ -1698,6 +1726,7 @@ impl FoilApp {
                             )
                         },
                     )
+                    .children(self.clip_timing_properties(clip, cx))
                     .when_some(
                         self.audio_source_detail(clip, cx),
                         |d, (metadata, bounds)| {
@@ -1734,6 +1763,67 @@ impl FoilApp {
                     .child(m::NO_EVENT_SELECTED.text(cx)),
             )
         }
+    }
+
+    fn clip_timing_properties(&self, clip: &Clip, cx: &mut Context<Self>) -> Option<Div> {
+        if self.session.is_demo() {
+            return None;
+        }
+        let Material::Wav(media) = clip.material() else {
+            return None;
+        };
+        let media = self.session.media(*media)?;
+        let placement = clip.placement()?;
+        let colors = palette(cx);
+        let timing = placement.take_timing().or_else(|| media.file_timing());
+        let stretched = self
+            .session
+            .channel(clip.channel())
+            .is_some_and(|channel| channel.tempo_mode() == AudioTempo::Stretch);
+        let file = format!(
+            "{} · {}",
+            timing_copy::FILE_TEMPO.text(cx),
+            file_tempo_text(timing, cx)
+        );
+        let speed = format!(
+            "{} · {}×",
+            timing_copy::SPEED.text(cx),
+            speed_text(placement.speed_ppm())
+        );
+        let busy = self.recording_busy();
+        Some(
+            column()
+                .gap_1()
+                .items_start()
+                .child(
+                    button("file-tempo", file.clone())
+                        .tab_stop(true)
+                        .disabled(busy)
+                        .accessibility_label(file)
+                        .tooltip(timing_copy::FILE_TEMPO_MENU.text(cx))
+                        .on_click(cx.listener(|app, _, w, cx| app.open_file_tempo(w, cx))),
+                )
+                .child(
+                    button("clip-speed", speed.clone())
+                        .tab_stop(true)
+                        .disabled(busy)
+                        .accessibility_label(speed)
+                        .tooltip(timing_copy::SPEED_MENU.text(cx))
+                        .on_click(cx.listener(|app, _, w, cx| app.open_clip_speed(w, cx))),
+                )
+                .when(stretched && timing.is_none(), |d| {
+                    let text = timing_copy::NO_FILE_TEMPO.text(cx);
+                    d.child(
+                        div()
+                            .id("inspector-no-file-tempo")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(text)
+                            .text_color(colors.secondary)
+                            .child(text),
+                    )
+                }),
+        )
     }
 
     pub(crate) fn parameter_row(

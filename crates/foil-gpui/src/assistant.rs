@@ -345,6 +345,11 @@ impl AssistantState {
 }
 
 impl FoilApp {
+    /// Whether the Assistant has a request or proposal that another review must wait for.
+    pub(crate) fn assistant_review_busy(&self) -> bool {
+        self.assistant.busy() || self.assistant.disclose || self.assistant.review.is_some()
+    }
+
     pub(crate) fn sync_assistant_authority(&mut self, cx: &mut Context<Self>) {
         let state = &mut self.assistant;
         let request_revoked = state
@@ -443,6 +448,9 @@ impl FoilApp {
     }
 
     fn prepare_assistant_prompt(&mut self, cx: &mut Context<Self>) -> Result<(), Notice> {
+        if self.extensions.review.is_some() {
+            return Err(m::EXTENSION_REVIEW.into());
+        }
         let mix = self.assistant_mix();
         if let Some(mix) = &mix {
             AnalysisJob::prepare(&self.session, &mix.range, mix.rate_hz, false)
@@ -604,6 +612,9 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), Notice> {
+        if self.extensions.review.is_some() {
+            return Err(m::EXTENSION_REVIEW.into());
+        }
         let stamp = self.assistant.stamp(&self.session);
         let Some(request) = &self.assistant.request else {
             return Err(m::INVALID_SCOPE.into());

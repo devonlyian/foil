@@ -21,6 +21,7 @@ mod comparison;
 mod document;
 mod editing;
 mod effects;
+mod extensions;
 mod history;
 mod mastering;
 mod music_workflow;

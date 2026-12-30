@@ -1,3 +1,15 @@
+pub(crate) mod invoke;
+pub(crate) mod lifecycle;
+pub(crate) mod palette;
+pub(crate) mod permission;
+pub(crate) mod review;
+pub(crate) mod rules;
+pub(crate) mod selection;
+pub(crate) mod shortcuts;
+pub(crate) mod startup;
+pub(crate) mod tools;
+pub(crate) mod views;
+
 use super::{Locale, Message, catalog, sentence};
 
 use foil_registry::packs::PackError;
@@ -35,6 +47,91 @@ pub(crate) const NOT_VERIFIED: Message = Message::new("Not verified", "확인되
 pub(crate) const PERMISSIONS: Message = Message::new("Permissions", "권한");
 pub(crate) const NO_PERMISSIONS: Message = Message::new("None", "없음");
 pub(crate) const REPLACES: Message = Message::new("Replaces", "교체");
+pub(crate) const FOLDER: Message = Message::new("Folder", "폴더");
+pub(crate) const OPEN_FOLDER: Message = Message::new("Open Extension Folder…", "확장 폴더 열기…");
+pub(crate) const FOLDER_PICKER: Message =
+    Message::new("Choose an extension folder", "확장 폴더 선택");
+pub(crate) const PERMISSION_RULES: Message = Message::new("Permissions…", "권한…");
+pub(crate) const EXTENSION: Message = Message::new("Extension", "확장");
+pub(crate) const DEVELOPMENT_FOLDER: Message = Message::new("Development folder", "개발 폴더");
+pub(crate) const COMMANDS: Message = Message::new("Commands", "명령");
+pub(crate) const PANELS: Message = Message::new("Panels", "패널");
+pub(crate) const REMOVED_COMMANDS: Message = Message::new("Removed commands", "없어지는 명령");
+pub(crate) const ADDED_PERMISSIONS: Message = Message::new("Added permissions", "추가되는 권한");
+pub(crate) const REMOVED_PERMISSIONS: Message =
+    Message::new("Removed permissions", "없어지는 권한");
+pub(crate) const READ_NOTES: Message = Message::new("Read selected note IDs", "선택 노트 ID 읽기");
+pub(crate) const PROPOSE_EDITS: Message = Message::new("Propose edits", "편집안 제출");
+pub(crate) const ALLOWED: Message = Message::new("Runs without asking", "묻지 않고 실행");
+pub(crate) const KEEP_ALLOWED: Message = Message::new(
+    "Keep allowing these without asking",
+    "위 항목을 묻지 않고 계속 허용",
+);
+pub(crate) const CHECK_NOTE: Message = Message::new(
+    "Confirming checks command registration in an isolated process. The song isn’t changed.",
+    "확인하면 격리된 프로세스에서 명령 등록을 검사합니다. 곡은 변경하지 않습니다.",
+);
+pub(crate) const FOLDER_NOTE: Message = Message::new(
+    "Changed code in this folder can also run with these commands and permissions.",
+    "이 폴더의 변경된 코드도 이 명령과 권한 범위에서 실행될 수 있습니다.",
+);
+pub(crate) const RULES_CHANGED: Message = Message::new(
+    "Permission rules changed. Review the details again.",
+    "권한 규칙이 바뀌었습니다. 내용을 다시 확인하세요.",
+);
+pub(crate) const CONNECT: Message = Message::new("Connect", "연결");
+pub(crate) const UPDATE: Message = Message::new("Update", "업데이트");
+pub(crate) const REVIEW: Message = Message::new("Review…", "검토…");
+pub(crate) const REVIEW_UPDATE: Message = Message::new("Review update…", "업데이트 검토…");
+pub(crate) const ENABLE: Message = Message::new("Enable", "켜기");
+pub(crate) const DISABLE: Message = Message::new("Disable", "끄기");
+pub(crate) const RELOAD: Message = Message::new("Reload Extension", "확장 다시 불러오기");
+pub(crate) const RETRY: Message = Message::new("Retry", "다시 시도");
+pub(crate) const CLOSE_FOLDER: Message = Message::new("Close folder", "폴더 닫기");
+pub(crate) const UPDATE_FROM_FILE: Message =
+    Message::new("Update from File…", "파일에서 업데이트…");
+pub(crate) const ENABLED: Message = Message::new("Enabled", "켜짐");
+pub(crate) const DISABLED: Message = Message::new("Disabled", "꺼짐");
+pub(crate) const CHECKING: Message = Message::new("Checking…", "검사 중…");
+pub(crate) const WAITING: Message = Message::new("Update waiting for review", "업데이트 확인 대기");
+pub(crate) const UNCONFIRMED: Message = Message::new(
+    "Not confirmed. It won’t run until you review it.",
+    "확인되지 않았습니다. 검토하기 전에는 실행하지 않습니다.",
+);
+pub(crate) const TRUST_UNAVAILABLE: Message = Message::new(
+    "The list of confirmed extensions can’t be read, so it won’t run.",
+    "확인한 확장 목록을 읽을 수 없어 실행하지 않습니다.",
+);
+pub(crate) const DAMAGED: Message = Message::new(
+    "The installed record is damaged. It can only be removed.",
+    "설치 기록이 손상되었습니다. 제거만 할 수 있습니다.",
+);
+pub(crate) const SAFE_NOTE: Message = Message::new(
+    "Safe mode. Extensions aren’t running. You can turn them off or remove them.",
+    "안전 모드입니다. 확장을 실행하지 않습니다. 끄거나 제거할 수 있습니다.",
+);
+pub(crate) const READ_ONLY: Message = Message::new(
+    "Extensions are read-only here. Close the other Foil window that manages them and restart Foil.",
+    "여기서는 확장이 읽기 전용입니다. 확장을 관리 중인 다른 Foil을 닫고 Foil을 다시 시작하세요.",
+);
+pub(crate) const CANNOT_RUN: Message = Message::new(
+    "Extension tools can’t run right now.",
+    "지금은 확장 도구를 실행할 수 없습니다.",
+);
+pub(crate) const ID_IN_USE: Message = Message::new(
+    "Another extension or pack already uses this ID.",
+    "다른 확장이나 팩이 이 ID를 사용하고 있습니다.",
+);
+pub(crate) const DIFFERENT_ID: Message = Message::new(
+    "That file is a different extension. Choose a file with the same ID.",
+    "다른 확장 파일입니다. 같은 ID의 파일을 선택하세요.",
+);
+pub(crate) const TOOL_CONTENT: Message = Message::new(
+    "An extension may contain only foil-extension.json, main.js, l10n/en.json and l10n/ko.json.",
+    "확장에는 foil-extension.json, main.js, l10n/en.json, l10n/ko.json만 담을 수 있습니다.",
+);
+pub(crate) const INVALID_TOOL: Message =
+    Message::new("Couldn’t read the extension.", "확장을 읽을 수 없습니다.");
 
 pub(crate) fn contents(locale: Locale, languages: usize, themes: usize) -> String {
     let languages = match languages {
@@ -117,6 +214,7 @@ pub(crate) fn pack_error(locale: Locale, error: &PackError) -> String {
 pub(crate) fn problem(locale: Locale, problem: &PackProblem) -> String {
     match problem {
         PackProblem::Pack(error) => pack_error(locale, error),
+        PackProblem::Tool(notice) => notice.in_locale(locale).to_string(),
         PackProblem::Placeholders { file, key } => sentence!(
             locale,
             "{file}: “{key}” must keep the same {{placeholders}} as the original text.",

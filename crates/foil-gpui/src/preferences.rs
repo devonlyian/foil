@@ -550,7 +550,7 @@ enum AudioTab {
 
 enum Subpage {
     Connections(Entity<ConnectionSelector>),
-    Extensions(packs::ExtensionsPage),
+    Extensions(Box<packs::ExtensionsPage>),
     External,
 }
 

@@ -53,6 +53,13 @@ pub(crate) const PIANO_CONTROLLER_TAB_HEIGHT: f32 = 18.;
 pub(crate) const PIANO_LANE_TABS_MIN_WIDTH: f32 = 360.;
 pub(crate) const BROWSER_TAB_WIDTH: f32 = 33.5;
 pub(crate) const BROWSER_TAB_GAP: f32 = 5.5;
+/// An icon tab, the overflow button and the close button of the side panel's header.
+pub(crate) const PANEL_TAB_WIDTH: f32 = 24.;
+/// A titled extension tab in the same header.
+pub(crate) const TOOL_TAB_WIDTH: f32 = 96.;
+const BROWSER_GROUP_WIDTH: f32 = 5. * BROWSER_TAB_WIDTH + 4. * BROWSER_TAB_GAP;
+/// Room the header keeps for the panel's left and right edges.
+const PANEL_HEADER_EDGE: f32 = 2.;
 pub(crate) const BROWSER_SEARCH_HEIGHT: f32 = 28.;
 pub(crate) const BROWSER_INSET: f32 = 8.;
 pub(crate) const BROWSER_BAR_HEIGHT: f32 = 22.;
@@ -118,6 +125,125 @@ pub(crate) enum Side {
     Browser,
     Analysis,
     Mastering,
+    Tools,
+}
+
+const SIDE_COUNT: usize = Side::Tools as usize + 1;
+
+/// The selected tab of the side panel's header, apart from the Browser's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HeaderTab {
+    /// Assistant, History, Analysis and Mastering, in that order.
+    Panel(usize),
+    Tool(usize),
+}
+
+/// Which side panel header tabs are visible; the rest are in the overflow menu.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HeaderFit {
+    /// The Browser's five tabs are folded into one button.
+    pub(crate) collapse_browser: bool,
+    pub(crate) overflow: bool,
+    panels: [bool; 4],
+    /// Extension tabs shown from the first.
+    tools: usize,
+    /// The selected extension tab, shown even past `tools`.
+    active_tool: Option<usize>,
+}
+
+impl HeaderFit {
+    /// Every tab, without an overflow button.
+    pub(crate) fn all(tools: usize) -> Self {
+        Self {
+            collapse_browser: false,
+            overflow: false,
+            panels: [true; 4],
+            tools,
+            active_tool: None,
+        }
+    }
+
+    /// Fits `panels` icon tabs and `tools` titled tabs into a header `width` units wide.
+    /// Extension tabs fold first, from the right, then the panel tabs from the right; the
+    /// selected tab keeps its place while any tab fits.
+    pub(crate) fn new(
+        width: f32,
+        browser_open: bool,
+        panels: usize,
+        tools: usize,
+        active: Option<HeaderTab>,
+    ) -> Self {
+        let fixed = PANEL_TAB_WIDTH + PANEL_HEADER_EDGE;
+        let group = if browser_open {
+            BROWSER_GROUP_WIDTH
+        } else {
+            BROWSER_TAB_WIDTH
+        };
+        let all = panels as f32 * PANEL_TAB_WIDTH + tools as f32 * TOOL_TAB_WIDTH;
+        if all <= width - fixed - group {
+            return Self::all(tools);
+        }
+        let fixed = fixed + PANEL_TAB_WIDTH;
+        let collapse_browser = browser_open && group > width - fixed;
+        let group = if collapse_browser {
+            BROWSER_TAB_WIDTH
+        } else {
+            group
+        };
+        let mut room = width - fixed - group;
+        let mut fit = Self {
+            collapse_browser,
+            overflow: true,
+            panels: [false; 4],
+            tools: 0,
+            active_tool: None,
+        };
+        match active {
+            Some(HeaderTab::Panel(ix)) if ix < panels && room >= PANEL_TAB_WIDTH => {
+                fit.panels[ix] = true;
+                room -= PANEL_TAB_WIDTH;
+            }
+            Some(HeaderTab::Tool(ix)) if ix < tools && room >= TOOL_TAB_WIDTH => {
+                fit.active_tool = Some(ix);
+                room -= TOOL_TAB_WIDTH;
+            }
+            _ => {}
+        }
+        for shown in fit.panels.iter_mut().take(panels) {
+            if !*shown {
+                if room < PANEL_TAB_WIDTH {
+                    return fit;
+                }
+                *shown = true;
+                room -= PANEL_TAB_WIDTH;
+            }
+        }
+        while fit.tools < tools {
+            if fit.active_tool != Some(fit.tools) {
+                if room < TOOL_TAB_WIDTH {
+                    break;
+                }
+                room -= TOOL_TAB_WIDTH;
+            }
+            fit.tools += 1;
+        }
+        fit
+    }
+
+    pub(crate) fn shows_panel(&self, ix: usize) -> bool {
+        self.panels[ix]
+    }
+
+    pub(crate) fn shows_tool(&self, ix: usize) -> bool {
+        ix < self.tools || self.active_tool == Some(ix)
+    }
+
+    pub(crate) fn shows(&self, tab: HeaderTab) -> bool {
+        match tab {
+            HeaderTab::Panel(ix) => self.shows_panel(ix),
+            HeaderTab::Tool(ix) => self.shows_tool(ix),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -145,7 +271,7 @@ pub(crate) struct Panels {
     lane_height: Option<f32>,
     workspace: Workspace,
     inspector_width: Option<f32>,
-    side_widths: [Option<f32>; 5],
+    side_widths: [Option<f32>; SIDE_COUNT],
     dock_heights: [Option<f32>; 2],
 }
 
@@ -159,7 +285,7 @@ impl Default for Panels {
             lane_height: None,
             workspace: Workspace::Arrange,
             inspector_width: None,
-            side_widths: [None; 5],
+            side_widths: [None; SIDE_COUNT],
             dock_heights: [None; 2],
         }
     }
@@ -198,6 +324,15 @@ pub(crate) struct Layout {
 impl Layout {
     pub(crate) fn lane_area(self) -> f32 {
         (self.upper - self.overview - RULER_HEIGHT - self.globals - ARRANGE_STRIP_HEIGHT).max(0.)
+    }
+
+    /// The width of the side panel, in its column, band or replacement of the timeline.
+    pub(crate) fn side_width(self) -> f32 {
+        if self.right > 0. {
+            self.right
+        } else {
+            self.work
+        }
     }
 
     pub(crate) fn output_summary(self) -> bool {
@@ -657,6 +792,42 @@ mod tests {
         let restored = panels.layout(1628., 1044.);
         near(restored.right, generous.right);
         near(restored.inspector, generous.inspector);
+    }
+
+    #[test]
+    fn extension_header_folds_tool_tabs_before_panel_tabs() {
+        let visible = |fit: HeaderFit, tools| {
+            (
+                (0..4).filter(|&ix| fit.shows_panel(ix)).collect::<Vec<_>>(),
+                (0..tools)
+                    .filter(|&ix| fit.shows_tool(ix))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // Browser button 33.5, four 24 tabs, close 24 and the edges leave two 96 tabs.
+        let wide = HeaderFit::new(400., false, 4, 2, None);
+        assert_eq!(wide, HeaderFit::all(2));
+        let one = HeaderFit::new(312., false, 4, 2, None);
+        assert!(one.overflow);
+        assert_eq!(visible(one, 2), (vec![0, 1, 2, 3], vec![0]));
+        // The selected tool keeps a slot ahead of the earlier one.
+        let active = HeaderFit::new(312., false, 4, 2, Some(HeaderTab::Tool(1)));
+        assert_eq!(visible(active, 2), (vec![0, 1, 2, 3], vec![1]));
+    }
+
+    #[test]
+    fn extension_header_keeps_the_selected_tab_and_collapses_the_browser_last() {
+        let panels = |fit: HeaderFit| (0..4).filter(|&ix| fit.shows_panel(ix)).collect::<Vec<_>>();
+        // The open Browser's five tabs fit, with room for only two more.
+        let width = BROWSER_GROUP_WIDTH + PANEL_HEADER_EDGE + 4. * PANEL_TAB_WIDTH;
+        let open = HeaderFit::new(width, true, 4, 3, Some(HeaderTab::Panel(3)));
+        assert!(!open.collapse_browser);
+        assert_eq!(panels(open), [0, 3]);
+        assert!(!(0..3).any(|ix| open.shows_tool(ix)));
+        let narrow = HeaderFit::new(200., true, 4, 1, Some(HeaderTab::Tool(0)));
+        assert!(narrow.collapse_browser && narrow.overflow);
+        assert!(narrow.shows_tool(0));
+        assert_eq!(panels(narrow), Vec::<usize>::new());
     }
 
     #[test]

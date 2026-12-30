@@ -1,6 +1,13 @@
+pub(crate) mod rules;
+mod tools;
+
 use std::{fs::File, io, io::Read as _, path::Path, sync::Arc};
 
-use foil_registry::packs::{Base, Colors, MAX_ARCHIVE_BYTES, Pack, PackError, PackStore, Stored};
+use foil_extensions::{Revision, store::ToolRecord};
+use foil_registry::packs::{
+    Base, Colors, MAX_ARCHIVE_BYTES, Pack, PackError, PackStore, Stored,
+    tools::{Package, PackageError, ToolId},
+};
 use gpui_kit::{
     component::{Disableable as _, button::ButtonVariants as _},
     prelude::*,
@@ -12,15 +19,23 @@ use super::{
 };
 use crate::{
     arrange::{FoilApp, button, column, row},
+    extensions::lifecycle::ToolCandidate,
     messages::{Locale, Notice, extensions as m, misplaced_argument, preferences::CANCEL},
     theme::{self, Palette, palette},
 };
 
-#[derive(Debug)]
 pub(crate) enum PackProblem {
     Pack(PackError),
-    Placeholders { file: String, key: String },
-    Contrast { file: String, token: &'static str },
+    /// An extension tool that can't be read, added or confirmed.
+    Tool(Notice),
+    Placeholders {
+        file: String,
+        key: String,
+    },
+    Contrast {
+        file: String,
+        token: &'static str,
+    },
     Read(io::Error),
     List(io::Error),
     Write(io::Error),
@@ -109,10 +124,49 @@ impl Packs {
     }
 }
 
-struct Candidate {
+/// A chosen extension that waits for the user's decision.
+enum Candidate {
+    Resource(Arc<ResourceCandidate>),
+    Tool(ToolCandidate),
+}
+
+struct ResourceCandidate {
     file_name: String,
     pack: Pack,
     archive: Vec<u8>,
+}
+
+struct Pending {
+    candidate: Candidate,
+    /// The rules the shown details were made from.
+    policy: Option<Revision>,
+    /// Whether the user separately accepted what `policy` allows without asking.
+    acknowledged: bool,
+}
+
+/// What the picker was opened for.
+enum Choice {
+    /// A `.foil-ext` file; with an ID, a new version of that tool.
+    File(Option<ToolId>),
+    Folder,
+}
+
+impl Choice {
+    /// Blocks on disk.
+    fn read(&self, path: &Path) -> Result<Candidate, PackProblem> {
+        match self {
+            Self::Folder => ToolCandidate::folder(path)
+                .map(Candidate::Tool)
+                .map_err(PackProblem::Tool),
+            Self::File(None) => read_candidate(path),
+            Self::File(Some(id)) => match read_candidate(path)? {
+                Candidate::Tool(candidate) if candidate.package.id() == id => {
+                    Ok(Candidate::Tool(candidate))
+                }
+                _ => Err(PackProblem::Tool(m::DIFFERENT_ID.into())),
+            },
+        }
+    }
 }
 
 fn read_candidate(path: &Path) -> Result<Candidate, PackProblem> {
@@ -124,7 +178,19 @@ fn read_candidate(path: &Path) -> Result<Candidate, PackProblem> {
     file.take(MAX_ARCHIVE_BYTES as u64 + 1)
         .read_to_end(&mut archive)
         .map_err(PackProblem::Read)?;
-    let pack = Pack::read(&archive).map_err(PackProblem::Pack)?;
+    let file_name = path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let pack = match Package::read(&archive) {
+        Ok(Package::Resource(pack)) => pack,
+        Ok(Package::Tool(_)) => {
+            return ToolRecord::new(&file_name, archive)
+                .map(|record| Candidate::Tool(ToolCandidate::archive(record)))
+                .map_err(|error| PackProblem::Tool(Notice::detail(m::INVALID_TOOL, error)));
+        }
+        Err(PackageError::Pack(error)) => return Err(PackProblem::Pack(error)),
+        Err(PackageError::Content) => return Err(PackProblem::Tool(m::TOOL_CONTENT.into())),
+    };
     for language in &pack.languages {
         if let Some(key) = misplaced_argument(language) {
             return Err(PackProblem::Placeholders {
@@ -141,17 +207,15 @@ fn read_candidate(path: &Path) -> Result<Candidate, PackProblem> {
             });
         }
     }
-    Ok(Candidate {
-        file_name: path
-            .file_name()
-            .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+    Ok(Candidate::Resource(Arc::new(ResourceCandidate {
+        file_name,
         pack,
         archive,
-    })
+    })))
 }
 
 enum Change {
-    Install(Arc<Candidate>),
+    Install(Arc<ResourceCandidate>),
     Remove(String),
 }
 
@@ -167,7 +231,11 @@ impl Change {
 pub(super) struct ExtensionsPage {
     install_focus: FocusHandle,
     confirm_focus: FocusHandle,
-    candidate: Option<Arc<Candidate>>,
+    cancel_focus: FocusHandle,
+    /// The button that opens the permission rules.
+    rules_focus: FocusHandle,
+    pub(super) rules: Option<rules::Editor>,
+    candidate: Option<Pending>,
     problem: Option<PackProblem>,
     /// Choosing or checking a file. Dropping it abandons the choice.
     choosing: Option<Task<()>>,
@@ -180,6 +248,9 @@ impl ExtensionsPage {
         Self {
             install_focus: cx.focus_handle().tab_stop(true),
             confirm_focus: cx.focus_handle().tab_stop(true),
+            cancel_focus: cx.focus_handle().tab_stop(true),
+            rules_focus: cx.focus_handle().tab_stop(true),
+            rules: None,
             candidate: None,
             problem: None,
             choosing: None,
@@ -187,9 +258,16 @@ impl ExtensionsPage {
         }
     }
 
-    /// Returns whether there was a pending installation to leave.
+    /// Returns whether there was a pending installation or the rules to leave.
     pub(super) fn cancel(&mut self, window: &mut Window, cx: &mut App) -> bool {
-        if self.writing || self.candidate.take().is_none() {
+        if self.writing {
+            return false;
+        }
+        if self.rules.take().is_some() {
+            self.rules_focus.focus(window, cx);
+            return true;
+        }
+        if self.candidate.take().is_none() {
             return false;
         }
         self.problem = None;
@@ -199,6 +277,17 @@ impl ExtensionsPage {
 }
 
 impl Preferences {
+    /// Whether an installed pack, damaged or not, uses `id`.
+    pub(crate) fn has_resource(id: &str, cx: &App) -> bool {
+        cx.try_global::<Self>().is_some_and(|preferences| {
+            preferences
+                .packs
+                .installed
+                .iter()
+                .any(|stored| stored.id == id)
+        })
+    }
+
     /// Reads the installed packs. Blocks on disk.
     pub(crate) fn with_packs(mut self, dir: Option<std::path::PathBuf>) -> Self {
         self.packs = Packs::load(dir.map(PackStore::new));
@@ -277,12 +366,20 @@ impl FoilApp {
 
     pub(super) fn open_extensions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let page = ExtensionsPage::new(cx);
-        page.install_focus.focus(window, cx);
-        self.settings.subpage = Some(Subpage::Extensions(page));
+        let safe_mode = self.extensions.safe_mode;
+        if safe_mode {
+            self.settings.trap.focus(window, cx);
+        } else {
+            page.install_focus.focus(window, cx);
+        }
+        self.settings.subpage = Some(Subpage::Extensions(Box::new(page)));
+        if safe_mode {
+            self.load_recovery(window, cx);
+        }
         cx.notify();
     }
 
-    fn choose_extension(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose_extension(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
         let Some(page) = self.extensions_page() else {
             return;
         };
@@ -290,11 +387,13 @@ impl FoilApp {
             return;
         }
         page.problem = None;
+        let folder = matches!(choice, Choice::Folder);
+        let prompt = if folder { m::FOLDER_PICKER } else { m::PICKER };
         let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: !folder,
+            directories: folder,
             multiple: false,
-            prompt: Some(m::PICKER.text(cx).into()),
+            prompt: Some(prompt.text(cx).into()),
         });
         let task = cx.spawn_in(window, async move |view, cx| {
             let chosen = match paths.await {
@@ -303,10 +402,9 @@ impl FoilApp {
                 Err(error) => Err(PackProblem::Picker(error.to_string())),
             };
             let result = match chosen {
-                Ok(Some(path)) => Some(
-                    cx.background_spawn(async move { read_candidate(&path) })
-                        .await,
-                ),
+                Ok(Some(path)) => {
+                    Some(cx.background_spawn(async move { choice.read(&path) }).await)
+                }
                 Ok(None) => None,
                 Err(problem) => Some(Err(problem)),
             };
@@ -316,10 +414,7 @@ impl FoilApp {
                 };
                 page.choosing = None;
                 match result {
-                    Some(Ok(candidate)) => {
-                        page.candidate = Some(Arc::new(candidate));
-                        page.confirm_focus.focus(window, cx);
-                    }
+                    Some(Ok(candidate)) => app.present_extension(candidate, window, cx),
                     Some(Err(problem)) => page.problem = Some(problem),
                     None => {}
                 }
@@ -333,7 +428,48 @@ impl FoilApp {
         cx.notify();
     }
 
+    /// Shows a chosen extension for the user to decide on, unless its ID is taken.
+    fn present_extension(
+        &mut self,
+        candidate: Candidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let taken = self.extension_id_taken(&candidate, cx);
+        let policy = self.extensions.policy_revision;
+        let Some(page) = self.extensions_page() else {
+            return;
+        };
+        if taken {
+            page.problem = Some(PackProblem::Tool(m::ID_IN_USE.into()));
+        } else {
+            // A tool asks for consent, so Cancel is where the keyboard starts.
+            match candidate {
+                Candidate::Resource(_) => page.confirm_focus.focus(window, cx),
+                Candidate::Tool(_) => page.cancel_focus.focus(window, cx),
+            }
+            page.problem = None;
+            page.candidate = Some(Pending {
+                candidate,
+                policy,
+                acknowledged: false,
+            });
+        }
+        cx.notify();
+    }
+
     fn change_extensions(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
+        if let Change::Install(candidate) = &change
+            && let Some(id) = candidate.pack.id.parse::<ToolId>().ok()
+            && (self.extensions.records.contains_key(&id)
+                || self.extensions.catalog.get(&id).is_some())
+        {
+            if let Some(page) = self.extensions_page() {
+                page.problem = Some(PackProblem::Tool(m::ID_IN_USE.into()));
+                cx.notify();
+            }
+            return;
+        }
         let store = cx.global::<Preferences>().packs.store.clone();
         let Some(page) = self.extensions_page() else {
             return;
@@ -389,48 +525,53 @@ impl FoilApp {
     ) -> impl IntoElement + use<> {
         let p = palette(cx);
         let locale = Locale::get(cx);
-        let packs = &cx.global::<Preferences>().packs;
+        let rules = page
+            .rules
+            .as_ref()
+            .map(|editor| self.extension_rules(editor, cx));
         let busy = page.choosing.is_some() || page.writing;
         let problem = page
             .problem
             .as_ref()
-            .or(packs.problem.as_ref())
+            .or(cx.global::<Preferences>().packs.problem.as_ref())
             .map(|problem| SharedString::from(m::problem(locale, problem)));
-        let decision = page
-            .candidate
-            .as_ref()
-            .map(|candidate| self.extension_decision(page, candidate, busy, cx));
-        let body = match &page.candidate {
-            Some(candidate) => self.extension_details(candidate, p, cx),
-            None => {
-                let rows: Vec<_> = packs
-                    .installed
-                    .iter()
-                    .map(|stored| self.extension_row(stored, busy, p, cx))
-                    .collect();
-                column()
-                    .gap_3()
-                    .child(
-                        row().child(
-                            button("extensions-install", m::INSTALL_FROM_FILE.text(cx))
-                                .outline()
-                                .track_focus(&page.install_focus)
-                                .disabled(busy)
-                                .on_click(cx.listener(|app, _, window, cx| {
-                                    app.choose_extension(window, cx)
-                                })),
-                        ),
-                    )
-                    .when(rows.is_empty(), |column| {
-                        column.child(div().text_color(p.secondary).child(m::EMPTY.text(cx)))
-                    })
-                    .when(packs.readable().next().is_some(), |column| {
-                        let hint = m::WHERE_TO_CHOOSE.text(cx);
-                        column.child(div().text_color(p.secondary).child(hint))
-                    })
-                    .children(rows)
+        let pending = page.candidate.as_ref().filter(|_| rules.is_none());
+        let decision = pending.map(|pending| self.extension_decision(page, pending, busy, cx));
+        let body = if let Some(rules) = rules {
+            rules
+        } else if let Some(pending) = pending {
+            match &pending.candidate {
+                Candidate::Resource(candidate) => self.extension_details(candidate, p, cx),
+                Candidate::Tool(candidate) => self.tool_details(candidate, p, cx),
             }
+            .into_any_element()
+        } else if self.extensions.safe_mode {
+            self.recovery_list(busy, p, cx).into_any_element()
+        } else {
+            self.extension_list(page, busy, p, cx).into_any_element()
         };
+        let notices = [
+            (
+                "extensions-status",
+                self.extension_store_status()
+                    .map(|status| status.in_locale(locale).into()),
+            ),
+            (
+                "extensions-notice",
+                self.extensions
+                    .notice
+                    .as_ref()
+                    .map(|notice| notice.in_locale(locale)),
+            ),
+            (
+                "extensions-policy-problem",
+                self.extensions
+                    .policy_error
+                    .as_ref()
+                    .map(|notice| notice.in_locale(locale)),
+            ),
+            ("extensions-problem", problem),
+        ];
         let details = column()
             .id("extensions-page")
             .flex_1()
@@ -438,16 +579,21 @@ impl FoilApp {
             .gap_3()
             .p_1()
             .overflow_y_scroll()
-            .when_some(problem, |column, text| {
-                column.child(
+            .children(notices.into_iter().filter_map(|(id, text)| {
+                let text: SharedString = text?;
+                Some(
                     div()
-                        .id("extensions-problem")
-                        .role(Role::Alert)
+                        .id(id)
+                        .role(if id == "extensions-status" {
+                            Role::Status
+                        } else {
+                            Role::Alert
+                        })
                         .test_support()
                         .aria_label(text.clone())
                         .child(text),
                 )
-            })
+            }))
             .children(pack_notice(p, cx))
             .child(body);
         column()
@@ -456,45 +602,138 @@ impl FoilApp {
             .when_some(decision, |page, decision| page.child(decision))
     }
 
+    fn extension_list(
+        &self,
+        page: &ExtensionsPage,
+        busy: bool,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let packs = &cx.global::<Preferences>().packs;
+        let mut rows: Vec<AnyElement> = packs
+            .installed
+            .iter()
+            .map(|stored| self.extension_row(stored, busy, p, cx).into_any_element())
+            .collect();
+        rows.extend(self.tool_rows(busy, p, cx));
+        column()
+            .gap_3()
+            .child(
+                row()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(
+                        button("extensions-install", m::INSTALL_FROM_FILE.text(cx))
+                            .outline()
+                            .track_focus(&page.install_focus)
+                            .disabled(busy)
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.choose_extension(Choice::File(None), window, cx)
+                            })),
+                    )
+                    .child(
+                        button("extensions-open-folder", m::OPEN_FOLDER.text(cx))
+                            .outline()
+                            .tab_stop(true)
+                            .disabled(busy || !self.extensions.available())
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.choose_extension(Choice::Folder, window, cx)
+                            })),
+                    )
+                    .child(
+                        button("extensions-permissions-open", m::PERMISSION_RULES.text(cx))
+                            .outline()
+                            .track_focus(&page.rules_focus)
+                            .disabled(busy || self.extensions.policy_store.is_none())
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_extension_rules(window, cx)
+                            })),
+                    ),
+            )
+            .when(rows.is_empty(), |column| {
+                column.child(div().text_color(p.secondary).child(m::EMPTY.text(cx)))
+            })
+            .when(packs.readable().next().is_some(), |column| {
+                let hint = m::WHERE_TO_CHOOSE.text(cx);
+                column.child(div().text_color(p.secondary).child(hint))
+            })
+            .children(rows)
+    }
+
     /// Stays below the scrolling details, so the choice is always in view.
     fn extension_decision(
         &self,
         page: &ExtensionsPage,
-        candidate: &Arc<Candidate>,
+        pending: &Pending,
         busy: bool,
         cx: &Context<Self>,
     ) -> Div {
-        let candidate = candidate.clone();
-        row()
+        let (label, blocked) = match &pending.candidate {
+            Candidate::Resource(_) => (m::INSTALL, false),
+            Candidate::Tool(candidate) => self.tool_decision(pending, candidate),
+        };
+        let consent = match &pending.candidate {
+            Candidate::Resource(_) => None,
+            Candidate::Tool(candidate) => self.tool_consent(pending, candidate, busy, cx),
+        };
+        column()
             .flex_none()
             .px_1()
             .pt_3()
             .gap_3()
-            .justify_end()
+            .children(consent)
             .child(
-                button("extensions-cancel", CANCEL.text(cx))
-                    .outline()
-                    .tab_stop(true)
-                    .disabled(busy)
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        if let Some(page) = app.extensions_page() {
-                            page.cancel(window, cx);
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(
-                button("extensions-confirm", m::INSTALL.text(cx))
-                    .primary()
-                    .track_focus(&page.confirm_focus)
-                    .disabled(busy)
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        app.change_extensions(Change::Install(candidate.clone()), window, cx)
-                    })),
+                row()
+                    .gap_3()
+                    .justify_end()
+                    .child(
+                        button("extensions-cancel", CANCEL.text(cx))
+                            .outline()
+                            .track_focus(&page.cancel_focus)
+                            .disabled(busy)
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                if let Some(page) = app.extensions_page() {
+                                    page.cancel(window, cx);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        button("extensions-confirm", label.text(cx))
+                            .primary()
+                            .track_focus(&page.confirm_focus)
+                            .disabled(busy || blocked)
+                            .on_click(
+                                cx.listener(|app, _, window, cx| app.confirm_extension(window, cx)),
+                            ),
+                    ),
             )
     }
 
-    fn extension_details(&self, candidate: &Candidate, p: Palette, cx: &Context<Self>) -> Div {
+    fn confirm_extension(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let resource = match self
+            .extensions_page()
+            .and_then(|page| page.candidate.as_ref())
+        {
+            Some(Pending {
+                candidate: Candidate::Resource(candidate),
+                ..
+            }) => Some(candidate.clone()),
+            Some(_) => None,
+            None => return,
+        };
+        match resource {
+            Some(candidate) => self.change_extensions(Change::Install(candidate), window, cx),
+            None => self.confirm_extension_tool(window, cx),
+        }
+    }
+
+    fn extension_details(
+        &self,
+        candidate: &ResourceCandidate,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = Locale::get(cx);
         let pack = &candidate.pack;
         let replaced = cx

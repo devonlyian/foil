@@ -16,7 +16,7 @@ use gpui_kit::{
         Disableable, Selectable, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{InputEvent, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
+        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     },
     prelude::*,
     *,
@@ -123,12 +123,20 @@ pub(crate) fn panel_tab_button(
     selected: bool,
     cx: &App,
 ) -> Button {
-    let p = palette(cx);
     let name = name.into();
+    panel_tab(id, selected, cx)
+        .w_6()
+        .child(icon.icon().size(TAB_ICON_SIZE))
+        .accessibility_label(name.clone())
+        .tooltip(name)
+}
+
+/// The side panel's tab surface; the caller sets its width, content and name.
+pub(crate) fn panel_tab(id: impl Into<ElementId>, selected: bool, cx: &App) -> Button {
+    let p = palette(cx);
     Button::new(id)
         .xsmall()
         .relative()
-        .w_6()
         .h_full()
         .p_0()
         .rounded_none()
@@ -157,9 +165,6 @@ pub(crate) fn panel_tab_button(
                         .bg(p.browser_tab_separator),
                 )
         })
-        .child(icon.icon().size(TAB_ICON_SIZE))
-        .accessibility_label(name.clone())
-        .tooltip(name)
 }
 
 actions!(
@@ -551,6 +556,29 @@ impl FoilApp {
         }
         self.refresh_waveforms(window);
         cx.notify();
+    }
+
+    /// The Browser's tabs as menu items, for a header too narrow to show them.
+    pub(crate) fn browser_overflow_items(
+        &self,
+        menu: PopupMenu,
+        app: &WeakEntity<Self>,
+        cx: &App,
+    ) -> PopupMenu {
+        BrowserTab::ALL.into_iter().fold(menu, |menu, tab| {
+            let app = app.clone();
+            menu.item(
+                PopupMenuItem::new(tab.label().text(cx))
+                    .checked(self.browser.active == tab)
+                    .on_click(move |_, window, cx| {
+                        let app = app.clone();
+                        window.defer(cx, move |window, cx| {
+                            app.update(cx, |app, cx| app.set_browser_tab(tab, window, cx))
+                                .ok(); // The window closed.
+                        });
+                    }),
+            )
+        })
     }
 
     pub(crate) fn browser_tabs(&self, cx: &Context<Self>) -> Div {

@@ -146,14 +146,14 @@ pub(super) async fn audition_ready(cx: &mut TestAppContext, h: AnyWindowHandle) 
         .await;
 }
 
-fn audition_block(output: &mut ManualOutput) -> [f32; 2048] {
+pub(super) fn audition_block(output: &mut ManualOutput) -> [f32; 2048] {
     pump(output);
     let mut samples = [0.; 2048];
     output.render(&mut samples, 2);
     samples
 }
 
-fn audible(samples: &[f32]) -> bool {
+pub(super) fn audible(samples: &[f32]) -> bool {
     samples.iter().any(|x| x.abs() > 0.001)
 }
 

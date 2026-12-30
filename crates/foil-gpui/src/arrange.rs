@@ -82,6 +82,7 @@ actions!(
         RedoEdit,
         OpenDemo,
         AddInstrumentTrack,
+        OpenExtensionCommands,
         Dismiss
     ]
 );
@@ -99,6 +100,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::document::bind_keys(cx);
     crate::transport::bind_keys(cx);
     crate::preferences::bind_keys(cx);
+    crate::extensions::palette::bind_keys(cx);
     crate::editor::takes::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("enter", ApplyRecordingSetup, Some("FoilRecordingSetup")),
@@ -118,6 +120,15 @@ pub(crate) fn bind_keys(cx: &mut App) {
         ("ctrl-z", "ctrl-shift-z")
     };
     cx.bind_keys([
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-shift-p"
+            } else {
+                "ctrl-shift-p"
+            },
+            OpenExtensionCommands,
+            Some("Foil"),
+        ),
         KeyBinding::new("f2", Edit, Some("Foil")),
         KeyBinding::new("f3", Mix, Some("Foil")),
         KeyBinding::new("f4", Inspector, Some("Foil")),
@@ -296,6 +307,7 @@ pub(crate) struct FoilApp {
     _bounds: Subscription,
     _focus_lost: Subscription,
     pub(crate) settings: SettingsWindow,
+    pub(crate) extensions: crate::extensions::ExtensionState,
     pub(crate) assistant: AssistantState,
     pub(crate) external: ExternalTools,
     pub draft: Entity<InputState>,
@@ -353,6 +365,7 @@ impl FoilApp {
                         app.document.prompt = None;
                         app.waveforms = None;
                         app.release_audio(cx);
+                        app.extensions = Default::default();
                     })
                     .ok();
                 }
@@ -471,6 +484,7 @@ impl FoilApp {
             _bounds: bounds,
             _focus_lost: focus_lost,
             settings: SettingsWindow::new(window, cx),
+            extensions: crate::extensions::ExtensionState::take(demo, cx),
             focus,
             error: None,
             previous_side: None,
@@ -514,9 +528,12 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_extension_palette(window, cx);
+        self.extensions.grants.clear();
+        self.clear_music_comparison(cx);
+        self.end_extension_work(window, cx);
         self.document.cancel_collection();
         self.stop_playback(cx);
-        self.clear_music_comparison(cx);
         self.stop_listening(cx);
         self.reset_recording(cx);
         self.clear_song_gestures(window, cx);
@@ -578,6 +595,7 @@ impl FoilApp {
     ) {
         // Keep the document, chat and output engine (including the Panic latch).
         // Only the arrangement and its per-branch controls are now different.
+        self.end_extension_work(window, cx);
         self.assistant.branch_changed();
         let bpm = self.session.tempo().initial_rate().bpm().round() as u16;
         self.assistant.sync_default_tempo(bpm, window, cx);
@@ -759,6 +777,7 @@ impl FoilApp {
             && !self.version_pending()
             && !self.version_dialog_open()
             && !self.parameter_picker_open()
+            && !self.extension_modal()
             && !self.recording_busy()
             && !self.recording_modal()
             && !self.takes.link_open()
@@ -999,6 +1018,7 @@ impl FoilApp {
         self.time.globals.reconcile(&self.session);
         self.stop_piano_preview(cx);
         self.invalidate_music_comparison(cx);
+        self.end_extension_work(window, cx);
         self.invalidate_listening(cx);
         self.cancel_clip_gesture(cx);
         self.cancel_piano_gesture(cx);
@@ -1265,6 +1285,7 @@ impl FoilApp {
             || self.piano.form_open()
             || self.version_dialog_open()
             || self.parameter_picker_open()
+            || self.extension_modal()
     }
     pub(crate) fn composing(&self, cx: &App) -> bool {
         self.adjustments.composing(cx)
@@ -1281,6 +1302,7 @@ impl FoilApp {
             || self.piano.composing(cx)
             || self.version_composing(cx)
             || self.parameter_picker_composing(cx)
+            || self.extension_palette_composing(cx)
     }
     pub(crate) fn navigate_history(
         &mut self,
@@ -1337,6 +1359,15 @@ impl FoilApp {
         cx.notify();
     }
     pub fn side(&mut self, side: Option<Side>, window: &mut Window, cx: &mut Context<Self>) {
+        if side == Some(Side::History)
+            && self
+                .extensions
+                .review
+                .as_ref()
+                .is_some_and(|review| self.extension_owns_comparison(review.call.request_id))
+        {
+            self.clear_music_comparison(cx);
+        }
         self.cancel_clip_gesture(cx);
         self.cancel_adjustment(window, cx);
         if side == Some(Side::Browser) && self.panels.side != side {
@@ -1419,6 +1450,7 @@ impl FoilApp {
 
     fn toolbar(&self, l: Layout, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
+        let show_commands = !self.session.is_demo() && !self.extensions.safe_mode;
         let has_takes = self.has_selected_takes();
         let routed = self.channel_overview_open(l);
         let show_mixer = self.console_visible(l);
@@ -1573,6 +1605,12 @@ impl FoilApp {
                     })
                     .separator()
                     .menu(m::preferences::OPEN.text(cx), Box::new(OpenPreferences))
+                    .when(show_commands, |menu| {
+                        menu.menu(
+                            m::extensions::palette::OPEN.text(cx),
+                            Box::new(OpenExtensionCommands),
+                        )
+                    })
                     .menu(
                         if theme::dark(cx) {
                             m::LIGHT.text(cx)
@@ -2009,9 +2047,33 @@ impl FoilApp {
     }
 
     fn side_panel(&self, l: Layout, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        use crate::{browser::panel_tab_button, layout::BROWSER_TAB_WIDTH};
+        use crate::{
+            browser::panel_tab_button,
+            layout::{BROWSER_TAB_WIDTH, HeaderFit, HeaderTab},
+        };
         let p = palette(cx);
         let showing_browser = self.panels.side == Some(Side::Browser);
+        let demo = self.session.is_demo();
+        let views = self.extension_view_entries();
+        // Without extension panels the header keeps its fixed tabs.
+        let (fit, active) = if views.is_empty() {
+            (HeaderFit::all(0), None)
+        } else {
+            let active = match self.panels.side {
+                Some(Side::Assistant) => Some(HeaderTab::Panel(0)),
+                Some(Side::History) => Some(HeaderTab::Panel(1)),
+                Some(Side::Analysis) => Some(HeaderTab::Panel(2)),
+                Some(Side::Mastering) => Some(HeaderTab::Panel(3)),
+                Some(Side::Tools) => self.selected_view_ix(&views).map(HeaderTab::Tool),
+                Some(Side::Browser) | None => None,
+            };
+            let count = if demo { 2 } else { 4 };
+            let width = l.side_width();
+            (
+                HeaderFit::new(width, showing_browser, count, views.len(), active),
+                active,
+            )
+        };
         let tabs = row()
             .relative()
             .flex_none()
@@ -2035,7 +2097,7 @@ impl FoilApp {
                     .h(px(1.))
                     .bg(p.browser_tab_rule),
             );
-        let tabs = if showing_browser {
+        let tabs = if showing_browser && !fit.collapse_browser {
             tabs.child(self.browser_tabs(cx))
         } else {
             tabs.child(
@@ -2043,7 +2105,7 @@ impl FoilApp {
                     "browser",
                     m::BROWSER.text(cx),
                     StudioIcon::Folder,
-                    false,
+                    showing_browser,
                     cx,
                 )
                 .w(unit(BROWSER_TAB_WIDTH))
@@ -2051,7 +2113,6 @@ impl FoilApp {
             )
         };
         let mut tabs = tabs.child(div().flex_1());
-        let demo = self.session.is_demo();
         let analysis = (
             "analysis",
             m::ANALYSIS.text(cx),
@@ -2079,11 +2140,24 @@ impl FoilApp {
             m::mastering::MASTERING.text(cx),
             StudioIcon::Mastering,
             Side::Mastering,
-        ))) {
+        )))
+        .enumerate()
+        .filter_map(|(ix, tab)| fit.shows_panel(ix).then_some(tab))
+        {
             tabs = tabs.child(
                 panel_tab_button(id, name, icon, self.panels.side == Some(side), cx)
                     .on_click(cx.listener(move |a, _, w, cx| a.side(Some(side), w, cx))),
             );
+        }
+        for (ix, (tool, view)) in views.iter().enumerate() {
+            if fit.shows_tool(ix) {
+                let selected = active == Some(HeaderTab::Tool(ix));
+                tabs = tabs.child(self.extension_view_tab(tool, view, selected, cx));
+            }
+        }
+        if fit.overflow {
+            let folded_active = active.is_some_and(|tab| !fit.shows(tab));
+            tabs = tabs.child(self.side_overflow(fit, folded_active, cx));
         }
         let tabs = tabs.child(
             panel_tab_button(
@@ -2112,6 +2186,7 @@ impl FoilApp {
                 Some(Side::Assistant) if !demo => self.assistant_panel(cx),
                 Some(Side::Analysis) if !demo => self.analysis_panel(cx),
                 Some(Side::Mastering) if !demo => self.mastering_panel(window, cx),
+                Some(Side::Tools) if !demo => self.extension_panel(cx),
                 _ => self.comparison(l, window, cx),
             })
             .into_any_element()
@@ -2473,6 +2548,16 @@ impl Render for FoilApp {
                     .gap_3()
                     .px_3()
                     .child(self.title_identity(p, cx))
+                    .when(self.extensions.safe_mode, |row| {
+                        row.child(
+                            div()
+                                .id("extension-safe-mode")
+                                .role(Role::Status)
+                                .test_support()
+                                .text_color(p.secondary)
+                                .child(m::extensions::startup::SAFE.text(cx)),
+                        )
+                    })
                     .children(self.export_feedback(l.width < 768., cx))
                     .child(m::ARRANGE.text(cx)),
             );
@@ -2501,6 +2586,7 @@ impl Render for FoilApp {
                     || self.piano.form_open()
                     || self.version_dialog_open()
                     || self.parameter_picker_open()
+                    || self.extension_modal()
                 {
                     "FoilModal"
                 } else {
@@ -2534,6 +2620,8 @@ impl Render for FoilApp {
                         }
                     }
                     cx.stop_propagation();
+                } else if app.extension_shortcut(event, w, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .on_action(cx.listener(|app, _: &ToggleKeyboardPerformance, w, cx| {
@@ -2564,7 +2652,8 @@ impl Render for FoilApp {
             )
             .on_action(cx.listener(|a, _: &Dismiss, w, cx| {
                 let stopped_note_preview = a.dismiss_piano_preview(cx);
-                if a.dismiss_channel_filter_composition(w, cx)
+                if a.dismiss_palette_composition(w, cx)
+                    || a.dismiss_channel_filter_composition(w, cx)
                     || a.dismiss_change_filter_composition(w, cx)
                     || a.dismiss_parameter_composition(w, cx)
                     || a.dismiss_group_name_composition(w, cx)
@@ -2575,7 +2664,9 @@ impl Render for FoilApp {
                     cx.propagate();
                     return;
                 }
-                if !a.dismiss_preferences(w, cx)
+                if !a.dismiss_extension_palette(w, cx)
+                    && !a.dismiss_extension_consent(w, cx)
+                    && !a.dismiss_preferences(w, cx)
                     && !a.cancel_global_form(w, cx)
                     && !a.cancel_timing_form(w, cx)
                     && !a.cancel_global_drag(cx)
@@ -2749,6 +2840,9 @@ impl Render for FoilApp {
                 }
             }))
             .on_action(cx.listener(|a, _: &ShowFiles, w, cx| a.show_files(w, cx)))
+            .on_action(cx.listener(|a, _: &OpenExtensionCommands, w, cx| {
+                a.open_extension_commands(w, cx);
+            }))
             .on_action(cx.listener(|a, _: &Assistant, w, cx| a.side(Some(Side::Assistant), w, cx)))
             .on_action(cx.listener(|a, _: &History, w, cx| a.side(Some(Side::History), w, cx)))
             .on_action(cx.listener(|a, _: &Analysis, w, cx| {
@@ -2807,6 +2901,8 @@ impl Render for FoilApp {
             .children(self.version_overlay(cx))
             .children(self.parameter_picker_overlay(cx))
             .children(self.preferences_overlay(cx))
+            .children(self.extension_palette(cx))
+            .children(self.extension_consent(cx))
     }
 }
 impl Render for Split {

@@ -5,6 +5,7 @@ use std::{
 };
 
 use foil_audio::AudioEngine;
+use foil_extensions::policy::{Capability, Rule, Scope};
 use gpui_kit::{
     AnyWindowHandle, App, ElementInputHandler, Entity, Focusable, TestAppContext, Window,
     WindowAppearance,
@@ -757,4 +758,100 @@ async fn preferences_system_uses_the_theme_assigned_to_each_family(cx: &mut Test
     app.act(cx, |window, _| {
         assert!(window.try_find("settings-pack-notice").is_none());
     });
+}
+
+fn write_tool(dir: &Path, id: &str) -> PathBuf {
+    let manifest = serde_json::json!({
+        "id": id,
+        "name": "Transpose",
+        "version": "1.0.0",
+        "apiVersion": 1,
+        "main": "main.js",
+        "permissions": ["selection.notes.read", "edits.propose"],
+        "contributes": { "commands": [{"id": "upOctave", "titleKey": "up"}] },
+    });
+    let path = dir.join(format!("{id}-tool.foil-ext"));
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    for (name, text) in [
+        ("foil-extension.json", manifest.to_string()),
+        ("main.js", "export function activate() {}".to_owned()),
+        ("l10n/en.json", r#"{"up":"Up an octave"}"#.to_owned()),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    path
+}
+
+#[gpui_kit::test]
+async fn preferences_extension_tool_consent_leaves_one_step_at_a_time(cx: &mut TestAppContext) {
+    let app = PackApp::open(cx).await;
+    app.open_extensions(cx);
+    app.choose(cx, write_tool(app.dir.path(), "studio.transpose"))
+        .await;
+    app.act(cx, |window, cx| {
+        assert_eq!(
+            window.find("extensions-commands").value(),
+            Some("Up an octave (studio.transpose/upOctave)")
+        );
+        assert_eq!(
+            window.find("extensions-added-permissions").value(),
+            Some("Read selected note IDs\nPropose edits")
+        );
+        assert!(window.try_find("extensions-allow-existing").is_none());
+        // This window can't run tools, so it can't add one.
+        assert_eq!(window.find("extensions-confirm").disabled(), Some(true));
+        assert_eq!(window.find("extensions-cancel").focused(), Some(true));
+        window.click("connections-back", cx);
+        assert!(window.try_find("extensions-confirm").is_none());
+        assert_eq!(window.find("extensions-install").focused(), Some(true));
+        assert_eq!(window.find("extensions-open-folder").disabled(), Some(true));
+        window.click("connections-back", cx);
+        assert_eq!(window.find("settings-extensions").focused(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+async fn preferences_extension_tool_shows_what_rules_already_allow(cx: &mut TestAppContext) {
+    let app = PackApp::open(cx).await;
+    app.view.update(cx, |app, _| {
+        app.extensions
+            .policy
+            .set(&Scope::All, Capability::ReadNotes, Some(Rule::Allow));
+    });
+    app.open_extensions(cx);
+    app.choose(cx, write_tool(app.dir.path(), "studio.transpose"))
+        .await;
+    app.act(cx, |window, _| {
+        assert_eq!(
+            window.find("extensions-allowed").value(),
+            Some("Up an octave — Read selected note IDs")
+        );
+        assert!(window.try_find("extensions-allow-existing").is_some());
+        assert_eq!(window.find("extensions-confirm").disabled(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+async fn preferences_extension_tool_cannot_take_a_pack_id(cx: &mut TestAppContext) {
+    let app = PackApp::open(cx).await;
+    app.open_extensions(cx);
+    let pack = PackFile {
+        french: Some(r#"{"transport.play":"Lire"}"#),
+        ..PackFile::default()
+    }
+    .write(app.dir.path());
+    app.install(cx, pack, "studio.colors").await;
+    app.choose(cx, write_tool(app.dir.path(), "studio.colors"))
+        .await;
+    app.act(cx, |window, _| {
+        assert_eq!(
+            window.find("extensions-problem").label(),
+            Some("Another extension or pack already uses this ID.")
+        );
+        assert!(window.try_find("extensions-confirm").is_none());
+    });
+    assert!(app.installed());
 }

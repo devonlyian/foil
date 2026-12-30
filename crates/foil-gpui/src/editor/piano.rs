@@ -6,6 +6,7 @@ use std::{
 use foil_audio::{AudioError, MidiMessage, PreviewPhase};
 use foil_project::{
     history::Edit,
+    review::proposal::{EditProposal, ProposalGroup},
     session::{
         Channel, ChannelId, Clip, ClipId, Command, EditError, Material,
         editing::Selection,
@@ -231,6 +232,20 @@ fn overlaps_after_edit(before: &MidiPhrase, after: &MidiPhrase) -> bool {
     false
 }
 
+/// Whether applying all of a proposal would break the rule of overlap prevention.
+pub(crate) fn proposal_overlaps(proposal: &EditProposal) -> Result<bool, EditError> {
+    let checked = proposal.groups().iter().map(ProposalGroup::id).collect();
+    let after = proposal.candidate_with(&checked)?;
+    let before = proposal.base().open();
+    Ok(proposal.scope().request().clips().iter().any(|&id| {
+        before
+            .clip(id)
+            .and_then(|clip| phrase(clip))
+            .zip(after.clip(id).and_then(|clip| phrase(clip)))
+            .is_some_and(|(before, after)| overlaps_after_edit(before, after))
+    }))
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum PianoTool {
     #[default]
@@ -336,6 +351,15 @@ impl PianoState {
 
     pub(crate) fn assistant_selection(&self) -> (Option<ClipId>, &BTreeSet<EventId>) {
         (self.clip, &self.selected)
+    }
+
+    pub(crate) fn prevent_overlap(&self) -> bool {
+        self.prevent_overlap
+    }
+
+    /// A note form or a pointer gesture has not finished its change yet.
+    pub(crate) fn editing(&self) -> bool {
+        self.form_open() || self.gesture.is_some()
     }
 
     pub(crate) fn location(&self) -> PianoLocation {

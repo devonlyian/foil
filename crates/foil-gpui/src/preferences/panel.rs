@@ -505,7 +505,13 @@ impl FoilApp {
                                 .outline()
                                 .tab_stop(true)
                                 .on_click(cx.listener(|app, _, window, cx| {
-                                    app.back_from_subpage(window, cx)
+                                    // Extensions leaves one step at a time, like Escape.
+                                    if matches!(app.settings.subpage, Some(Subpage::Extensions(_)))
+                                    {
+                                        app.dismiss_preferences(window, cx);
+                                    } else {
+                                        app.back_from_subpage(window, cx);
+                                    }
                                 })),
                         )
                         .child(

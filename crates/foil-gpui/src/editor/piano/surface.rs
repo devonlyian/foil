@@ -1284,6 +1284,7 @@ impl FoilApp {
                     .disabled(active.is_none())
                     .on_click(cx.listener(|app, _, w, cx| app.open_piano_event(w, cx))),
             )
+            .children(self.extension_piano_menu(cx))
     }
 
     fn piano_map(&self, window: &Window) -> Option<Map> {

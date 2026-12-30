@@ -80,6 +80,9 @@ catalog! { "assistant":
     pub const TARGET_EXCLUDED =
         "A selected target is muted or excluded by solo. Restore its audio path or uncheck it.",
         "선택한 대상이 음소거되었거나 솔로에서 제외되었습니다. 오디오 경로를 복원하거나 선택을 해제하세요.";
+    pub const EXTENSION_REVIEW =
+        "Finish the current review first.",
+        "진행 중인 검토를 먼저 마치세요.";
     pub const RECORDING =
         "Finish recording before comparing or applying.",
         "비교하거나 적용하기 전에 녹음을 마치세요.";

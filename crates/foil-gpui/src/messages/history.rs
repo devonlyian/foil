@@ -197,6 +197,8 @@ catalog! { "history":
 
 /// The provider recorded for edits from an external tool.
 pub(crate) const EXTERNAL_PROVIDER: &str = "mcp";
+/// The provider recorded for edits an extension proposed. The author is its command key.
+pub(crate) const EXTENSION_PROVIDER: &str = "foil-extension";
 
 pub(crate) fn version_error(error: VersionError) -> Notice {
     match error {
@@ -698,6 +700,8 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
             let author = delta.record().attribution();
             if author.provider() == EXTERNAL_PROVIDER {
                 super::external::applied(locale, author.author())
+            } else if author.provider() == EXTENSION_PROVIDER {
+                super::extensions::review::applied(locale, author.author())
             } else {
                 ASSISTANT_CHANGES.in_locale(locale).into()
             }

@@ -213,7 +213,11 @@ impl Preparation<'_> {
         if pass.is_empty() {
             return Ok(());
         }
-        span(self.delta.after_tempo, pass.start_pulse, pass.length_pulses)?;
+        span(
+            &self.delta.after_tempo,
+            pass.start_pulse,
+            pass.length_pulses,
+        )?;
         let pulses = pass.start_pulse..pass.start_pulse + pass.length_pulses;
         let phrase = pass.phrase(&mut self.delta.next_event)?;
         self.delta.recording_track = Some(track);
@@ -372,7 +376,7 @@ impl Preparation<'_> {
             muted,
         } = clip;
         let span = span(
-            self.delta.after_tempo,
+            &self.delta.after_tempo,
             pulses.start,
             pulses.end - pulses.start,
         )?;

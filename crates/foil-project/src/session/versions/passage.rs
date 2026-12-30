@@ -211,7 +211,7 @@ impl Passage {
             },
             self.pulses.clone(),
             self.at,
-            draft.tempo,
+            &draft.tempo,
         )
         .map_err(|_| failed)?;
         Arc::make_mut(&mut draft.mix)

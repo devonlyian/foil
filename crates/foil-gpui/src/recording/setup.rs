@@ -48,7 +48,7 @@ impl Boundary {
         }
     }
 
-    fn set(&mut self, time: Time, tempo: TempoMap, window: &mut Window, cx: &mut App) {
+    fn set(&mut self, time: Time, tempo: &TempoMap, window: &mut Window, cx: &mut App) {
         let beat = tempo.beat_at(time);
         let steps = (beat * 4.).round() as usize;
         let beats_per_bar = TempoMap::BEATS_PER_BAR as usize;
@@ -66,7 +66,7 @@ impl Boundary {
         });
     }
 
-    fn time(&self, tempo: TempoMap, cx: &App) -> Result<Time, Message> {
+    fn time(&self, tempo: &TempoMap, cx: &App) -> Result<Time, Message> {
         let text = self.input.read(cx).value();
         if text == self.label {
             return Ok(self.exact);
@@ -114,12 +114,12 @@ impl Boundaries {
         Self([Boundary::new(window, cx), Boundary::new(window, cx)])
     }
 
-    fn set(&mut self, range: Range<Time>, tempo: TempoMap, window: &mut Window, cx: &mut App) {
+    fn set(&mut self, range: Range<Time>, tempo: &TempoMap, window: &mut Window, cx: &mut App) {
         self.0[0].set(range.start, tempo, window, cx);
         self.0[1].set(range.end, tempo, window, cx);
     }
 
-    fn range(&self, tempo: TempoMap, cx: &App) -> Result<Range<Time>, Message> {
+    fn range(&self, tempo: &TempoMap, cx: &App) -> Result<Range<Time>, Message> {
         Ok(self.0[0].time(tempo, cx)?..self.0[1].time(tempo, cx)?)
     }
 
@@ -212,7 +212,7 @@ impl SetupDraft {
         self.error = None;
     }
 
-    fn form(&self, tempo: TempoMap, cx: &App) -> Result<Settings, Notice> {
+    fn form(&self, tempo: &TempoMap, cx: &App) -> Result<Settings, Notice> {
         let mut settings = self.settings.clone();
         settings.correction_frames = self
             .offset
@@ -273,7 +273,7 @@ impl FoilApp {
         let offset = cx.new(|cx| {
             InputState::new(window, cx).default_value(settings.correction_frames.to_string())
         });
-        let tempo = *self.session.tempo();
+        let tempo = self.session.tempo();
         let mut loop_fields = Boundaries::new(window, cx);
         if let Some(range) = settings.loop_range.clone() {
             loop_fields.set(range, tempo, window, cx);
@@ -380,7 +380,7 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tempo = *self.session.tempo();
+        let tempo = self.session.tempo();
         let beat = self.transport.beat;
         let meter = f64::from(TempoMap::BEATS_PER_BAR);
         let selection = self.edit_time_range();
@@ -444,7 +444,7 @@ impl FoilApp {
         } else {
             &mut draft.loop_fields
         };
-        fields.set(range, *self.session.tempo(), window, cx);
+        fields.set(range, self.session.tempo(), window, cx);
         draft.error = None;
         cx.notify();
     }
@@ -456,7 +456,7 @@ impl FoilApp {
         let Some(draft) = &self.recording.draft else {
             return;
         };
-        let form = draft.form(*self.session.tempo(), cx);
+        let form = draft.form(self.session.tempo(), cx);
         let midi_track = draft.selected.filter(|&id| {
             self.session
                 .channel(id)

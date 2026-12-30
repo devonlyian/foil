@@ -282,7 +282,7 @@ impl TakesState {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct TakeAxis {
     view: Viewport,
     width: f32,
@@ -291,31 +291,31 @@ struct TakeAxis {
 }
 
 impl TakeAxis {
-    fn axis(self) -> TimeAxis {
+    fn axis(&self) -> TimeAxis {
         TimeAxis::new(self.view.first, self.view.span, self.width)
     }
 
-    fn visible(self, beats: &Range<f64>) -> Range<f64> {
+    fn visible(&self, beats: &Range<f64>) -> Range<f64> {
         beats.start.max(self.view.first)..beats.end.min(self.view.first + self.view.span)
     }
 
-    fn width_of(self, beats: &Range<f64>) -> f64 {
+    fn width_of(&self, beats: &Range<f64>) -> f64 {
         let axis = self.axis();
         f64::from(axis.x(beats.end) - axis.x(beats.start)) * self.device_per_unit
     }
 
-    fn beats(self, time: Range<Time>) -> Range<f64> {
+    fn beats(&self, time: Range<Time>) -> Range<f64> {
         self.tempo.beat_at(time.start)..self.tempo.beat_at(time.end)
     }
 
-    fn clip_span(self, clip: &Clip) -> Option<(Range<f64>, WaveSpan)> {
+    fn clip_span(&self, clip: &Clip) -> Option<(Range<f64>, WaveSpan)> {
         let beats = clip.beat_range(&self.tempo);
         let visible = self.visible(&beats);
         let span = WaveSpan::new(clip, &beats, visible.clone(), self.width_of(&visible))?;
         Some((visible, span))
     }
 
-    fn take_span(self, take: &Take, session: &Session) -> Option<(Range<f64>, WaveSpan)> {
+    fn take_span(&self, take: &Take, session: &Session) -> Option<(Range<f64>, WaveSpan)> {
         let beats = self.beats(take.time_range());
         let visible = self.visible(&beats);
         let rate = session.media(take.media())?.fingerprint().rate_hz();
@@ -334,7 +334,7 @@ impl TakeAxis {
         Some((visible, span))
     }
 
-    fn block(self, beats: Range<f64>) -> Option<Div> {
+    fn block(&self, beats: Range<f64>) -> Option<Div> {
         let visible = self.visible(&beats);
         let axis = self.axis();
         (!visible.is_empty()).then(|| {
@@ -349,7 +349,7 @@ impl TakeAxis {
         })
     }
 
-    fn line(self, beat: f64) -> Option<Div> {
+    fn line(&self, beat: f64) -> Option<Div> {
         (self.view.first..self.view.first + self.view.span)
             .contains(&beat)
             .then(|| {
@@ -587,7 +587,7 @@ impl FoilApp {
             return;
         };
         let here = self.takes.caret.unwrap_or(time.start);
-        let tempo = *self.session.tempo();
+        let tempo = self.session.tempo().clone();
         let next = if self.time.viewport().snap_enabled {
             let beat = self
                 .time
@@ -937,7 +937,7 @@ impl FoilApp {
             width: l.dock_width - HEADER,
             device_per_unit: f64::from(unit(1.).to_pixels(window.rem_size()))
                 * f64::from(window.scale_factor()),
-            tempo: *self.session.tempo(),
+            tempo: self.session.tempo().clone(),
         }
     }
 
@@ -985,6 +985,7 @@ impl FoilApp {
         let scroll = &self.takes.scroll;
         let midi = self.takes.midi_pitches;
         let linked = midi.is_none() && !self.takes.links.is_empty();
+        let lane_axis = axis.clone();
         let lanes = uniform_list("takes-lanes", rows.len(), move |range, window, cx| {
             let Some(view) = render_view.upgrade() else {
                 return Vec::new();
@@ -997,7 +998,7 @@ impl FoilApp {
                             return app.take_lane(
                                 take,
                                 (take.kind() == TakeKind::Recorded).then_some(ix + 1),
-                                axis,
+                                &lane_axis,
                                 &render_view,
                                 window,
                                 cx,
@@ -1007,7 +1008,7 @@ impl FoilApp {
                             return app.midi_take_lane(
                                 take,
                                 (take.kind() == TakeKind::Recorded).then_some(ix + 1),
-                                axis,
+                                &lane_axis,
                                 &render_view,
                                 window,
                                 cx,
@@ -1115,7 +1116,7 @@ impl FoilApp {
                     }),
             )
             .child(self.take_status(p, cx))
-            .child(self.comp_lane(axis, p, &view, cx))
+            .child(self.comp_lane(&axis, p, &view, cx))
             .child(
                 div()
                     .id("take-list")
@@ -1300,7 +1301,7 @@ impl FoilApp {
 
     fn comp_lane(
         &self,
-        axis: TakeAxis,
+        axis: &TakeAxis,
         p: Palette,
         view: &WeakEntity<Self>,
         cx: &App,
@@ -1411,7 +1412,7 @@ impl FoilApp {
         &self,
         take: &MidiTake,
         ordinal: Option<usize>,
-        axis: TakeAxis,
+        axis: &TakeAxis,
         view: &WeakEntity<Self>,
         window: &Window,
         cx: &App,
@@ -1526,7 +1527,7 @@ impl FoilApp {
         &self,
         take: &Take,
         ordinal: Option<usize>,
-        axis: TakeAxis,
+        axis: &TakeAxis,
         view: &WeakEntity<Self>,
         window: &Window,
         cx: &App,
@@ -1691,7 +1692,7 @@ fn pulse_beats(pulses: Range<u64>) -> Range<f64> {
 }
 
 fn midi_take_preview(
-    axis: TakeAxis,
+    axis: &TakeAxis,
     pulses: Range<u64>,
     phrase: &MidiPhrase,
     (low, high): (u8, u8),

@@ -133,7 +133,7 @@ pub(super) fn merge_rows(
     };
     merge.song.counters = source.0.counters.max(working.0.counters);
     if merge.has(Key::Tempo) {
-        merge.song.tempo = merge.source.tempo;
+        merge.song.tempo = merge.source.tempo.clone();
     }
     merge.frozen();
     merge.channels();
@@ -668,7 +668,7 @@ impl Merge<'_> {
                 ClipSpan::Midi { .. } => {
                     let pulses = placement.pulse_range().expect("MIDI clip has pulses");
                     let length = pulses.end - pulses.start;
-                    let Ok(span) = midi::span(self.song.tempo, pulses.start, length) else {
+                    let Ok(span) = midi::span(&self.song.tempo, pulses.start, length) else {
                         self.blame(RestoreReason::TimeRange, [Key::Tempo, key(P::Position)]);
                         continue;
                     };
@@ -866,7 +866,7 @@ impl Merge<'_> {
         use ClipProperty as C;
         use TakeProperty as T;
 
-        let tempo = self.song.tempo;
+        let tempo = self.song.tempo.clone();
         let clips = Arc::clone(&self.song.clips);
         let takes = Arc::clone(&self.song.takes);
         let midi_takes = Arc::clone(&self.song.midi_takes);
@@ -907,7 +907,7 @@ impl Merge<'_> {
         }
         for take in midi_takes.iter() {
             let pulses = take.pulse_range();
-            if midi::span(tempo, pulses.start, pulses.end - pulses.start).is_err() {
+            if midi::span(&tempo, pulses.start, pulses.end - pulses.start).is_err() {
                 self.blame(
                     RestoreReason::TimeRange,
                     [Key::Tempo, Key::Take(take.id, T::Presence)],
@@ -993,10 +993,9 @@ impl Merge<'_> {
         if self.song.mix.frozen.is_empty() {
             return;
         }
-        let tempo = self.song.tempo;
-        if self.song.mix.check_frozen_tempo(tempo).is_err()
+        if self.song.mix.check_frozen_tempo(&self.song.tempo).is_err()
             || Arc::make_mut(&mut self.song.mix)
-                .retime_frozen(tempo)
+                .retime_frozen(&self.song.tempo)
                 .is_err()
         {
             let rows: Vec<_> = self
@@ -1228,7 +1227,7 @@ pub(super) fn refrozen(songs: [&Song; 2]) -> Vec<ChannelId> {
     owners
         .into_iter()
         .filter(|id| match (a.get(id), b.get(id)) {
-            (Some(a), Some(b)) => !b.same_original(a, songs[1].tempo),
+            (Some(a), Some(b)) => !b.same_original(a, &songs[1].tempo),
             _ => true,
         })
         .collect()

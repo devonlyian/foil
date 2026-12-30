@@ -511,7 +511,7 @@ impl FoilApp {
         let empty = !demo && self.play_end_beat() == 0.;
         let p = palette(cx);
         let locale = Locale::get(cx);
-        let tempo = *self.session.tempo();
+        let tempo = self.session.tempo();
         let playing = self.transport.playing || self.audition_playing();
         let recording = self.recording_busy();
         let compact = l.compact_transport();
@@ -940,14 +940,14 @@ mod tests {
     use foil_project::time::TempoMap;
     use std::time::Duration;
 
-    const DEMO_BPM: u16 = TempoMap::demo().bpm();
+    const DEMO_BPM: u16 = 92;
 
     #[test]
     fn opening_position_is_frozen_until_play() {
         let mut transport = Transport::default();
         transport.advance(Duration::from_secs(3), DEMO_BPM);
         assert_eq!(
-            musical_position(TempoMap::demo(), transport.beat).as_deref(),
+            musical_position(&TempoMap::demo(), transport.beat).as_deref(),
             Some("00005.03.01.00")
         );
         assert_eq!(transport.elapsed_time(DEMO_BPM), "00:11.739");
@@ -977,7 +977,7 @@ mod tests {
         transport.seek(9.);
         transport.advance(Duration::from_secs(15), DEMO_BPM);
         assert_eq!(
-            musical_position(TempoMap::demo(), transport.beat).as_deref(),
+            musical_position(&TempoMap::demo(), transport.beat).as_deref(),
             Some("00005.01.01.00")
         );
         assert!(transport.playing);
@@ -991,7 +991,7 @@ mod tests {
         };
         transport.seek(32.);
         assert_eq!(
-            musical_position(TempoMap::demo(), transport.beat).as_deref(),
+            musical_position(&TempoMap::demo(), transport.beat).as_deref(),
             Some("00009.01.01.00")
         );
         transport.advance(Duration::from_secs(3), DEMO_BPM);
@@ -1011,7 +1011,7 @@ mod tests {
         transport.seek(63.75);
         transport.advance(Duration::from_secs(1), DEMO_BPM);
         assert_eq!(
-            musical_position(TempoMap::demo(), transport.beat).as_deref(),
+            musical_position(&TempoMap::demo(), transport.beat).as_deref(),
             Some("00017.01.01.00")
         );
         assert!(!transport.playing);

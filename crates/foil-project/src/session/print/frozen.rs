@@ -76,7 +76,7 @@ impl Content {
     }
 
     /// Moves MIDI to where `tempo` plays it.
-    fn retime(&mut self, tempo: TempoMap) -> Result<(), EditError> {
+    fn retime(&mut self, tempo: &TempoMap) -> Result<(), EditError> {
         for clip in &mut self.clips {
             let Some(pulses) = clip.pulse_range() else {
                 continue;
@@ -92,7 +92,7 @@ impl Content {
         Ok(())
     }
 
-    fn check_tempo(&self, tempo: TempoMap) -> Result<(), EditError> {
+    fn check_tempo(&self, tempo: &TempoMap) -> Result<(), EditError> {
         let clips = self.clips.iter().filter_map(|clip| clip.pulse_range());
         for pulses in clips.chain(self.midi_takes.iter().map(MidiTake::pulse_range)) {
             midi::span(tempo, pulses.start, pulses.end - pulses.start)?;
@@ -121,7 +121,7 @@ impl FrozenSource {
     }
 
     /// Whether both set the same original aside. `self` is timed by `tempo`.
-    pub fn same_original(&self, other: &Self, tempo: TempoMap) -> bool {
+    pub fn same_original(&self, other: &Self, tempo: &TempoMap) -> bool {
         let mut other = other.clone();
         other.content.retime(tempo).is_ok() && *self == other
     }
@@ -149,14 +149,14 @@ impl Mix {
             .map(|(&owner, _)| owner)
     }
 
-    pub(in crate::session) fn check_frozen_tempo(&self, tempo: TempoMap) -> Result<(), EditError> {
+    pub(in crate::session) fn check_frozen_tempo(&self, tempo: &TempoMap) -> Result<(), EditError> {
         self.frozen
             .values()
             .try_for_each(|frozen| frozen.content.check_tempo(tempo))
     }
 
     /// The tempo has passed [`Self::check_frozen_tempo`].
-    pub(in crate::session) fn retime_frozen(&mut self, tempo: TempoMap) -> Result<(), EditError> {
+    pub(in crate::session) fn retime_frozen(&mut self, tempo: &TempoMap) -> Result<(), EditError> {
         for frozen in self.frozen.values_mut() {
             Arc::make_mut(frozen).content.retime(tempo)?;
         }

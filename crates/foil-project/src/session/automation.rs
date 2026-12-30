@@ -44,7 +44,7 @@ impl AutomationPoint {
         self.interpolation
     }
 
-    fn validate(self, param: Param, tempo: TempoMap) -> Result<(), EditError> {
+    fn validate(self, param: Param, tempo: &TempoMap) -> Result<(), EditError> {
         if !param.accepts(self.value) || tempo.time_at_pulse(self.pulse).is_err() {
             return Err(EditError::Invalid);
         }
@@ -185,7 +185,7 @@ impl Envelope {
         parameter: Option<Arc<PluginParameter>>,
         enabled: bool,
         points: Vec<AutomationPoint>,
-        tempo: TempoMap,
+        tempo: &TempoMap,
     ) -> Result<Self, EditError> {
         let supported = match param {
             Param::Gain(ChannelId::Track(_) | ChannelId::Group(_))
@@ -303,7 +303,7 @@ pub(super) fn splice(
     source: Curve<'_>,
     from: Range<u64>,
     at: u64,
-    tempo: TempoMap,
+    tempo: &TempoMap,
 ) -> Result<Envelope, EditError> {
     let cut = |curve: Curve<'_>, pulse| curve.cut(pulse).ok_or(EditError::Invalid);
     let last = from
@@ -531,7 +531,7 @@ impl Session {
         let locate = |pulse| search(pulse).map_err(|_| EditError::Invalid);
         let (before, after, enabled_after) = match edit.op {
             AutomationOp::Insert(point) => {
-                point.validate(param, self.tempo)?;
+                point.validate(param, &self.tempo)?;
                 if search(point.pulse).is_ok() {
                     return Err(EditError::Invalid);
                 }
@@ -539,7 +539,7 @@ impl Session {
             }
             AutomationOp::Replace { pulse, point } => {
                 let index = locate(pulse)?;
-                point.validate(param, self.tempo)?;
+                point.validate(param, &self.tempo)?;
                 if (index > 0 && points[index - 1].pulse >= point.pulse)
                     || points
                         .get(index + 1)

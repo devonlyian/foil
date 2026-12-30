@@ -92,7 +92,7 @@ pub(crate) fn project_position(beat: f64) -> String {
 }
 pub(crate) fn drop_preview(
     locale: Locale,
-    tempo: TempoMap,
+    tempo: &TempoMap,
     beat: f64,
     count: usize,
     target: &str,
@@ -171,11 +171,11 @@ mod tests {
     fn unsnapped_drop_names_the_exact_time_without_changing_grid_labels() {
         let tempo = TempoMap::audio();
         assert_eq!(
-            drop_preview(Locale::En, tempo, 1.25, 1, "New track"),
+            drop_preview(Locale::En, &tempo, 1.25, 1, "New track"),
             "1 file · New track · 1.2.2"
         );
         assert_eq!(
-            drop_preview(Locale::En, tempo, 1.26, 1, "New track"),
+            drop_preview(Locale::En, &tempo, 1.26, 1, "New track"),
             "1 file · New track · 1.2.2 · 00:00.630"
         );
     }

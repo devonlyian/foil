@@ -156,7 +156,7 @@ async fn a_loop_is_compared_with_the_same_length_of_the_reference(cx: &mut TestA
         });
     });
     let bounds = cx.update(|cx| {
-        let tempo = *view.read(cx).session.tempo();
+        let tempo = view.read(cx).session.tempo();
         crate::messages::transport::loop_bounds(Locale::En, tempo, 0., 8.)
     });
     choose(cx, h, "analysis-range", &bounds);
@@ -771,7 +771,7 @@ async fn a_loop_without_clips_says_why_it_cannot_be_heard(cx: &mut TestAppContex
         });
     });
     let bounds = cx.update(|cx| {
-        let tempo = *view.read(cx).session.tempo();
+        let tempo = view.read(cx).session.tempo();
         crate::messages::transport::loop_bounds(Locale::En, tempo, 20., 24.)
     });
     choose(cx, h, "analysis-range", &bounds);

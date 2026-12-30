@@ -436,8 +436,8 @@ impl MidiDelta {
             velocity: BTreeMap::new(),
             takes: Vec::new(),
             recording_track: None,
-            before_tempo: session.tempo,
-            after_tempo: session.tempo,
+            before_tempo: session.tempo.clone(),
+            after_tempo: session.tempo.clone(),
             before_end: session.end_time,
             after_end: session.end_time,
             next_clip: session.next_clip,
@@ -469,13 +469,13 @@ impl MidiDelta {
         self.recording_track
     }
 
-    pub const fn tempo(&self) -> (TempoMap, TempoMap) {
-        (self.before_tempo, self.after_tempo)
+    pub const fn tempo(&self) -> (&TempoMap, &TempoMap) {
+        (&self.before_tempo, &self.after_tempo)
     }
 }
 
 pub(super) fn span(
-    tempo: TempoMap,
+    tempo: &TempoMap,
     start_pulse: u64,
     length_pulses: u64,
 ) -> Result<ClipSpan, EditError> {
@@ -520,7 +520,7 @@ impl Preparation<'_> {
     fn add_clip(&mut self, track: ChannelId, input: &MidiClipInput) -> Result<(), EditError> {
         let length = input.length_pulses;
         let start = input.start_pulse;
-        let span = span(self.delta.after_tempo, start, length)?;
+        let span = span(&self.delta.after_tempo, start, length)?;
         let end = start + length;
         if !self.occupied.contains_key(&track) {
             let intervals = self
@@ -663,7 +663,7 @@ fn tempo(session: &Session, bpm: u16) -> Result<TempoMap, EditError> {
                 .map_err(|_| EditError::InvalidMidi)?;
         }
     }
-    session.mix.check_frozen_tempo(tempo)?;
+    session.mix.check_frozen_tempo(&tempo)?;
     Ok(tempo)
 }
 
@@ -776,12 +776,12 @@ impl Session {
         if delta.before_tempo != delta.after_tempo {
             for take in self.midi_takes.iter() {
                 let range = take.pulse_range();
-                span(delta.after_tempo, range.start, range.end - range.start)?;
+                span(&delta.after_tempo, range.start, range.end - range.start)?;
             }
             delta.after_end = Time::ZERO;
             for clip in self.clips.iter() {
                 let end = if let Some(pulses) = clip.pulse_range() {
-                    let after = span(delta.after_tempo, pulses.start, pulses.end - pulses.start)?;
+                    let after = span(&delta.after_tempo, pulses.start, pulses.end - pulses.start)?;
                     let ClipSpan::Midi { time, .. } = &after else {
                         unreachable!("MIDI span")
                     };
@@ -810,14 +810,14 @@ impl Session {
             (
                 &delta.before,
                 &delta.after,
-                delta.after_tempo,
+                &delta.after_tempo,
                 delta.after_end,
             )
         } else {
             (
                 &delta.after,
                 &delta.before,
-                delta.before_tempo,
+                &delta.before_tempo,
                 delta.before_end,
             )
         };
@@ -897,8 +897,8 @@ impl Session {
                 }
             }
         }
-        if self.tempo != tempo {
-            self.tempo = tempo;
+        if self.tempo != *tempo {
+            self.tempo = tempo.clone();
             if !self.mix.frozen.is_empty() {
                 Arc::make_mut(&mut self.mix)
                     .retime_frozen(tempo)

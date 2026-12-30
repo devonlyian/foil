@@ -54,7 +54,7 @@ impl RequestScope {
             window_generation: 0,
             permission_generation: session.proposal_permission_generation,
             cursor,
-            tempo: session.tempo,
+            tempo: session.tempo.clone(),
             pulses,
             tracks: BTreeSet::new(),
             clips: BTreeSet::new(),
@@ -103,8 +103,8 @@ impl RequestScope {
     pub const fn cursor(&self) -> Time {
         self.cursor
     }
-    pub const fn tempo(&self) -> TempoMap {
-        self.tempo
+    pub const fn tempo(&self) -> &TempoMap {
+        &self.tempo
     }
     pub fn pulses(&self) -> Range<u64> {
         self.pulses.clone()
@@ -618,7 +618,7 @@ impl EditProposal {
             }
         }
         scope.request.revision = current.revision;
-        scope.request.tempo = current.tempo;
+        scope.request.tempo = current.tempo.clone();
         if !groups.is_empty() {
             let build = |groups: &[ProposalGroup]| {
                 validate::build(

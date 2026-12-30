@@ -47,7 +47,6 @@ pub use takes::{CompSelection, RecordDelta, RecordedPass, RecordedTrack, Take, T
 pub const SONG: &str = "밤의 편지";
 pub const BRANCH: &str = "main";
 pub const DEFAULT_TARGET_LUFS: f32 = -14.;
-pub const BPM: f64 = TempoMap::demo().bpm() as f64;
 pub const BARS: usize = 64;
 pub const RANGE: Range<f64> = 16.0..32.0;
 pub const MAX_SOURCE_TRACKS: usize = 128;

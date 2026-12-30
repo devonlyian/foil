@@ -1989,7 +1989,7 @@ impl AudioEngine {
             self.change_midi_route(None);
         }
         self.session_mix = Some(binding);
-        self.tempo = *session.tempo();
+        self.tempo = session.tempo().clone();
         self.client.request.tempo_bpm = Some(self.tempo.bpm());
         self.publish();
         Ok(())

@@ -385,12 +385,12 @@ async fn loop_range_export_and_blocked_project_commands(cx: &mut TestAppContext)
     });
     let (loop_label, frames) = cx.update(|cx| {
         let app = view.read(cx);
-        let tempo = *app.session.tempo();
+        let tempo = app.session.tempo().clone();
         let region = app.loop_region().unwrap();
         let end = tempo.time_at(2.).unwrap();
         assert_eq!(region, Time::ZERO..end);
         (
-            transport::loop_bounds(crate::messages::Locale::En, tempo, 0., 2.),
+            transport::loop_bounds(crate::messages::Locale::En, &tempo, 0., 2.),
             end.frame_at(48_000).unwrap(),
         )
     });
@@ -439,7 +439,7 @@ async fn the_tail_applies_only_to_the_whole_song(cx: &mut TestAppContext) {
         view.update(cx, |app, cx| app.set_audio_loop_beats(0., 2., cx));
     });
     let loop_label = cx.update(|cx| {
-        let tempo = *view.read(cx).session.tempo();
+        let tempo = view.read(cx).session.tempo();
         transport::loop_bounds(crate::messages::Locale::En, tempo, 0., 2.)
     });
     act(cx, h, |w, cx| w.press(EXPORT, cx));
@@ -882,7 +882,7 @@ async fn only_a_whole_mastered_song_is_compared_with_the_target(cx: &mut TestApp
         view.update(cx, |app, cx| app.set_audio_loop_beats(0., 8., cx));
     });
     let loop_label = cx.update(|cx| {
-        let tempo = *view.read(cx).session.tempo();
+        let tempo = view.read(cx).session.tempo();
         transport::loop_bounds(Locale::En, tempo, 0., 8.)
     });
     let looped = dir.path().join("loop.wav");

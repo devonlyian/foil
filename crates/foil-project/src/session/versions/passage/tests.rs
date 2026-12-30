@@ -6,7 +6,7 @@ use crate::{
         midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
         storage::{read_project, write_recovery},
     },
-    time::MIDI_PPQ,
+    time::{MIDI_PPQ, MeterChange, TempoPoint, TempoRate, Transition},
 };
 
 const BAR: u64 = 4 * MIDI_PPQ;
@@ -154,6 +154,36 @@ fn automate(session: &mut Session, param: Param, points: &[(u64, f32, Interpolat
         let edit = AutomationEdit::new(session, param, op);
         session.execute(Command::Automation(edit)).unwrap();
     }
+}
+
+#[test]
+fn tempo_map_placement_reads_each_side_with_its_own_tempo() {
+    let (mut session, piano, _) = song();
+    let source = fork(&mut session);
+    let from = TempoMap::with_bpm(96);
+    // Two bars of 4/4, then 3/4: bar 49 starts after 146 quarter notes.
+    let at_bar = 2 * BAR + 46 * 3 * MIDI_PPQ;
+    let point =
+        |pulse, bpm| TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), Transition::Hold);
+    let to = TempoMap::new(
+        vec![point(0, 120.), point(at_bar + 16 * MIDI_PPQ, 60.)],
+        vec![
+            MeterChange::new(1, 4, 4).unwrap(),
+            MeterChange::new(3, 3, 4).unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(to.bar_start(49), Ok(at_bar));
+
+    let placement = Passage::new(&session, source, vec![piano], BARS, at_bar)
+        .placement(&from, &to)
+        .unwrap();
+    assert_eq!(placement.source_pulses, BARS);
+    assert_eq!(placement.source, at(120)..at(140));
+    // The same 32 quarter notes, half at 120 BPM and half at 60.
+    assert_eq!(placement.target_pulses, at_bar..at_bar + 32 * MIDI_PPQ);
+    assert_eq!(placement.target, at(73)..at(97));
+    assert_eq!(placement.audio_end, at(93));
 }
 
 #[test]

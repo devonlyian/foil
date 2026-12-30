@@ -12,7 +12,7 @@ impl FoilApp {
     pub(in crate::timeline) fn automation_lane(
         &self,
         l: Layout,
-        axis: TimeAxis,
+        axis: &TimeAxis,
         id: ChannelId,
         track: &TrackView,
         window: &Window,

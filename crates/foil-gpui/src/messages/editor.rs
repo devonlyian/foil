@@ -78,8 +78,8 @@ catalog! { "editor":
         "Enter whole numbers in range. Events must fit inside the clip.",
         "범위 안의 정수를 입력하세요. 이벤트는 클립 안에 있어야 합니다.";
     pub(crate) const CLIP_POSITION_HELP =
-        "960 pulses per beat · 4 beats per bar",
-        "한 박에 960펄스 · 한 마디에 4박";
+        "960 pulses per quarter note · bar length follows the time signature",
+        "4분음표당 960펄스 · 마디 길이는 박자를 따름";
     const PIANO_NOTE =
         "{pitch} · pulse {start} · length {length} · velocity {velocity}",
         "{pitch} · 시작 {start}펄스 · 길이 {length}펄스 · 벨로시티 {velocity}";

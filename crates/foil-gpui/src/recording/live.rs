@@ -8,7 +8,7 @@ use foil_audio::{
 };
 use foil_project::{
     session::{Channel, ChannelId, Command, PcmFormat, SourceInfo, midi::MidiRecordMode},
-    time::{MIDI_PPQ, Time},
+    time::Time,
 };
 use gpui_kit::{Action, App, AppContext, Context, FocusHandle, Task, Window, WindowId, actions};
 
@@ -1344,6 +1344,7 @@ impl FoilApp {
                     .map(|channel| channel.name().to_owned());
                 (frames, route, name)
             });
+        let tempo = self.session.tempo().clone();
         self.recording.report = Some(StoppedReport {
             detail: Notice::formatted(move |locale| {
                 use std::fmt::Write as _;
@@ -1376,13 +1377,15 @@ impl FoilApp {
                     .expect("writing to a string cannot fail");
                     if let Some((pulses, count)) = &midi_kept {
                         let bar = |pulse| {
-                            let sixteenth = pulse / (MIDI_PPQ / 4);
+                            let position = tempo.position(pulse);
+                            let subdivision = tempo.meter_at(pulse).beat_pulses() / 4;
+                            let offset = u64::from(position.offset());
                             let label = transport::bar_position(
-                                (sixteenth / 16 + 1) as usize,
-                                (sixteenth / 4 % 4 + 1) as usize,
-                                (sixteenth % 4 + 1) as usize,
+                                position.bar() as usize,
+                                usize::from(position.beat()),
+                                (offset / subdivision) as usize + 1,
                             );
-                            let offset = pulse % (MIDI_PPQ / 4);
+                            let offset = offset % subdivision;
                             if offset == 0 {
                                 label
                             } else {

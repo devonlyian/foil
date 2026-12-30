@@ -97,8 +97,11 @@ fn instrument(
     bpm: Option<u16>,
 ) -> Result<(), EditError> {
     permission(scope, ProposalOperation::CreateInstrument)?;
+    // A single number must not replace tempo changes or a fractional tempo.
     if bpm.is_some()
         && (bpm != scope.empty_tempo_bpm
+            || !session.tempo().is_constant()
+            || session.tempo().initial_rate().bpm().fract() != 0.
             || !session.clips().is_empty()
             || !session.takes().is_empty()
             || !session.midi_takes().is_empty())

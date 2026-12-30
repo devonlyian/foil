@@ -2510,10 +2510,17 @@ async fn waveform_waiting_clears_when_peaks_arrive_and_silence_is_not_disconnect
             .size
             .width;
         let beats = clip.beat_range(app.session.tempo());
+        let axis = crate::timeline::TimeAxis::new(
+            beats.start,
+            beats.end - beats.start,
+            clip_width.into(),
+            app.session.tempo(),
+            app.time.viewport().scale,
+        );
         let span = crate::waveforms::WaveSpan::new(
             clip,
-            &beats,
-            beats.clone(),
+            &axis,
+            beats,
             f64::from(clip_width * w.scale_factor()),
         )
         .unwrap();

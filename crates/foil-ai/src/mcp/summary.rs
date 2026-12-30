@@ -3,16 +3,19 @@
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::tools::ToolId;
+use crate::{coordinator::TimingSummary, tools::ToolId};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SongSummary {
     pub project: String,
     pub branch: String,
     /// Pass this back as `base_revision` when proposing edits.
     pub revision: u64,
-    pub tempo_bpm: u16,
+    /// The tempo at the playhead, in quarter notes per minute.
+    pub tempo_bpm: f64,
+    /// The time signature at the playhead.
     pub meter: String,
+    pub timing: TimingSummary,
     pub pulses_per_quarter: u64,
     pub playhead_pulse: u64,
     pub selected_clips: Vec<ToolId>,

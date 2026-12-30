@@ -6,7 +6,7 @@ use foil_project::{
         TakeKind,
         midi::{MidiEdit, MidiOp, MidiPhrase, MidiTake},
     },
-    time::{MIDI_PPQ, TempoMap, Time},
+    time::{MIDI_PPQ, Time},
 };
 use gpui_kit::{
     base::FocusTrapElement,
@@ -287,31 +287,26 @@ struct TakeAxis {
     view: Viewport,
     width: f32,
     device_per_unit: f64,
-    tempo: TempoMap,
+    time: TimeAxis,
 }
 
 impl TakeAxis {
-    fn axis(&self) -> TimeAxis {
-        TimeAxis::new(self.view.first, self.view.span, self.width)
-    }
-
     fn visible(&self, beats: &Range<f64>) -> Range<f64> {
         beats.start.max(self.view.first)..beats.end.min(self.view.first + self.view.span)
     }
 
     fn width_of(&self, beats: &Range<f64>) -> f64 {
-        let axis = self.axis();
-        f64::from(axis.x(beats.end) - axis.x(beats.start)) * self.device_per_unit
+        f64::from(self.time.x(beats.end) - self.time.x(beats.start)) * self.device_per_unit
     }
 
     fn beats(&self, time: Range<Time>) -> Range<f64> {
-        self.tempo.beat_at(time.start)..self.tempo.beat_at(time.end)
+        self.time.map().beat_at(time.start)..self.time.map().beat_at(time.end)
     }
 
     fn clip_span(&self, clip: &Clip) -> Option<(Range<f64>, WaveSpan)> {
-        let beats = clip.beat_range(&self.tempo);
+        let beats = clip.beat_range(self.time.map());
         let visible = self.visible(&beats);
-        let span = WaveSpan::new(clip, &beats, visible.clone(), self.width_of(&visible))?;
+        let span = WaveSpan::new(clip, &self.time, visible.clone(), self.width_of(&visible))?;
         Some((visible, span))
     }
 
@@ -327,7 +322,8 @@ impl TakeAxis {
             take.media(),
             start as f64 / ticks_per_frame as f64..end as f64 / ticks_per_frame as f64,
             start / ticks_per_frame..end.div_ceil(ticks_per_frame),
-            &beats,
+            take.time_range(),
+            &self.time,
             visible.clone(),
             self.width_of(&visible),
         )?;
@@ -336,15 +332,14 @@ impl TakeAxis {
 
     fn block(&self, beats: Range<f64>) -> Option<Div> {
         let visible = self.visible(&beats);
-        let axis = self.axis();
         (!visible.is_empty()).then(|| {
             div()
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .left(relative(axis.x(visible.start) / self.width))
+                .left(relative(self.time.x(visible.start) / self.width))
                 .w(relative(
-                    (axis.x(visible.end) - axis.x(visible.start)) / self.width,
+                    (self.time.x(visible.end) - self.time.x(visible.start)) / self.width,
                 ))
         })
     }
@@ -358,7 +353,7 @@ impl TakeAxis {
                     .top_0()
                     .bottom_0()
                     .w_px()
-                    .left(relative(self.axis().x(beat) / self.width))
+                    .left(relative(self.time.x(beat) / self.width))
             })
     }
 }
@@ -593,7 +588,7 @@ impl FoilApp {
                 .time
                 .viewport()
                 .grid
-                .next_beat(tempo.beat_at(here), right);
+                .next_beat(tempo.beat_at(here), right, &tempo);
             tempo.time_at(beat.max(0.)).ok()
         } else if self.takes.midi_pitches.is_some() {
             tempo.pulse_at(here).ok().and_then(|pulse| {
@@ -663,20 +658,17 @@ impl FoilApp {
         bypass: bool,
     ) -> Option<Time> {
         let take = self.take_time_range(id)?;
-        let axis = TimeAxis::new(
-            geometry.view.first,
-            geometry.view.span,
-            geometry.wave.size.width.into(),
-        );
-        let beat = axis.beat_at((position.x - geometry.wave.left()).into());
         let view = geometry.view;
+        let tempo = self.session.tempo();
+        let beat = view
+            .axis(geometry.wave.size.width.into(), tempo)
+            .beat_at((position.x - geometry.wave.left()).into());
         let snapped = if view.snap_enabled && !bypass {
-            view.grid.snap_beat(beat)
+            view.grid.snap_beat(beat, tempo)
         } else {
             beat
         };
-        self.session
-            .tempo()
+        tempo
             .time_at(snapped.max(0.))
             .ok()
             .map(|time| time.clamp(take.start, take.end))
@@ -932,12 +924,14 @@ impl FoilApp {
     }
 
     fn take_axis(&self, l: Layout, window: &Window) -> TakeAxis {
+        let view = self.time.viewport();
+        let width = l.dock_width - HEADER;
         TakeAxis {
-            view: self.time.viewport(),
-            width: l.dock_width - HEADER,
+            view,
+            width,
             device_per_unit: f64::from(unit(1.).to_pixels(window.rem_size()))
                 * f64::from(window.scale_factor()),
-            tempo: self.session.tempo().clone(),
+            time: view.axis(width, self.session.tempo()),
         }
     }
 
@@ -986,6 +980,7 @@ impl FoilApp {
         let midi = self.takes.midi_pitches;
         let linked = midi.is_none() && !self.takes.links.is_empty();
         let lane_axis = axis.clone();
+        let pan_axis = axis.time.clone();
         let lanes = uniform_list("takes-lanes", rows.len(), move |range, window, cx| {
             let Some(view) = render_view.upgrade() else {
                 return Vec::new();
@@ -1174,12 +1169,8 @@ impl FoilApp {
                         };
                         if app.take_input_allowed(w, cx) {
                             app.cancel_take_selection(cx);
-                            app.pan_timeline(
-                                -f64::from(horizontal / unit(axis.width).to_pixels(w.rem_size()))
-                                    * axis.view.span,
-                                w,
-                                cx,
-                            );
+                            let x = -(horizontal / unit(1.).to_pixels(w.rem_size()));
+                            app.pan_timeline(pan_axis.beat_at(x) - pan_axis.beat_at(0.), w, cx);
                             cx.stop_propagation();
                         }
                     }))
@@ -1309,9 +1300,7 @@ impl FoilApp {
         let (detail, bed) = p.track(self.selected);
         let empty = self.comp_clips().next().is_none();
         let swipe = view.clone();
-        let time = axis.axis();
-        let step = time.bar_step(false);
-        let bar_beats = f64::from(TempoMap::BEATS_PER_BAR);
+        let time = &axis.time;
         row()
             .id("active-comp")
             .test_support()
@@ -1344,7 +1333,8 @@ impl FoilApp {
                             .overflow_hidden()
                             .text_color(p.secondary)
                             .font_family(MONO)
-                            .children(time.grid_ticks(step).map(|beat| {
+                            .children(time.bar_ticks(48.).map(|beat| {
+                                let pulse = (beat * MIDI_PPQ as f64).round() as u64;
                                 div()
                                     .absolute()
                                     .left(relative(time.x(beat) / axis.width))
@@ -1352,7 +1342,7 @@ impl FoilApp {
                                     .pl_1()
                                     .border_l_1()
                                     .border_color(p.hairline)
-                                    .child(((beat / bar_beats) as u64 + 1).to_string())
+                                    .child(time.map().position(pulse).bar().to_string())
                             })),
                     )
                     .child(
@@ -1390,16 +1380,20 @@ impl FoilApp {
                             .children(self.comp_clips().filter_map(|clip| {
                                 let (visible, span) = axis.clip_span(clip)?;
                                 let gain = self.session.value(clip.param())?;
-                                let width = time.x(visible.end) - time.x(visible.start);
+                                let local = TimeAxis::new(
+                                    visible.start,
+                                    visible.end - visible.start,
+                                    time.x(visible.end) - time.x(visible.start),
+                                    time.map(),
+                                    time.scale(),
+                                );
                                 Some(
-                                    axis.block(visible.clone())?
+                                    axis.block(visible)?
                                         .bg(bed)
                                         .child(wave(span, gain, detail, p, view.clone()))
-                                        .child(self.fade_plot(clip, visible.clone(), view, p))
+                                        .child(self.fade_plot(clip, local.clone(), view, p))
                                         .children(
-                                            self.fade_handles(
-                                                clip, visible, width, [0.; 2], view, cx,
-                                            ),
+                                            self.fade_handles(clip, &local, [0.; 2], view, cx),
                                         ),
                                 )
                             }))
@@ -1505,7 +1499,7 @@ impl FoilApp {
                         .children(
                             self.takes
                                 .caret
-                                .and_then(|time| axis.line(axis.tempo.beat_at(time)))
+                                .and_then(|time| axis.line(axis.time.map().beat_at(time)))
                                 .map(|line| line.bg(p.accent)),
                         )
                     })
@@ -1668,7 +1662,7 @@ impl FoilApp {
                         .children(
                             self.takes
                                 .caret
-                                .and_then(|time| axis.line(axis.tempo.beat_at(time)))
+                                .and_then(|time| axis.line(axis.time.map().beat_at(time)))
                                 .map(|line| line.bg(p.accent)),
                         )
                     })

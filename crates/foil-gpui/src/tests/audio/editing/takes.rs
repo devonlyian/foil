@@ -546,14 +546,14 @@ async fn inactive_waveforms_and_preserved_originals_remain_available(cx: &mut Te
         let beats = tempo.beat_at(range.start)..tempo.beat_at(range.end);
         let vp = app.time.viewport();
         let visible = beats.start.max(vp.first)..beats.end.min(vp.first + vp.span);
-        let pixels = f64::from(f32::from(wave.size.width) * w.scale_factor())
-            * (visible.end - visible.start)
-            / vp.span;
+        let axis = vp.axis(wave.size.width.into(), tempo);
+        let pixels = f64::from((axis.x(visible.end) - axis.x(visible.start)) * w.scale_factor());
         let level = crate::waveforms::WaveSpan::from_frames(
             take.media(),
             start as f64..end as f64,
             start..end,
-            &beats,
+            range,
+            &axis,
             visible,
             pixels,
         )

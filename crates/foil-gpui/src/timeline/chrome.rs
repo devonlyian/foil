@@ -15,7 +15,7 @@ use crate::{
     messages::{Locale, clip_edit as edit_copy},
     theme::BODY_SIZE,
 };
-use foil_project::{history::Switch, session::DeviceId};
+use foil_project::{history::Switch, session::DeviceId, time::TempoMap};
 
 const ARROW_WIDTH: f32 = 22.;
 const ZOOM_WIDTH: f32 = 102.;
@@ -29,6 +29,16 @@ const WAVEFORM_ZOOM_DB: [f32; 7] = [0., 3.5, 6., 9.5, 12., 15.5, 18.];
 /// Vertical drag distance per waveform zoom step.
 const WAVEFORM_ZOOM_STEP: f32 = 12.;
 const MIN_SCROLL_THUMB_WIDTH: f32 = 30.;
+
+/// Signed quarters of the bar that a one-bar pan from `first` crosses.
+pub(super) fn bar_pan_delta(map: &TempoMap, first: f64, later: bool) -> f64 {
+    let mut pulse = (first.max(0.) * MIDI_PPQ as f64).round() as u64;
+    if !later {
+        pulse = pulse.saturating_sub(1);
+    }
+    let bar = map.meter_at(pulse).bar_pulses() as f64 / MIDI_PPQ as f64;
+    if later { bar } else { -bar }
+}
 
 #[derive(Clone, Copy)]
 enum Control {
@@ -126,7 +136,7 @@ impl Control {
         window: &mut Window,
         cx: &mut Context<FoilApp>,
     ) -> bool {
-        let direction = match key {
+        let direction: f64 = match key {
             "right" | "up" | "pageup" => 1.,
             "left" | "down" | "pagedown" => -1.,
             "home" | "end" => {
@@ -141,7 +151,9 @@ impl Control {
                 let delta = match key {
                     "pageup" => -app.time.viewport.span,
                     "pagedown" => app.time.viewport.span,
-                    _ => direction * BEATS_PER_BAR,
+                    _ => {
+                        bar_pan_delta(app.session.tempo(), app.time.viewport.first, direction > 0.)
+                    }
                 };
                 app.pan_timeline(delta, window, cx);
             }
@@ -248,13 +260,12 @@ impl FoilApp {
         let p = palette(cx);
         let view = self.time.viewport;
         let arrow = |later: bool, cx: &Context<Self>| {
-            let (id, icon, label, enabled, delta) = if later {
+            let (id, icon, label, enabled) = if later {
                 (
                     "timeline-scroll-right",
                     StudioIcon::ScrollRight,
                     m::PAN_LATER,
                     view.first + view.span < view.pan_end(),
-                    BEATS_PER_BAR,
                 )
             } else {
                 (
@@ -262,9 +273,9 @@ impl FoilApp {
                     StudioIcon::ScrollLeft,
                     m::PAN_EARLIER,
                     view.first > 0.,
-                    -BEATS_PER_BAR,
                 )
             };
+            let delta = bar_pan_delta(self.session.tempo(), view.first, later);
             let label = label.text(cx);
             strip_button(id, p.toolbar_caret, p, cx)
                 .w(unit(ARROW_WIDTH))
@@ -832,16 +843,16 @@ impl FoilApp {
             }
         };
         let (id, role, label, value) = match control {
-            Control::Scroll => (
-                "timeline-scroll-thumb",
-                Role::ScrollBar,
-                m::SCROLL,
+            Control::Scroll => ("timeline-scroll-thumb", Role::ScrollBar, m::SCROLL, {
+                let map = self.session.tempo();
+                let first = (view.first * MIDI_PPQ as f64) as u64;
+                let end = ((view.first + view.span) * MIDI_PPQ as f64).ceil() as u64;
                 format!(
                     "{}–{}",
-                    (view.first / BEATS_PER_BAR).floor() as u64 + 1,
-                    ((view.first + view.span) / BEATS_PER_BAR).ceil() as u64
-                ),
-            ),
+                    map.position(first).bar(),
+                    map.position(end.saturating_sub(1)).bar()
+                )
+            }),
             Control::Zoom => (
                 "timeline-zoom-slider",
                 Role::Slider,
@@ -1049,4 +1060,30 @@ fn strip_button(id: &'static str, ink: Hsla, p: Palette, cx: &App) -> Button {
         .min_w_0()
         .px_0()
         .tab_stop(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TempoMap, bar_pan_delta};
+    use foil_project::time::{MeterChange, TempoPoint, TempoRate, Transition};
+
+    #[test]
+    fn tempo_map_bar_pan_steps_the_bar_it_crosses() {
+        let map = TempoMap::new(
+            vec![TempoPoint::new(
+                0,
+                TempoRate::from_bpm(120.).unwrap(),
+                Transition::Hold,
+            )],
+            vec![
+                MeterChange::new(1, 4, 4).unwrap(),
+                MeterChange::new(3, 6, 8).unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(bar_pan_delta(&map, 4., true), 4.);
+        assert_eq!(bar_pan_delta(&map, 8., true), 3.);
+        assert_eq!(bar_pan_delta(&map, 8., false), -4.);
+        assert_eq!(bar_pan_delta(&map, 11., false), -3.);
+    }
 }

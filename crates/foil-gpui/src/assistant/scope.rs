@@ -1,14 +1,14 @@
 use std::{collections::BTreeSet, ops::Range};
 
 use foil_ai::{
-    coordinator::{Limits, MusicScope, Targets},
+    coordinator::{Limits, MusicScope, Targets, TimingSummary},
     tools::{PermissionMode, ToolId},
 };
 use foil_audio::ExportRange;
 use foil_project::{
     review::proposal::{EditScope, ProposalOperation, RequestScope, last_onset_notes},
     session::{ChannelId, Clip, ClipId, Session, editing::Selection, midi::EventId},
-    time::{MIDI_PPQ, Time},
+    time::{TempoMap, Time},
 };
 use gpui_kit::{
     component::input::{InputEvent, InputState},
@@ -20,7 +20,31 @@ use crate::{
     messages::{Notice, assistant as m},
 };
 
-const BAR: u64 = 4 * MIDI_PPQ;
+/// The meter in effect at `pulse`, as numerator and denominator.
+fn meter_at(map: &TempoMap, pulse: u64) -> [u8; 2] {
+    let meter = map.meter_at(pulse);
+    [meter.numerator(), meter.denominator()]
+}
+
+/// The pulse, tempo and meter at the cursor.
+pub(super) fn music_at(map: &TempoMap, cursor: Time) -> (u64, f64, [u8; 2]) {
+    let pulse = map.pulse_at(cursor).unwrap_or(0);
+    (pulse, map.bpm_at(cursor), meter_at(map, pulse))
+}
+
+/// The pulses of `count` whole bars starting at bar `first`, which counts from 1.
+fn bar_range(map: &TempoMap, first: u64, count: u64) -> Option<Range<u64>> {
+    let end = first.checked_add(count)?;
+    Some(map.bar_start(first).ok()?..map.bar_start(end).ok()?)
+}
+
+/// The tempo that a proposal may replace: only that of an empty song with a single whole-number
+/// tempo, so that no tempo change or fraction is lost.
+pub(super) fn replaceable_tempo(session: &Session) -> Option<u16> {
+    let map = session.tempo();
+    (empty_project(session) && map.is_constant() && map.initial_rate().bpm().fract() == 0.)
+        .then(|| map.initial_rate().bpm() as u16)
+}
 
 #[derive(Clone, Default)]
 pub(super) enum Target {
@@ -77,9 +101,13 @@ impl Resolved {
             ClipId::Project(id) => Some(ToolId(*id)),
             _ => None,
         };
+        let map = session.tempo();
+        let (cursor_pulse, tempo_bpm, meter) = music_at(map, cursor);
         MusicScope {
-            tempo_bpm: session.tempo().bpm(),
-            cursor_pulse: session.tempo().pulse_at(cursor).unwrap_or(0),
+            tempo_bpm,
+            meter,
+            timing: TimingSummary::new(map, self.pulses.start, self.pulses.end),
+            cursor_pulse,
             range: self.pulses.clone(),
             targets: match self.target {
                 Target::New => Targets::NewInstrument {
@@ -272,12 +300,7 @@ impl ScopeForm {
             .parse()
             .map_err(|_| invalid())?;
         let pulses = if matches!(self.target, Target::New) {
-            let start = start
-                .checked_sub(1)
-                .and_then(|bar| bar.checked_mul(BAR))
-                .ok_or_else(invalid)?;
-            let length = end.checked_mul(BAR).ok_or_else(invalid)?;
-            start..start.checked_add(length).ok_or_else(invalid)?
+            bar_range(session.tempo(), start, end).ok_or_else(invalid)?
         } else {
             start..end
         };
@@ -315,10 +338,9 @@ impl ScopeForm {
                     .map(|(_, note, _)| note.id),
             );
         }
-        let tempo = if self.tempo_explicit
-            && matches!(self.target, Target::New)
-            && empty_project(session)
-        {
+        let current = replaceable_tempo(session)
+            .filter(|_| self.tempo_explicit && matches!(self.target, Target::New));
+        let tempo = if let Some(current) = current {
             let bpm: u16 = self
                 .tempo
                 .read(cx)
@@ -329,7 +351,7 @@ impl ScopeForm {
             if bpm == 0 {
                 return Err(invalid());
             }
-            (bpm != session.tempo().bpm()).then_some(bpm)
+            (bpm != current).then_some(bpm)
         } else {
             None
         };
@@ -464,6 +486,7 @@ impl FoilApp {
             .time_at(self.transport.beat)
             .and_then(|time| tempo.pulse_at(time))
             .unwrap_or(0);
+        let bar = tempo.meter_at(cursor).bar_pulses();
         let range = if let Target::Tracks(tracks) = &target {
             self.session
                 .clips()
@@ -476,11 +499,40 @@ impl FoilApp {
         };
         self.assistant.scope.set(
             target,
-            range.unwrap_or(cursor..cursor.saturating_add(BAR)),
+            range.unwrap_or(cursor..cursor.saturating_add(bar)),
             window,
             cx,
         );
         self.assistant.notice = None;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use foil_project::time::{MeterChange, TempoPoint, TempoRate, Transition};
+
+    use super::{TempoMap, bar_range, music_at};
+
+    #[test]
+    fn tempo_map_bar_scopes_and_cursor_follow_meter_and_tempo_changes() {
+        let rate = |bpm| TempoRate::from_bpm(bpm).unwrap();
+        let map = TempoMap::new(
+            vec![
+                TempoPoint::new(0, rate(120.), Transition::Hold),
+                TempoPoint::new(7_680, rate(60.), Transition::Hold),
+            ],
+            vec![
+                MeterChange::new(1, 4, 4).unwrap(),
+                MeterChange::new(3, 3, 4).unwrap(),
+                MeterChange::new(5, 6, 8).unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(bar_range(&map, 3, 3), Some(7_680..16_320));
+        assert_eq!(bar_range(&map, 0, 1), None);
+        assert_eq!(bar_range(&map, 1, u64::MAX), None);
+        let cursor = map.time_at_pulse(13_440).unwrap();
+        assert_eq!(music_at(&map, cursor), (13_440, 60., [6, 8]));
     }
 }

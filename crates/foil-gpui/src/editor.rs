@@ -2,7 +2,7 @@ use std::{ops::Range, sync::Arc};
 
 use foil_project::{
     session::{Clip, ClipId, Material, Note, midi::MidiPhrase},
-    time::{MIDI_PPQ, TempoMap},
+    time::{MIDI_PPQ, MusicalPosition},
 };
 
 use gpui_kit::{prelude::*, *};
@@ -101,16 +101,17 @@ fn navigation_thumb(width: Pixels, rem: Pixels, visible_fraction: Option<f64>) -
     (thumb, inset)
 }
 
-/// Fill the parent's content box with the full clip. Arrange owns the clip bed,
-/// name and any viewport cropping; Edit adds scales and separate data lanes.
-pub(crate) fn material(clip: Arc<Clip>, beats: Range<f64>, value: f32, cx: &App) -> AnyElement {
-    clip_material(clip, beats, value, None, palette(cx), None)
+/// Fill the parent's content box with the part of the clip `axis` spans. Arrange
+/// owns the clip bed, name and any viewport cropping; Edit adds scales and
+/// separate data lanes.
+pub(crate) fn material(clip: Arc<Clip>, axis: TimeAxis, value: f32, cx: &App) -> AnyElement {
+    clip_material(clip, axis, value, None, palette(cx), None)
 }
 
 /// `zoom_db` scales only the drawn waveform (Studio Pro's Data Zoom), never the clip gain.
 pub(crate) fn wav_material(
     clip: Arc<Clip>,
-    beats: Range<f64>,
+    axis: TimeAxis,
     value: f32,
     span: WaveSpan,
     zoom_db: f32,
@@ -119,7 +120,7 @@ pub(crate) fn wav_material(
 ) -> AnyElement {
     clip_material(
         clip,
-        beats,
+        axis,
         value,
         playhead,
         palette(cx),
@@ -129,7 +130,7 @@ pub(crate) fn wav_material(
 
 fn clip_material(
     clip: Arc<Clip>,
-    beats: Range<f64>,
+    axis: TimeAxis,
     value: f32,
     playhead: Option<f64>,
     colors: Palette,
@@ -144,7 +145,7 @@ fn clip_material(
                 return;
             }
             let editing = playhead.is_some();
-            let plot = Plot::new(bounds, &clip, &beats, editing, rem);
+            let plot = Plot::new(bounds, &clip, &axis, editing, rem);
             let locale = crate::messages::Locale::get(cx);
             let mut painter = Painter {
                 window,
@@ -172,9 +173,9 @@ fn clip_material(
                         |ix, len| span.peak(ix, len, waves).map(|peak| (peak.min, peak.max)),
                     );
                 }
-                app.paint_clip_fades(&clip, &beats, plot.notes, colors, window);
+                app.paint_clip_fades(&clip, &axis, plot.notes, colors, window);
             }
-            if let Some(beat) = playhead.filter(|beat| beats.contains(beat)) {
+            if let Some(beat) = playhead.filter(|beat| (axis.first()..axis.last()).contains(beat)) {
                 window.paint_quad(fill(
                     Bounds::new(
                         point(plot.x(beat), bounds.top()),
@@ -233,7 +234,7 @@ impl Plot {
     fn new(
         bounds: Bounds<Pixels>,
         clip: &Clip,
-        beats: &Range<f64>,
+        axis: &TimeAxis,
         editing: bool,
         rem: Pixels,
     ) -> Self {
@@ -262,17 +263,21 @@ impl Plot {
                     size(bounds.size.width, volume),
                 )
             }),
-            axis: TimeAxis::new(
-                beats.start,
-                beats.end - beats.start,
-                f32::from(bounds.size.width),
-            ),
+            axis: axis.for_bounds(bounds),
         }
     }
 
     fn x(&self, beat: f64) -> Pixels {
         self.notes.left() + px(self.axis.x(beat))
     }
+}
+
+fn position(axis: &TimeAxis, beat: f64) -> MusicalPosition {
+    axis.map().position((beat * MIDI_PPQ as f64).round() as u64)
+}
+
+fn starts_bar(at: MusicalPosition) -> bool {
+    at.beat() == 1 && at.offset() == 0
 }
 
 fn data_lane_height(height: Pixels, rem: Pixels) -> Pixels {
@@ -334,22 +339,22 @@ impl Painter<'_> {
         }
     }
 
-    fn time_grid(&mut self, bounds: Bounds<Pixels>, axis: TimeAxis, grid: Grid) {
-        let bar = f64::from(TempoMap::BEATS_PER_BAR);
+    fn time_grid(&mut self, bounds: Bounds<Pixels>, axis: &TimeAxis, grid: Grid) {
+        let colors = self.colors;
         let spacing = f64::from(f32::from(unit(8.).to_pixels(self.rem)));
         let step = axis.grid_step(grid.beats(), spacing);
-        for beat in axis
+        for (beat, color) in axis
             .grid_ticks(step)
-            .filter(|beat| beat % bar != 0.)
-            .chain(axis.grid_ticks(axis.grid_step(bar, spacing)))
+            .filter_map(|beat| {
+                let at = position(axis, beat);
+                (!starts_bar(at)).then_some(if at.offset() == 0 {
+                    (beat, colors.grid_beat)
+                } else {
+                    (beat, colors.grid_subdivision)
+                })
+            })
+            .chain(axis.bar_ticks(spacing).map(|beat| (beat, colors.grid_bar)))
         {
-            let color = if beat % bar == 0. {
-                self.colors.grid_bar
-            } else if beat.fract() == 0. {
-                self.colors.grid_beat
-            } else {
-                self.colors.grid_subdivision
-            };
             self.rect(
                 point(bounds.left() + px(axis.x(beat)), bounds.top()),
                 size(self.pixel, bounds.size.height),
@@ -358,48 +363,50 @@ impl Painter<'_> {
         }
     }
 
-    fn ruler_ticks(&mut self, bounds: Bounds<Pixels>, axis: TimeAxis, grid: Grid) {
-        let bar = f64::from(TempoMap::BEATS_PER_BAR);
-        let spacing = |units| f64::from(f32::from(unit(units).to_pixels(self.rem)));
+    fn ruler_ticks(&mut self, bounds: Bounds<Pixels>, axis: &TimeAxis, grid: Grid) {
+        let rem = self.rem;
+        let spacing = |units| f64::from(f32::from(unit(units).to_pixels(rem)));
         let tick_step = axis.grid_step(grid.beats(), spacing(8.));
-        let bar_step = axis.grid_step(bar, spacing(40.));
-        let label_beats = axis.grid_step(1., spacing(36.)) == 1.;
-        for beat in axis
+        for (beat, length) in axis
             .grid_ticks(tick_step)
-            .filter(|beat| beat % bar != 0.)
-            .chain(axis.grid_ticks(axis.grid_step(bar, spacing(8.))))
+            .filter_map(|beat| {
+                let at = position(axis, beat);
+                (!starts_bar(at)).then_some((beat, if at.offset() == 0 { 4. } else { 2. }))
+            })
+            .chain(axis.bar_ticks(spacing(8.)).map(|beat| (beat, 8.)))
         {
             let x = bounds.left() + px(axis.x(beat));
-            let length = unit(if beat % bar == 0. {
-                8.
-            } else if beat.fract() == 0. {
-                4.
-            } else {
-                2.
-            })
-            .to_pixels(self.rem);
+            let length = unit(length).to_pixels(rem);
             self.rect(
                 point(x, bounds.bottom() - length),
                 size(self.pixel, length),
                 self.colors.secondary,
             );
         }
-        for beat in axis.grid_ticks(if label_beats { 1. } else { bar_step }) {
-            let within_bar = beat % bar;
-            let bar_number = (beat / bar) as u64 + 1;
-            let (label, text_size) = if within_bar == 0. {
-                (bar_number.to_string(), RULER_TEXT_SIZE)
-            } else {
-                (
-                    format!("{bar_number}.{}", within_bar as u64 + 1),
-                    CAPTION_SIZE,
-                )
-            };
-            let origin = point(
-                bounds.left() + px(axis.x(beat)) + unit(4.).to_pixels(self.rem),
+        let origin = |beat| {
+            point(
+                bounds.left() + px(axis.x(beat)) + unit(4.).to_pixels(rem),
                 bounds.top(),
-            );
-            self.paint_label(label, origin, bounds.size.height, text_size);
+            )
+        };
+        for beat in axis.bar_ticks(spacing(40.)) {
+            let label = position(axis, beat).bar().to_string();
+            self.paint_label(label, origin(beat), bounds.size.height, RULER_TEXT_SIZE);
+        }
+        let label_width = spacing(36.);
+        for beat in axis.beat_ticks(label_width) {
+            let at = position(axis, beat);
+            if starts_bar(at) {
+                continue;
+            }
+            let pulses = (beat * MIDI_PPQ as f64).round() as u64;
+            let length = axis.map().meter_at(pulses).beat_pulses() as f64 / MIDI_PPQ as f64;
+            // Beat numbers appear only where a whole beat has room for one.
+            if f64::from(axis.x(beat + length) - axis.x(beat)) < label_width {
+                continue;
+            }
+            let label = format!("{}.{}", at.bar(), at.beat());
+            self.paint_label(label, origin(beat), bounds.size.height, CAPTION_SIZE);
         }
     }
 
@@ -647,6 +654,7 @@ mod tests {
     use super::{
         Plot, gain_amplitude, peak_columns, scaled_peaks, velocity_height, velocity_level,
     };
+    use crate::timeline::{AxisScale, TimeAxis};
     use foil_project::session::{ClipId, Command, Material, Session};
     use gpui_kit::{Bounds, point, px, size};
     use std::sync::Arc;
@@ -683,10 +691,18 @@ mod tests {
     fn piano_uses_song_positions_and_scales_original_velocity_not_volume() {
         let mut session = Session::demo();
         let clip = Arc::clone(session.clip(ClipId::Piano).expect("demo Piano clip"));
+        let beats = clip.beat_range(session.tempo());
+        let axis = TimeAxis::new(
+            beats.start,
+            beats.end - beats.start,
+            716.,
+            session.tempo(),
+            AxisScale::Beats,
+        );
         let plot = Plot::new(
             Bounds::new(point(px(16.), px(40.)), size(px(716.), px(200.))),
             &clip,
-            &clip.beat_range(session.tempo()),
+            &axis,
             true,
             px(16.),
         );

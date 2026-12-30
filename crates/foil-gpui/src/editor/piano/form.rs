@@ -305,8 +305,7 @@ impl FoilApp {
                 .ok_or(EditError::InvalidMidi)
         };
         let completed = match entry.target {
-            Target::Clip(track) => second
-                .checked_mul(BAR)
+            Target::Clip(track) => bars_length(self.session.tempo(), first, second)
                 .filter(|&length| length != 0)
                 .is_some_and(|length| {
                     self.create_midi_clip(

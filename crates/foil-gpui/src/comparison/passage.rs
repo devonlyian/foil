@@ -6,14 +6,13 @@ use foil_project::{
         editing::Selection,
         versions::{Passage, PassageError, PassagePlacement, RestoreSource, SongSnapshot},
     },
-    time::{MIDI_PPQ, TempoMap},
+    time::TempoMap,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 
 use super::{music_copy as copy, versions::DialogKind, *};
 use crate::messages::{Locale, Notice, history as h};
 
-const BAR: u64 = MIDI_PPQ * TempoMap::BEATS_PER_BAR as u64;
 const FIELDS: [(&str, messages::Message); 3] = [
     ("passage-from", copy::FROM_BAR),
     ("passage-through", copy::THROUGH_BAR),
@@ -57,7 +56,7 @@ impl PassageForm {
         let bar = |text: &str| {
             text.parse::<u64>()
                 .ok()
-                .and_then(|bar| bar.checked_sub(1))
+                .filter(|&bar| bar >= 1)
                 .ok_or(copy::INVALID_BAR)
         };
         let first = bar(&from)?;
@@ -66,10 +65,11 @@ impl PassageForm {
         if last < first {
             return Err(copy::REVERSED_BARS.into());
         }
-        let pulse = |bar: u64| {
-            bar.checked_mul(BAR)
-                .ok_or_else(|| h::version_error(PassageError::Position.into()))
-        };
+        let outside = || h::version_error(PassageError::Position.into());
+        // Each version counts bars with its own time signatures.
+        let start = |tempo: &TempoMap, bar| tempo.bar_start(bar).map_err(|_| outside());
+        let source = self.song.tempo();
+        let end = last.checked_add(1).ok_or_else(outside)?;
         let passage = Passage::new(
             session,
             self.source,
@@ -78,8 +78,8 @@ impl PassageForm {
                 .filter(|track| track.picked)
                 .map(|track| track.id)
                 .collect(),
-            pulse(first)?..pulse(last + 1)?,
-            pulse(at)?,
+            start(source, first)?..start(source, end)?,
+            start(session.tempo(), at)?,
         )
         .with_automation(self.automation);
         let placement = passage
@@ -142,17 +142,24 @@ impl FoilApp {
                 picked: selected.contains(&channel.id()),
             })
             .collect();
-        let bar = f64::from(TempoMap::BEATS_PER_BAR);
         let tempo = self.session.tempo();
-        let beats = match selection {
+        let pulse = |time| tempo.pulse_at(time).unwrap_or_default();
+        let pulses = match selection {
             Some(Selection::Range { time, .. }) => Some(time.clone()),
             _ => self.audio_loop(),
         }
-        .map_or(self.transport.beat..self.transport.beat, |time| {
-            tempo.beat_at(time.start)..tempo.beat_at(time.end)
-        });
-        let first = (beats.start / bar).floor() as u64 + 1;
-        let last = ((beats.end / bar).ceil() as u64).max(first);
+        .map_or_else(
+            || {
+                let cursor = tempo.time_at(self.transport.beat).map_or(0, pulse);
+                cursor..cursor
+            },
+            |time| pulse(time.start)..pulse(time.end),
+        );
+        let first = tempo.position(pulses.start).bar();
+        let last = tempo
+            .position(pulses.end.saturating_sub(1))
+            .bar()
+            .max(first);
         let values = [first.to_string(), last.to_string(), String::new()];
         let fields = values.map(|value| {
             cx.new(|cx| {

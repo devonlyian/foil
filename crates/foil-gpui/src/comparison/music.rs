@@ -15,7 +15,7 @@ use foil_project::{
         editing::Selection,
         versions::{BranchId, CheckpointId, MergePlan, RestoreSource, SongSnapshot},
     },
-    time::Time,
+    time::{MIDI_PPQ, TempoMap, Time},
 };
 
 use super::{merge::MergeReview, music_copy as copy, *};
@@ -954,7 +954,39 @@ impl FoilApp {
             _ => return None,
         };
         let side = change.after().or_else(|| change.before())?;
-        Some(mark_label(change, side, self.session.tempo(), cx))
+        Some(mark_label(change, side, self.side_tempo(change, side)?, cx))
+    }
+
+    /// The tempo map of the version that `side` of a compared change belongs to.
+    fn side_tempo(&self, change: &MusicChange, side: &ChangeSide) -> Option<&TempoMap> {
+        let [version, working] = &self.comparison.music.as_ref()?.input.songs;
+        let before = change
+            .before()
+            .is_some_and(|before| std::ptr::eq(before, side));
+        Some(if before { version } else { working }.tempo())
+    }
+
+    /// Where a side of a compared change sits on the working timeline, in quarter notes, and
+    /// how it reads. MIDI keeps its musical position; audio keeps its time.
+    pub(crate) fn comparison_mark(
+        &self,
+        change: &MusicChange,
+        side: &ChangeSide,
+        cx: &App,
+    ) -> Option<(Range<f64>, String)> {
+        let range = side.range.as_ref()?;
+        let beats = match &range.pulses {
+            Some(pulses) => {
+                let beat = |pulse| pulse as f64 / MIDI_PPQ as f64;
+                beat(pulses.start)..beat(pulses.end)
+            }
+            None => {
+                let tempo = self.session.tempo();
+                tempo.beat_at(range.time.start)..tempo.beat_at(range.time.end)
+            }
+        };
+        let label = mark_label(change, side, self.side_tempo(change, side)?, cx);
+        Some((beats, label))
     }
 
     pub(crate) fn music_comparison_rendering(&self) -> bool {
@@ -1169,6 +1201,15 @@ impl FoilApp {
                         }),
                 ),
             );
+        // Both sides play the same elapsed time, whatever bars that is in each.
+        let [(a, _), (b, _)] = review.audible(locale);
+        if a.tempo() != b.tempo() {
+            controls = controls.child(status_label(
+                "audition-alignment",
+                copy::ALIGNED_BY_TIME.text(cx),
+                p.secondary,
+            ));
+        }
         if let Some(issue) = self.comparison_audition_issue() {
             let id = if state.blocked.is_some() {
                 "audition-listen-error"

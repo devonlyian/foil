@@ -7,12 +7,17 @@ use std::{
 use foil_dsp::peaks::{Peak, level_for_frames_per_pixel};
 use foil_project::{
     session::{ClipId, MediaId, editing::ClipAction},
-    time::Time,
+    time::{MeterChange, TempoMap, TempoPoint, TempoRate, Time, Transition},
 };
 
 use super::super::*;
 use super::{COPY, PASTE, clip_target, latest_edit, next_frame, seek_beat};
-use crate::{editor::gutter, theme::unit, timeline::TimeAxis, waveforms::WaveSpan};
+use crate::{
+    editor::gutter,
+    theme::unit,
+    timeline::{AxisScale, TimeAxis},
+    waveforms::WaveSpan,
+};
 
 const SILENCE: Peak = Peak { min: 0., max: 0. };
 const IMPULSES: Peak = Peak {
@@ -125,7 +130,7 @@ fn assert_waveform(w: &Window, app: &FoilApp, id: ClipId, surface: Surface, expe
     let (visible, pixels) = match surface {
         Surface::Arrange => {
             assert!(w.find(clip_target(id)).visible());
-            let axis = TimeAxis::new(vp.first, vp.span, l.timeline);
+            let axis = TimeAxis::new(vp.first, vp.span, l.timeline, app.session.tempo(), vp.scale);
             let visible = beats.start.max(vp.first)..beats.end.min(vp.first + vp.span);
             let units = axis.x(visible.end) - axis.x(visible.start);
             (
@@ -150,7 +155,14 @@ fn assert_waveform(w: &Window, app: &FoilApp, id: ClipId, surface: Surface, expe
             / (beats.end - beats.start)
             / pixels.max(1.),
     );
-    let span = WaveSpan::new(clip, &beats, visible, pixels).unwrap();
+    let axis = TimeAxis::new(
+        visible.start,
+        visible.end - visible.start,
+        1.,
+        app.session.tempo(),
+        vp.scale,
+    );
+    let span = WaveSpan::new(clip, &axis, visible, pixels).unwrap();
     let waves = app.waveforms.as_ref().unwrap();
     assert_eq!(
         waves.status(&span),
@@ -173,6 +185,58 @@ fn assert_waveform(w: &Window, app: &FoilApp, id: ClipId, surface: Surface, expe
         }
     }
     level
+}
+
+#[gpui_kit::test]
+async fn tempo_map_waveform_columns_follow_the_song_time_under_them(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = impulse_wav(dir.path(), 48_000, 192_000, 24_000, 144_000);
+    let (h, view, _) = open_manual(cx).await;
+    import_at_start(cx, h, &view, source).await;
+    cx.update(|cx| {
+        let clip = &view.read(cx).session.clips()[0];
+        let point = |pulse, bpm| {
+            TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), Transition::Hold)
+        };
+        // One second at 120 BPM is two quarters; three seconds at 60 are three more.
+        let map = TempoMap::new(
+            vec![point(0, 120.), point(1_920, 60.)],
+            vec![MeterChange::new(1, 4, 4).unwrap()],
+        )
+        .unwrap();
+        let columns = |scale, visible: Range<f64>, count| {
+            let axis = TimeAxis::new(
+                visible.start,
+                visible.end - visible.start,
+                500.,
+                &map,
+                scale,
+            );
+            let span = WaveSpan::new(clip, &axis, visible, 500.).unwrap();
+            (0..count)
+                .map(|column| span.column_frames(column, count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            columns(AxisScale::Beats, 0.0..5.0, 5),
+            [
+                0..24_000,
+                24_000..48_000,
+                48_000..96_000,
+                96_000..144_000,
+                144_000..192_000
+            ]
+        );
+        assert_eq!(
+            columns(AxisScale::Time, 0.0..5.0, 4),
+            [0..48_000, 48_000..96_000, 96_000..144_000, 144_000..192_000]
+        );
+        // A scrolled surface across the change keeps the same source positions.
+        assert_eq!(
+            columns(AxisScale::Beats, 1.0..3.0, 2),
+            [24_000..48_000, 48_000..96_000]
+        );
+    });
 }
 
 #[gpui_kit::test]

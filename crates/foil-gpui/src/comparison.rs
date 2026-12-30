@@ -14,12 +14,13 @@ use crate::{
     layout::{Layout, Side},
     messages::{self, comparison as m},
     theme::{BODY_SIZE, KOREAN, MONO, Palette, palette, unit},
-    timeline::TimeAxis,
+    timeline::{AxisScale, TimeAxis},
 };
 
 use foil_project::{
     review::{PROPOSAL_BRANCH, Preview, REQUEST, ReviewState, Row, Status},
     session::{Automation, ChangeId, Command, RANGE},
+    time::TempoMap,
 };
 
 mod audition;
@@ -183,6 +184,7 @@ impl FoilApp {
                                     review,
                                     [vocal.current_db, piano.current_db],
                                     self.transport.beat,
+                                    self.session.tempo(),
                                     p,
                                     cx,
                                 ))
@@ -686,10 +688,12 @@ fn plot(
     review: ReviewState,
     resume: [f32; 2],
     beat: f64,
+    tempo: &TempoMap,
     p: Palette,
     cx: &App,
 ) -> impl IntoElement {
-    let axis = TimeAxis::new(PLOT_FIRST_BEAT, PLOT_SPAN, 1.);
+    let axis = TimeAxis::new(PLOT_FIRST_BEAT, PLOT_SPAN, 1., tempo, AxisScale::Beats);
+    let tempo = tempo.clone();
     let time_label = |start, label| {
         div()
             .absolute()
@@ -727,7 +731,7 @@ fn plot(
                     canvas(
                         |_, _, _| {},
                         move |bounds, _, window, _| {
-                            paint_plot(bounds, review.rows, resume, beat, p, window);
+                            paint_plot(bounds, review.rows, resume, beat, &tempo, p, window);
                         },
                     )
                     .flex_1()
@@ -833,7 +837,7 @@ impl Stroke {
     }
 }
 
-fn plot_points(axis: TimeAxis, curve: Automation, resume: f32) -> [Point<f32>; 6] {
+fn plot_points(axis: &TimeAxis, curve: Automation, resume: f32) -> [Point<f32>; 6] {
     let start = axis.x(curve.start);
     let end = axis.x(curve.end);
     let base_y = plot_y(resume);
@@ -853,12 +857,13 @@ fn paint_plot(
     rows: [Row; 2],
     resume: [f32; 2],
     beat: f64,
+    tempo: &TempoMap,
     p: Palette,
     window: &mut Window,
 ) {
     let zoom = window.rem_size() / 16.;
     let width = bounds.size.width / zoom;
-    let axis = TimeAxis::new(PLOT_FIRST_BEAT, PLOT_SPAN, width);
+    let axis = TimeAxis::new(PLOT_FIRST_BEAT, PLOT_SPAN, width, tempo, AxisScale::Beats);
     let start = axis.x(RANGE.start);
     let end = axis.x(RANGE.end);
     let origin = bounds.origin;
@@ -883,7 +888,7 @@ fn paint_plot(
             }
             let Some(curve) = row.curve else { continue };
             let style = Stroke::new(row);
-            let points = plot_points(axis, curve, resume);
+            let points = plot_points(&axis, curve, resume);
             for (ix, pair) in points.windows(2).enumerate() {
                 let color = if (1..=3).contains(&ix) {
                     style.color(p)
@@ -979,7 +984,10 @@ fn plot_rect(
 
 #[cfg(test)]
 mod tests {
-    use super::{ChangeId, PLOT_FIRST_BEAT, PLOT_SPAN, TimeAxis, plot_points, plot_y, point};
+    use super::{
+        AxisScale, ChangeId, PLOT_FIRST_BEAT, PLOT_SPAN, TempoMap, TimeAxis, plot_points, plot_y,
+        point,
+    };
     use foil_project::session::Session;
 
     #[test]
@@ -987,9 +995,15 @@ mod tests {
         let mut session = Session::demo();
         session.set_checked(ChangeId::PianoEq, true);
         let rows = session.review(18.).expect("demo review").rows;
-        let axis = TimeAxis::new(PLOT_FIRST_BEAT, PLOT_SPAN, 240.);
+        let axis = TimeAxis::new(
+            PLOT_FIRST_BEAT,
+            PLOT_SPAN,
+            240.,
+            &TempoMap::demo(),
+            AxisScale::Beats,
+        );
         for (row, offset) in rows.into_iter().zip([48., 64.]) {
-            let points = plot_points(axis, row.curve.unwrap(), 0.);
+            let points = plot_points(&axis, row.curve.unwrap(), 0.);
             assert_eq!(
                 points,
                 [
@@ -1010,8 +1024,14 @@ mod tests {
         let curve = session.review(18.).expect("demo review").rows[0]
             .curve
             .unwrap();
-        let axis = TimeAxis::new(PLOT_FIRST_BEAT, PLOT_SPAN, 300.);
-        let points = plot_points(axis, curve, -0.5);
+        let axis = TimeAxis::new(
+            PLOT_FIRST_BEAT,
+            PLOT_SPAN,
+            300.,
+            &TempoMap::demo(),
+            AxisScale::Beats,
+        );
+        let points = plot_points(&axis, curve, -0.5);
         assert_eq!(points[3], point(250., 56.));
         assert_eq!(points[4], point(250., 24.));
         assert_eq!(points[5], point(300., 24.));

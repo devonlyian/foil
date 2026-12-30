@@ -6,7 +6,7 @@ use foil_audio::{
 };
 use foil_project::{
     session::{ChannelId, editing::Selection, midi::MidiRecordMode},
-    time::{TempoMap, Time},
+    time::{MIDI_PPQ, TempoMap, Time},
 };
 use gpui_kit::{
     base::FocusTrapElement as _,
@@ -50,15 +50,7 @@ impl Boundary {
 
     fn set(&mut self, time: Time, tempo: &TempoMap, window: &mut Window, cx: &mut App) {
         let beat = tempo.beat_at(time);
-        let steps = (beat * 4.).round() as usize;
-        let beats_per_bar = TempoMap::BEATS_PER_BAR as usize;
-        let steps_per_bar = beats_per_bar * 4;
-        let label = transport::bar_position(
-            steps / steps_per_bar + 1,
-            steps / 4 % beats_per_bar + 1,
-            steps % 4 + 1,
-        );
-        self.label = label.into();
+        self.label = transport::loop_position(tempo, beat).into();
         self.exact = time;
         self.detail = transport::subgrid_time(tempo, beat).map(Into::into);
         self.input.update(cx, |input, cx| {
@@ -71,25 +63,7 @@ impl Boundary {
         if text == self.label {
             return Ok(self.exact);
         }
-        let mut parts = text.trim().split('.');
-        let mut number = || parts.next()?.parse::<u64>().ok();
-        let bar = number().filter(|&n| n > 0).ok_or(m::INVALID_POSITION)?;
-        let beat = number()
-            .filter(|&n| (1..=u64::from(TempoMap::BEATS_PER_BAR)).contains(&n))
-            .ok_or(m::INVALID_POSITION)?;
-        let subdivision = number()
-            .filter(|&n| (1..=4).contains(&n))
-            .ok_or(m::INVALID_POSITION)?;
-        if parts.next().is_some() {
-            return Err(m::INVALID_POSITION);
-        }
-        let steps = (bar - 1)
-            .checked_mul(u64::from(TempoMap::BEATS_PER_BAR) * 4)
-            .and_then(|steps| steps.checked_add((beat - 1) * 4 + subdivision - 1))
-            .ok_or(m::INVALID_POSITION)?;
-        tempo
-            .time_at(steps as f64 / 4.)
-            .map_err(|_| m::INVALID_POSITION)
+        parse_position(&text, tempo).ok_or(m::INVALID_POSITION)
     }
 
     fn field(&self, id: &'static str, label: &'static str, cx: &App) -> Div {
@@ -105,6 +79,23 @@ impl Boundary {
             .child(text_input(&self.input, cx).id(id).aria_label(label))
             .when_some(exact, |field, exact| field.child(exact.clone()))
     }
+}
+
+/// Reads `bar.beat.subdivision`, where a subdivision is a quarter of the meter's beat.
+fn parse_position(text: &str, tempo: &TempoMap) -> Option<Time> {
+    let mut parts = text.trim().split('.');
+    let mut number = || parts.next()?.parse::<u64>().ok();
+    let bar = number()?;
+    let beat = u8::try_from(number()?).ok()?;
+    let subdivision = number().filter(|n| (1..=4).contains(n))?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let meter = tempo.meter_at(tempo.bar_start(bar).ok()?);
+    // The longest beat is 3840 pulses, so the offset always fits.
+    let offset = (subdivision - 1) * meter.beat_pulses() / 4;
+    let pulse = tempo.pulse_for(bar, beat, offset as u16).ok()?;
+    tempo.time_at_pulse(pulse).ok()
 }
 
 struct Boundaries([Boundary; 2]);
@@ -382,7 +373,6 @@ impl FoilApp {
     ) {
         let tempo = self.session.tempo();
         let beat = self.transport.beat;
-        let meter = f64::from(TempoMap::BEATS_PER_BAR);
         let selection = self.edit_time_range();
         let Some(draft) = &mut self.recording.draft else {
             return;
@@ -394,14 +384,7 @@ impl FoilApp {
         };
         *active = enabled;
         if enabled && fields.0[0].label.is_empty() {
-            let fallback = || {
-                Some(
-                    tempo.time_at(beat).ok()?
-                        ..tempo
-                            .time_at(beat + meter * if punch { 1. } else { 4. })
-                            .ok()?,
-                )
-            };
+            let fallback = || default_range(tempo, beat, if punch { 1 } else { 4 });
             let range = if punch {
                 selection.or_else(|| {
                     draft
@@ -1346,6 +1329,14 @@ impl FoilApp {
     }
 }
 
+/// A range from `beat` that is as long as the `bars` bars starting with its own.
+fn default_range(tempo: &TempoMap, beat: f64, bars: u64) -> Option<Range<Time>> {
+    let start = tempo.time_at(beat).ok()?;
+    let bar = tempo.position(tempo.pulse_at(start).ok()?).bar();
+    let length = tempo.bar_start(bar.checked_add(bars)?).ok()? - tempo.bar_start(bar).ok()?;
+    Some(start..tempo.time_at(beat + length as f64 / MIDI_PPQ as f64).ok()?)
+}
+
 fn reveal_focused_section(draft: &SetupDraft) -> impl IntoElement {
     let sections = draft.sections.clone();
     let scroll = draft.scroll.clone();
@@ -1490,5 +1481,70 @@ fn set_route(
         }
         draft.error = None;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use foil_project::time::{MeterChange, TempoPoint, TempoRate, Transition};
+
+    use super::{TempoMap, default_range, parse_position, transport};
+
+    /// 120 BPM with 4/4, 3/4 from bar 3 and 6/8 from bar 5.
+    fn mixed_meters() -> TempoMap {
+        let meter =
+            |bar, numerator, denominator| MeterChange::new(bar, numerator, denominator).unwrap();
+        TempoMap::new(
+            vec![TempoPoint::new(
+                0,
+                TempoRate::from_bpm(120.).unwrap(),
+                Transition::Hold,
+            )],
+            vec![meter(1, 4, 4), meter(3, 3, 4), meter(5, 6, 8)],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn tempo_map_recording_positions_follow_each_meter() {
+        let tempo = mixed_meters();
+        for (text, pulse) in [
+            ("2.4.1", 6_720),
+            ("3.1.1", 7_680),
+            ("4.1.1", 10_560),
+            ("5.2.1", 13_920),
+            ("5.6.4", 16_200),
+            ("6.1.1", 16_320),
+        ] {
+            let time = tempo.time_at_pulse(pulse).unwrap();
+            assert_eq!(parse_position(text, &tempo), Some(time), "{text}");
+            assert_eq!(
+                parse_position(
+                    &transport::loop_position(&tempo, tempo.beat_at(time)),
+                    &tempo
+                ),
+                Some(time),
+                "{text}"
+            );
+        }
+        for text in [
+            "0.1.1", "3.4.1", "5.7.1", "5.1.5", "5.1.0", "5.1", "5.1.1.1",
+        ] {
+            assert_eq!(parse_position(text, &tempo), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn tempo_map_default_recording_range_spans_bars_across_meter_changes() {
+        let tempo = mixed_meters();
+        // Bars 2 to 5 hold 4 + 3 + 3 + 3 quarter notes.
+        assert_eq!(
+            default_range(&tempo, 4., 4),
+            Some(tempo.time_at(4.).unwrap()..tempo.time_at(17.).unwrap())
+        );
+        assert_eq!(
+            default_range(&tempo, 14., 1),
+            Some(tempo.time_at(14.).unwrap()..tempo.time_at(17.).unwrap())
+        );
     }
 }

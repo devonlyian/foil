@@ -7,6 +7,7 @@ use super::{
     },
     *,
 };
+use crate::time::{TempoMap, TempoPoint, TempoRate, Transition};
 
 mod mix;
 
@@ -665,6 +666,35 @@ fn proposal_revocation_and_mute_block_approval_even_when_a_candidate_exists() {
         Err(EditError::ProposalPermission)
     );
     assert!(session.approvals().is_empty());
+}
+
+#[test]
+fn tempo_map_proposal_cannot_flatten_tempo_changes_or_a_fractional_tempo() {
+    let point =
+        |pulse, bpm| TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), Transition::Hold);
+    for points in [
+        vec![point(0, 120.), point(3_840, 90.)],
+        vec![point(0, 92.5)],
+    ] {
+        let mut session = Session::empty();
+        session.tempo = TempoMap::new(points, session.tempo.meters().to_vec()).unwrap();
+        let scope = EditScope::new(
+            request(&session, 0..1_920),
+            [ProposalOperation::CreateInstrument],
+        )
+        .with_empty_tempo(92);
+        assert_eq!(
+            propose(
+                &session,
+                &scope,
+                vec![MidiOp::SetTempo(92), instrument("Verse")],
+            )
+            .unwrap_err(),
+            EditError::ProposalPermission
+        );
+        // Without a tempo change the instrument itself is still allowed.
+        assert!(propose(&session, &scope, vec![instrument("Verse")]).is_ok());
+    }
 }
 
 #[test]

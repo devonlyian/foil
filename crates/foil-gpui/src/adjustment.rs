@@ -1731,8 +1731,11 @@ impl FoilApp {
     pub(crate) fn tempo_field(&self, cx: &mut Context<Self>) -> AnyElement {
         use crate::{layout::FOOTER_TEMPO_WIDTH, theme::VALUE_SIZE};
 
-        let bpm = self.session.tempo().bpm();
-        let display = format!("{bpm}.00");
+        let tempo = self.session.tempo();
+        // The label names the value an edit replaces; the field shows the cursor's tempo.
+        let bpm = tempo.bpm();
+        let current = tempo.bpm_at(self.cursor_time());
+        let display = transport::tempo_value(current);
         let colors = palette(cx);
         let width = unit(FOOTER_TEMPO_WIDTH);
         let tempo_value = |text: String, foreground| {
@@ -1749,7 +1752,7 @@ impl FoilApp {
                 .test_support()
                 .role(Role::Label)
                 .aria_label(transport::TEMPO.text(cx))
-                .aria_value(format!("{bpm} BPM"))
+                .aria_value(format!("{current} BPM"))
                 .w(width)
                 .text_center()
                 .font(crate::theme::numeric_font())

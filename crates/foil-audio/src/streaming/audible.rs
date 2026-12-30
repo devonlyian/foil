@@ -57,10 +57,14 @@ pub(crate) fn audible_spans(
             if first == end {
                 continue;
             }
-            // The incoming clip starts at this one's end, so it sorts later.
+            // Clips are ordered by start and the incoming one starts at this one's end, so
+            // clips under this one are skipped without walking them for every crossfade.
+            let later = &track.clips[ix + 1..];
+            let from = later.partition_point(|clip| clip.range_ticks.start < boundary);
             let peer = ix
                 + 1
-                + track.clips[ix + 1..]
+                + from
+                + later[from..]
                     .iter()
                     .position(|clip| clip.id == right)
                     .expect("a validated crossfade has its incoming clip");
@@ -221,6 +225,27 @@ mod tests {
         assert_eq!(
             spans(false, vec![clip(1, 1, 0..50), clip(2, 0, 10..30)]),
             [(0..50, vec![0])]
+        );
+    }
+
+    #[test]
+    fn tempo_map_review_a_crossfade_finds_its_peer_past_covered_and_tied_clips() {
+        let mut left = clip(1, 1, 0..100);
+        left.fades.crossfade = Some((4, [10, 10]));
+        let clips = vec![
+            left,
+            clip(2, 0, 10..40),
+            clip(3, 0, 100..105),
+            clip(4, 1, 100..200),
+        ];
+        assert_eq!(
+            spans(false, clips),
+            [
+                (0..90, vec![0]),
+                (90..100, vec![0]),
+                (100..110, vec![3]),
+                (110..200, vec![3]),
+            ]
         );
     }
 

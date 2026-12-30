@@ -270,9 +270,13 @@ impl RecordingRegistration {
         self.directory().join(BASE)
     }
 
+    /// The base is checked again: it may have changed since this run was claimed, while
+    /// [`Self::summary`] maps MIDI with the tempo map verified then.
     pub fn read_base(&self) -> Result<ProjectFile, RecordingStorageError> {
         self.validate_directory()?;
-        read_base(self.directory())
+        let file = read_base(self.directory())?;
+        validate_base(file.clone(), self.directory(), &self.layout)?;
+        Ok(file)
     }
 
     /// Call only after the applied recovery snapshot is durable. This never deletes audio.

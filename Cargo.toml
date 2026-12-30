@@ -23,6 +23,9 @@ foil-dsp = { path = "crates/foil-dsp" }
 foil-audio = { path = "crates/foil-audio" }
 foil-ai = { path = "crates/foil-ai" }
 foil-registry = { path = "crates/foil-registry" }
+foil-extensions = { path = "crates/foil-extensions" }
+foil-extension-host = { path = "crates/foil-extension-host" }
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std"] }
 
 # UI — gpui-kit pins and re-exports its matching GPUI; do not add `gpui` separately.
 gpui-kit = "1.1.0"
@@ -65,6 +68,9 @@ hyper-util = { version = "0.1.22", features = ["tokio"] }
 http-body-util = "0.1.5"
 
 # Storage & security
+cap-std = "=4.0.3"
+cap-fs-ext = "=4.0.3"
+notify = "=9.0.1"
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
 dirs = "7.0.0"
 keyring = "4.2.0"

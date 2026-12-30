@@ -25,6 +25,9 @@ crate-type = ["cdylib"]
 workspace = true
 
 [dependencies]
+foil-extensions.workspace = true
+foil-extension-host.workspace = true
+tokio-util.workspace = true
 foil-project.workspace = true
 foil-dsp.workspace = true
 foil-audio.workspace = true
@@ -44,6 +47,7 @@ tempfile.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 foil-ai = { workspace = true, features = ["test-support"] }
 foil-audio = { workspace = true, features = ["test-support"] }

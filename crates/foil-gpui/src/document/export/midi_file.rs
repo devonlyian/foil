@@ -361,6 +361,7 @@ impl FoilApp {
                 .chain(self.recording_archive(cx))
                 .collect(),
         };
+        let stepped = data.has_tempo_curves();
         let id = self.begin(Busy::ExportingMidi(MidiExportStage::Checking));
         self.document.awaiting_user = true;
         self.document.export.outcome = None;
@@ -409,14 +410,19 @@ impl FoilApp {
                         if !app.midi_export_step(id, MidiExportStage::Checking, true, cx) {
                             return None;
                         }
+                        let mut detail = format!(
+                            "{}\n{}",
+                            midi::REPLACE_DETAIL.text(cx),
+                            display_path(&target.path)
+                        );
+                        if stepped {
+                            detail.push('\n');
+                            detail.push_str(midi::CURVES_STEPPED.text(cx));
+                        }
                         Some(window.prompt(
                             PromptLevel::Warning,
                             &midi::replace_title(Locale::get(cx), &target.path),
-                            Some(&format!(
-                                "{}\n{}",
-                                midi::REPLACE_DETAIL.text(cx),
-                                display_path(&target.path)
-                            )),
+                            Some(&detail),
                             &[
                                 PromptButton::new(midi::REPLACE.text(cx)),
                                 PromptButton::cancel(m::CANCEL.text(cx)),
@@ -457,9 +463,9 @@ impl FoilApp {
                         return;
                     }
                     match cx.background_spawn(async move { staged.publish() }).await {
-                        Ok(()) => {
-                            Outcome::Finished(notice!(midi::exported, captured_path = path => ref))
-                        }
+                        Ok(()) => Outcome::Finished(Notice::formatted(move |locale| {
+                            midi::exported(locale, &path, stepped)
+                        })),
                         Err(error) => Outcome::Failed(error.notice(path)),
                     }
                 }

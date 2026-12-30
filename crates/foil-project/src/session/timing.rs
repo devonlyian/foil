@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use super::{
-    Base, Edit, EditError, RecordingRebases, Session,
+    Base, ChannelId, ClipId, Edit, EditError, RecordingRebases, Session,
+    midi::{MidiEdit, MidiOp, smf::Conductor},
     versions::{self, SongSnapshot},
 };
 use crate::time::TempoMap;
@@ -20,6 +21,7 @@ pub enum TimingAction {
     Tempo,
     Meter,
     Markers,
+    Import,
 }
 
 #[derive(Clone, Debug)]
@@ -27,6 +29,7 @@ pub struct TimingEdit {
     base: Base,
     after: SongSnapshot,
     action: TimingAction,
+    added: Box<[(ChannelId, ClipId)]>,
 }
 
 #[derive(Clone, Debug)]
@@ -34,9 +37,14 @@ pub struct TimingDelta {
     before: SongSnapshot,
     after: SongSnapshot,
     action: TimingAction,
+    added: Box<[(ChannelId, ClipId)]>,
 }
 
 impl TimingDelta {
+    pub fn added(&self) -> &[(ChannelId, ClipId)] {
+        &self.added
+    }
+
     pub fn tempo(&self) -> (&TempoMap, &TempoMap) {
         (self.before.tempo(), self.after.tempo())
     }
@@ -76,11 +84,7 @@ impl TimingEdit {
                 } else {
                     TimingAction::Meter
                 };
-                draft.markers.validate(&map)?;
-                let delta = draft.prepare_tempo(&map)?;
-                if !delta.is_empty() {
-                    draft.write_midi(&delta, true);
-                }
+                draft.retime(&map)?;
                 action
             }
             TimingChange::Markers(markers) => {
@@ -93,11 +97,60 @@ impl TimingEdit {
             base,
             after: draft.song_snapshot(),
             action,
+            added: Box::default(),
+        })
+    }
+
+    /// Conductor positions belong to the song. Only the clips carry the drop offset.
+    pub fn import_midi(
+        session: &Session,
+        conductor: &Conductor,
+        tracks: Vec<MidiOp>,
+    ) -> Result<Self, EditError> {
+        if session.is_demo() {
+            return Err(EditError::Unavailable);
+        }
+        if !tracks
+            .iter()
+            .all(|op| matches!(op, MidiOp::AddTrack{clips,..} if clips.len()==1))
+        {
+            return Err(EditError::InvalidMidi);
+        }
+        let base = Base::read(session);
+        let mut draft = base.song.open();
+        draft.markers = conductor.markers().clone();
+        draft.retime(conductor.tempo())?;
+        let added = if tracks.is_empty() {
+            Box::default()
+        } else {
+            let delta = draft.preview_midi(&MidiEdit::new(&draft, tracks))?;
+            let added = delta
+                .after()
+                .iter()
+                .map(|clip| (clip.channel(), clip.id()))
+                .collect();
+            draft.write_midi(&delta, true);
+            added
+        };
+        Ok(Self {
+            base,
+            after: draft.song_snapshot(),
+            action: TimingAction::Import,
+            added,
         })
     }
 }
 
 impl Session {
+    fn retime(&mut self, map: &TempoMap) -> Result<(), EditError> {
+        self.markers.validate(map)?;
+        if self.tempo() != map {
+            let delta = self.prepare_tempo(map)?;
+            self.write_midi(&delta, true);
+        }
+        Ok(())
+    }
+
     pub fn has_empty_timing(&self) -> bool {
         self.clips.is_empty()
             && self.takes.is_empty()
@@ -123,10 +176,16 @@ impl Session {
             before: edit.base.song,
             after: edit.after,
             action: edit.action,
+            added: edit.added,
         });
         self.push_edit(match edit.action {
             TimingAction::Markers => Edit::Markers(delta),
-            TimingAction::Tempo | TimingAction::Meter => Edit::Tempo(delta),
+            TimingAction::Import
+                if delta.added.is_empty() && delta.before.tempo() == delta.after.tempo() =>
+            {
+                Edit::Markers(delta)
+            }
+            TimingAction::Tempo | TimingAction::Meter | TimingAction::Import => Edit::Tempo(delta),
         })
     }
 }

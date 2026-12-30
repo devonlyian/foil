@@ -9,9 +9,6 @@ catalog! { "midi_file":
     pub const IMPORT_TITLE = "Import MIDI", "MIDI 가져오기";
     pub const CHECKING = "Reading MIDI…", "MIDI 읽는 중…";
     pub const MIXED_DROP = "Drop audio and MIDI files separately.", "오디오와 MIDI 파일을 따로 놓아 주세요.";
-    pub const TEMPO_LIMIT =
-        "The file’s first tempo is outside the project’s supported range.",
-        "파일의 첫 템포가 프로젝트에서 지원하는 범위를 벗어납니다.";
     pub const FILENAME = "MIDI file", "MIDI 파일";
     pub const IMPORT_FAILED = "Couldn’t import MIDI.", "MIDI를 가져올 수 없습니다.";
     pub const EXPORT_FAILED = "Couldn’t export MIDI.", "MIDI를 내보낼 수 없습니다.";
@@ -33,30 +30,35 @@ catalog! { "midi_file":
     pub const NOT_MIDI =
         "The destination is not an existing MIDI file. Choose another name.",
         "저장 위치에 MIDI 파일이 아닌 항목이 있습니다. 다른 이름을 선택하세요.";
-    pub const RELATIVE_ONLY =
-        "Foil keeps relative beat positions, not tempo or meter changes.",
-        "Foil은 상대 박 위치만 유지하며 템포와 박자 변화는 가져오지 않습니다.";
-    pub const TARGET_ADOPT_TEMPO =
-        "New instrument tracks at {bar}.{beat}.{pulse} · Set project tempo to {bpm} BPM · 4/4",
-        "{bar}.{beat}.{pulse}에 새 악기 트랙 추가 · 프로젝트 템포 {bpm} BPM으로 설정 · 4/4";
-    pub const TARGET_KEEP_TEMPO =
-        "New instrument tracks at {bar}.{beat}.{pulse} · Keep {bpm} BPM and 4/4",
-        "{bar}.{beat}.{pulse}에 새 악기 트랙 추가 · {bpm} BPM 및 4/4 유지";
+    pub const USE_TIMING = "Use file timing", "파일 템포·박자 사용";
+    pub const TARGET_FILE_TIMING =
+        "New instrument tracks at {bar}.{beat}.{pulse} · Use file timing: {bpm} BPM, {numerator}/{denominator}",
+        "{bar}.{beat}.{pulse}에 새 악기 트랙 추가 · 파일 템포·박자 사용: {bpm} BPM, {numerator}/{denominator}";
+    pub const TARGET_SONG_TIMING =
+        "New instrument tracks at {bar}.{beat}.{pulse} · Keep song timing: {bpm} BPM, {numerator}/{denominator}",
+        "{bar}.{beat}.{pulse}에 새 악기 트랙 추가 · 곡 템포·박자 유지: {bpm} BPM, {numerator}/{denominator}";
+    pub const TIMING_ONLY =
+        "No tracks to add · Use file timing: {bpm} BPM, {numerator}/{denominator}",
+        "추가할 트랙 없음 · 파일 템포·박자 사용: {bpm} BPM, {numerator}/{denominator}";
+    pub const TIMING_UNSELECTED =
+        "No tracks to add. Select “Use file timing” to import.",
+        "추가할 트랙이 없습니다. 가져오려면 ‘파일 템포·박자 사용’을 선택하세요.";
+    pub const TIMING_COUNTS =
+        "Tempo changes: {tempo_count} · Time signature changes: {meter_count} · Markers: {marker_count}",
+        "템포 변화 {tempo_count}개 · 박자 변화 {meter_count}개 · 마커 {marker_count}개";
+    pub const REPLACE_TIMING =
+        "Replaces all song tempo, time signatures and markers. Tracks affected: {tracks}.",
+        "곡의 템포·박자·마커를 모두 교체합니다. 영향을 받는 트랙 {tracks}개.";
+    pub const REPLACE_AND_IMPORT = "Replace timing and import", "교체하고 가져오기";
+    pub const TIMING_UNSUPPORTED =
+        "File timing can’t be used: {reason}",
+        "파일 템포·박자를 사용할 수 없습니다: {reason}";
     pub const TRACK_LIMIT =
         "This import would use {required} tracks; Foil supports {limit}. Remove tracks or import fewer files.",
         "가져오면 트랙이 {required}개가 됩니다. Foil은 최대 {limit}개를 지원합니다. 트랙을 삭제하거나 가져올 파일을 줄여 주세요.";
     pub const COUNTS =
         "Tracks: {track_count} · Notes: {note_count} · CCs: {cc_count}",
         "트랙 {track_count}개 · 노트 {note_count}개 · CC {cc_count}개";
-    pub const FIRST_TEMPO = "First tempo: {bpm} BPM (rounded)", "첫 템포: {bpm} BPM(반올림)";
-    pub const NO_TEMPO = "No tempo specified", "템포 지정 없음";
-    pub const FIRST_METER =
-        "First meter: {numerator}/{denominator}",
-        "첫 박자: {numerator}/{denominator}";
-    pub const FIRST_METER_POWER =
-        "First meter: {numerator}/2^{exponent}",
-        "첫 박자: {numerator}/2^{exponent}";
-    pub const NO_METER = "No meter specified", "박자 지정 없음";
     pub const SKIPPED_EVENTS =
         "Skipped · Metadata: {ignored_meta} · Program changes: {ignored_program} · Pitch bends: {ignored_pitch_bend} · SysEx: {ignored_sysex} · Other: {ignored_other}",
         "제외됨 · 메타데이터 {ignored_meta} · 프로그램 변경 {ignored_program} · 피치 벤드 {ignored_pitch_bend} · SysEx {ignored_sysex} · 기타 {ignored_other}";
@@ -86,11 +88,35 @@ catalog! { "midi_file":
         "An event is too far from the previous event for a Standard MIDI File.",
         "이벤트 간격이 너무 길어 표준 MIDI 파일로 표현할 수 없습니다.";
     pub const UNSUPPORTED_TIMING =
-        "MIDI cannot represent this song’s timing without changes.",
-        "이 곡의 템포와 박자를 MIDI에 그대로 저장할 수 없습니다.";
+        "MIDI can’t hold this song’s tempo curves or markers. Shorten long curves or move markers apart.",
+        "이 곡의 템포 곡선이나 마커를 MIDI에 담을 수 없습니다. 긴 곡선을 줄이거나 마커 간격을 넓히세요.";
     pub const UNREPRESENTABLE_TEMPO =
         "The tempo cannot be represented.",
         "템포를 표현할 수 없습니다.";
+    pub const CONFLICTING_TEMPO =
+        "Different tempos share the same position.",
+        "같은 위치에 서로 다른 템포가 있습니다.";
+    pub const CONFLICTING_METER =
+        "Different time signatures share the same position.",
+        "같은 위치에 서로 다른 박자가 있습니다.";
+    pub const CONFLICTING_MARKER =
+        "Different markers share the same position.",
+        "같은 위치에 서로 다른 마커가 있습니다.";
+    pub const METER_POSITION =
+        "A time signature changes in the middle of a bar.",
+        "마디 중간에서 박자가 바뀝니다.";
+    pub const UNSUPPORTED_METER =
+        "The file uses an unsupported time signature.",
+        "지원하지 않는 박자가 있습니다.";
+    pub const MARKER_NAME =
+        "A marker name is empty, too long or not valid text.",
+        "비어 있거나 너무 길거나 올바른 텍스트가 아닌 마커 이름이 있습니다.";
+    pub const TIMING_LIMIT =
+        "The file has too many tempo changes, time signatures or markers.",
+        "파일의 템포 변화, 박자 또는 마커가 너무 많습니다.";
+    pub const CURVES_STEPPED =
+        "Tempo curves become steps in MIDI",
+        "MIDI에서는 템포 곡선이 계단식으로 변환됩니다";
     pub const NOTE_ORDER =
         "Overlapping notes end out of order on {track}, MIDI channel {channel}, pitch {pitch}, pulse {pulse}. Shorten or move one note.",
         "{track} 트랙의 MIDI 채널 {channel}, 음높이 {pitch}, 펄스 {pulse}에서 겹치는 노트의 종료 순서가 뒤바뀝니다. 노트를 줄이거나 옮겨 주세요.";
@@ -100,17 +126,61 @@ catalog! { "midi_file":
 
 pub fn target(
     locale: Locale,
-    bar: u64,
-    beat: u64,
-    pulse: u64,
-    bpm: u16,
-    adopts_tempo: bool,
+    adds_tracks: bool,
+    file_timing: bool,
+    map: &foil_project::time::TempoMap,
+    at: u64,
 ) -> String {
-    if adopts_tempo {
-        sentence!(locale, TARGET_ADOPT_TEMPO, bar, beat, pulse, bpm)
-    } else {
-        sentence!(locale, TARGET_KEEP_TEMPO, bar, beat, pulse, bpm)
+    let position = map.position(at);
+    let (bar, beat, pulse) = (position.bar(), position.beat(), position.offset());
+    let meter = map.meters()[0];
+    let (numerator, denominator) = (meter.numerator(), meter.denominator());
+    let bpm = map.initial_rate().bpm();
+    let rounded = format!("{bpm:.3}");
+    let bpm = rounded.trim_end_matches('0').trim_end_matches('.');
+    match (adds_tracks, file_timing) {
+        (true, true) => sentence!(
+            locale,
+            TARGET_FILE_TIMING,
+            bar,
+            beat,
+            pulse,
+            bpm,
+            numerator,
+            denominator
+        ),
+        (true, false) => sentence!(
+            locale,
+            TARGET_SONG_TIMING,
+            bar,
+            beat,
+            pulse,
+            bpm,
+            numerator,
+            denominator
+        ),
+        (false, true) => sentence!(locale, TIMING_ONLY, bpm, numerator, denominator),
+        (false, false) => TIMING_UNSELECTED.in_locale(locale).into(),
     }
+}
+
+pub fn timing_counts(
+    locale: Locale,
+    tempo_count: usize,
+    meter_count: usize,
+    marker_count: usize,
+) -> String {
+    sentence!(
+        locale,
+        TIMING_COUNTS,
+        tempo_count,
+        meter_count,
+        marker_count
+    )
+}
+
+pub fn replace_timing(locale: Locale, tracks: usize) -> String {
+    sentence!(locale, REPLACE_TIMING, tracks)
 }
 
 pub fn track_limit(locale: Locale, required: usize, limit: usize) -> String {
@@ -125,24 +195,6 @@ pub fn counts(locale: Locale, summary: &MidiImportSummary) -> String {
         ..
     } = summary;
     sentence!(locale, COUNTS, track_count, note_count, cc_count)
-}
-
-pub fn file_tempo(locale: Locale, bpm: Option<u32>) -> String {
-    match bpm {
-        Some(bpm) => sentence!(locale, FIRST_TEMPO, bpm),
-        None => NO_TEMPO.in_locale(locale).into(),
-    }
-}
-
-pub fn file_meter(locale: Locale, meter: Option<(u8, u8)>) -> String {
-    match meter {
-        Some((numerator, exponent)) if exponent < 32 => {
-            let denominator = 1u32 << exponent;
-            sentence!(locale, FIRST_METER, numerator, denominator)
-        }
-        Some((numerator, exponent)) => sentence!(locale, FIRST_METER_POWER, numerator, exponent),
-        None => NO_METER.in_locale(locale).into(),
-    }
 }
 
 pub fn ignored(locale: Locale, summary: &MidiImportSummary) -> Option<String> {
@@ -185,7 +237,39 @@ pub fn file_error(
     error: &MidiFileError,
 ) -> String {
     let path = display_path(path);
-    let detail = match error {
+    if let Some(detail) = error_detail(error) {
+        return format!(
+            "{} {}\n{path}",
+            action.in_locale(locale),
+            detail.in_locale(locale)
+        );
+    }
+    match error {
+        MidiFileError::NoteOrder {
+            track,
+            channel,
+            pitch,
+            pulse,
+            ..
+        } => {
+            let cause = sentence!(locale, NOTE_ORDER, track, channel, pitch, pulse);
+            format!("{} {cause}\n{path}", action.in_locale(locale))
+        }
+        _ => format!("{}\n{path}\n{error}", action.in_locale(locale)),
+    }
+}
+
+/// Why a readable file's tempo, meters and markers can't replace the song's.
+pub fn timing_error(locale: Locale, error: &MidiFileError) -> String {
+    let reason = error_detail(error).map_or_else(
+        || error.to_string(),
+        |detail| detail.in_locale(locale).into(),
+    );
+    sentence!(locale, TIMING_UNSUPPORTED, reason)
+}
+
+fn error_detail(error: &MidiFileError) -> Option<Message> {
+    Some(match error {
         MidiFileError::Extension => WRONG_EXTENSION,
         MidiFileError::TooLarge => TOO_LARGE,
         MidiFileError::Format => UNSUPPORTED_FORMAT,
@@ -196,26 +280,15 @@ pub fn file_error(
         MidiFileError::Delta => DELTA_TOO_LONG,
         MidiFileError::Tempo => UNREPRESENTABLE_TEMPO,
         MidiFileError::Timing => UNSUPPORTED_TIMING,
-        MidiFileError::NoteOrder {
-            track,
-            channel,
-            pitch,
-            pulse,
-            ..
-        } => {
-            let cause = sentence!(locale, NOTE_ORDER, track, channel, pitch, pulse);
-            return format!("{} {cause}\n{path}", action.in_locale(locale));
-        }
-        MidiFileError::Io(error) => {
-            return format!("{}\n{path}\n{error}", action.in_locale(locale));
-        }
-        _ => return format!("{}\n{path}\n{error}", action.in_locale(locale)),
-    };
-    format!(
-        "{} {}\n{path}",
-        action.in_locale(locale),
-        detail.in_locale(locale)
-    )
+        MidiFileError::ConflictingTempo => CONFLICTING_TEMPO,
+        MidiFileError::ConflictingTimeSignature => CONFLICTING_METER,
+        MidiFileError::ConflictingMarker => CONFLICTING_MARKER,
+        MidiFileError::TimeSignaturePosition => METER_POSITION,
+        MidiFileError::UnsupportedTimeSignature => UNSUPPORTED_METER,
+        MidiFileError::MarkerName => MARKER_NAME,
+        MidiFileError::TimingLimit => TIMING_LIMIT,
+        _ => return None,
+    })
 }
 
 pub fn replace_title(locale: Locale, path: &std::path::Path) -> String {
@@ -223,7 +296,12 @@ pub fn replace_title(locale: Locale, path: &std::path::Path) -> String {
     sentence!(locale, REPLACE_TITLE, name)
 }
 
-pub fn exported(locale: Locale, path: &std::path::Path) -> String {
+pub fn exported(locale: Locale, path: &std::path::Path, stepped: bool) -> String {
     let name = super::import::file_name(path);
-    sentence!(locale, EXPORTED, name)
+    let exported = sentence!(locale, EXPORTED, name);
+    if stepped {
+        format!("{exported} · {}", CURVES_STEPPED.in_locale(locale))
+    } else {
+        exported
+    }
 }

@@ -27,6 +27,7 @@ mod export;
 mod missing;
 mod print;
 mod recovery;
+mod tempo;
 
 pub(crate) use export::ExportRecords;
 use export::ExportState;
@@ -55,6 +56,7 @@ actions!(
 );
 
 pub(crate) fn bind_keys(cx: &mut App) {
+    tempo::bind_keys(cx);
     let (new, open, save, save_as, export) = if cfg!(target_os = "macos") {
         ("cmd-n", "cmd-o", "cmd-s", "cmd-shift-s", "cmd-e")
     } else {
@@ -84,6 +86,7 @@ pub(crate) struct DocumentState {
     missing: Option<MissingDialog>,
     export: ExportState,
     pub(crate) print: PrintState,
+    pub(crate) tempo: tempo::TempoAnalysis,
     trap: FocusHandle,
     pub(crate) autosave: Option<Task<()>>,
     autosave_failed: bool,
@@ -107,6 +110,7 @@ impl DocumentState {
             missing: None,
             export: ExportState::default(),
             print: PrintState::default(),
+            tempo: tempo::TempoAnalysis::default(),
             trap: cx.focus_handle(),
             autosave: None,
             autosave_failed: false,
@@ -125,7 +129,7 @@ impl DocumentState {
     }
 
     pub(crate) fn modal(&self) -> bool {
-        self.missing.is_some() || self.export.modal() || self.print.modal()
+        self.missing.is_some() || self.export.modal() || self.print.modal() || self.tempo.modal()
     }
 
     pub(crate) fn cancel_collection(&mut self) {
@@ -138,6 +142,7 @@ impl DocumentState {
         self.missing = None;
         self.export = ExportState::default();
         self.print = PrintState::default();
+        self.tempo = tempo::TempoAnalysis::default();
         self.autosave = None;
         self.autosave_failed = false;
     }
@@ -227,6 +232,7 @@ impl FoilApp {
     /// `allows_document`, for the print dialog itself.
     fn allows_behind_print(&self) -> bool {
         !self.session.is_demo()
+            && !self.document.tempo.modal()
             && !self.time.globals.busy()
             && !self.version_dialog_open()
             && !self.parameter_picker_open()

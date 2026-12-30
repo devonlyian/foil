@@ -11,6 +11,8 @@ use super::{
 };
 use crate::tests::responsive::select_menu_item;
 
+mod performance;
+
 #[gpui_kit::test]
 async fn tempo_map_marker_edit_and_undo_leave_the_playing_arrangement_installed(
     cx: &mut TestAppContext,

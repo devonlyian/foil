@@ -582,6 +582,54 @@ impl FoilApp {
         let readout = selected
             .and_then(|key| shown.describe(key, cx))
             .map(|(value, position)| SharedString::from(format!("{value} · {position}")));
+        // A bar-line drag reads out its target instead, against the song before the drag.
+        let fit = self
+            .time
+            .globals
+            .drag
+            .as_ref()
+            .and_then(|drag| drag.bar_fit_preview(lane, self.session.tempo()));
+        let fit_readout =
+            fit.map(|fit| {
+                let tempo = match fit.bpm {
+                    Some(bpm) => format!("{} {}", tempo_value(bpm), g::BPM.text(cx)),
+                    None => g::INVALID_BAR_TIME.text(cx).to_string(),
+                };
+                let value = SharedString::from(format!(
+                    "{} {} · {:.3} s · {tempo}",
+                    g::BAR.text(cx),
+                    fit.bar,
+                    fit.to.seconds(),
+                ));
+                let warning = self
+                    .bar_fit_reference_moves()
+                    .then(|| g::REFERENCE_FIXED.text(cx));
+                let label = match warning {
+                    Some(warning) => format!("{value} · {warning}"),
+                    None => value.to_string(),
+                };
+                row()
+                    .id("global-bar-fit")
+                    .test_support()
+                    .absolute()
+                    .top_0()
+                    .right_1()
+                    .max_w_full()
+                    .gap_2()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(p.panel)
+                    .font(numeric_font())
+                    .text_size(CAPTION_SIZE)
+                    .text_color(p.text)
+                    .role(Role::Label)
+                    .aria_label(label)
+                    .child(div().min_w_0().truncate().child(value))
+                    .children(warning.map(|warning| {
+                        div().min_w_0().truncate().text_color(p.warn).child(warning)
+                    }))
+            });
+        let readout = readout.filter(|_| fit_readout.is_none());
         // The point under the last right click; the keyboard menu uses the selection instead.
         let hit = window
             .use_keyed_state(("global-menu-hit", lane.index()), cx, |_, _| {
@@ -664,6 +712,9 @@ impl FoilApp {
                     cx.stop_propagation();
                 }),
             )
+            .on_modifiers_changed(cx.listener(|app, event: &ModifiersChangedEvent, _, cx| {
+                app.global_modifiers(event.modifiers, cx);
+            }))
             .child(backdrop.absolute().inset_0())
             .child(
                 div()
@@ -694,6 +745,7 @@ impl FoilApp {
                     .aria_label(value.clone())
                     .child(value)
             }))
+            .children(fit_readout)
             .context_menu(move |menu, window, cx| {
                 let Some(app) = view.upgrade() else {
                     return menu;
@@ -1064,6 +1116,9 @@ impl FoilApp {
                 }
                 menu = menu
                     .separator()
+                    .item(command(g::FIT_BAR.text(cx), view, |app, window, cx| {
+                        app.open_bar_fit(window, cx);
+                    }))
                     .item(command(g::TEMPO_RANGE.text(cx), view, |app, window, cx| {
                         if app.global_allowed(cx) {
                             app.open_global_form(GlobalDialog::Range, window, cx);

@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
+use foil_audio::TempoOperation;
 use foil_project::{
     session::{
-        ChannelId, ClipId, Command, EditError,
+        ChannelId, Clip, ClipId, Command, EditError, Material,
         editing::{ClipClipboard, ClipEdit, Edge, Operation, Selection},
         print::PrintEdit,
+        timing::AudioTempo,
     },
     time::{TICKS_PER_SECOND, Time},
 };
@@ -172,9 +174,23 @@ actions!(
         BounceSelection,
         MuteParts,
         EditFileTempo,
-        EditClipSpeed
+        EditClipSpeed,
+        DetectTempo,
+        ExtractTempo,
+        FitBarToTime,
+        FitClipToTime,
+        DefineFileTempo
     ]
 );
+
+#[derive(Clone, Copy)]
+pub(crate) enum TempoCommand {
+    Detect,
+    Extract,
+    FitBar,
+    FitClip,
+    DefineFile,
+}
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = foil_clip, no_json)]
@@ -235,6 +251,11 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("backspace", DeleteClips, Some(TIMELINE)),
         KeyBinding::new("delete", DeleteClips, Some(TIMELINE)),
         KeyBinding::new("alt-x", SplitClips, Some(TIMELINE)),
+        KeyBinding::new("alt-shift-d", DetectTempo, Some(TIMELINE)),
+        KeyBinding::new("alt-shift-x", ExtractTempo, Some(TIMELINE)),
+        KeyBinding::new("alt-shift-b", FitBarToTime, Some(TIMELINE)),
+        KeyBinding::new("alt-shift-f", FitClipToTime, Some(TIMELINE)),
+        KeyBinding::new("alt-shift-t", DefineFileTempo, Some(TIMELINE)),
         KeyBinding::new("alt-left", NudgeEarlier, Some(TIMELINE)),
         KeyBinding::new("alt-right", NudgeLater, Some(TIMELINE)),
         KeyBinding::new("alt-up", MoveUpTrack, Some(TIMELINE)),
@@ -379,6 +400,21 @@ impl FoilApp {
         .on_action(cx.listener(|app, _: &MuteParts, w, cx| app.toggle_parts(w, cx)))
         .on_action(cx.listener(|app, _: &EditFileTempo, w, cx| app.open_file_tempo(w, cx)))
         .on_action(cx.listener(|app, _: &EditClipSpeed, w, cx| app.open_clip_speed(w, cx)))
+        .on_action(cx.listener(|app, _: &DetectTempo, w, cx| {
+            app.run_tempo_command(TempoCommand::Detect, w, cx)
+        }))
+        .on_action(cx.listener(|app, _: &ExtractTempo, w, cx| {
+            app.run_tempo_command(TempoCommand::Extract, w, cx)
+        }))
+        .on_action(cx.listener(|app, _: &FitBarToTime, w, cx| {
+            app.run_tempo_command(TempoCommand::FitBar, w, cx)
+        }))
+        .on_action(cx.listener(|app, _: &FitClipToTime, w, cx| {
+            app.run_tempo_command(TempoCommand::FitClip, w, cx)
+        }))
+        .on_action(cx.listener(|app, _: &DefineFileTempo, w, cx| {
+            app.run_tempo_command(TempoCommand::DefineFile, w, cx)
+        }))
         .on_action(cx.listener(|app, _: &BounceTracks, w, cx| {
             if app.clip_actions_allowed(w, cx) && !app.automation_focused(w, cx) {
                 app.open_print(PrintRequest::Bounce, app.selected, None, w, cx);
@@ -393,6 +429,62 @@ impl FoilApp {
 
     fn clip_actions_allowed(&self, w: &Window, cx: &App) -> bool {
         self.clip_input_allowed(w, cx) && !self.time.gesturing()
+    }
+
+    /// The only subject of tempo analysis: one selected WAV clip whose file is online.
+    pub(crate) fn tempo_analysis_target(&self) -> Option<&Clip> {
+        let Selection::Clips(ids) = self.editable_selection()? else {
+            return None;
+        };
+        self.timing_clip().filter(|clip| {
+            ids.as_slice() == [clip.id()] && self.tempo_command_fits(TempoCommand::Detect, clip)
+        })
+    }
+
+    /// Whether `command` can act on this WAV clip once it is the selected one.
+    fn tempo_command_fits(&self, command: TempoCommand, clip: &Clip) -> bool {
+        match command {
+            TempoCommand::Detect | TempoCommand::Extract => {
+                matches!(clip.material(), Material::Wav(media)
+                    if self.session.media(*media).is_some_and(|media| !media.is_offline()))
+            }
+            // A file tempo only changes the length of a clip that stretches to the song.
+            TempoCommand::DefineFile => self
+                .session
+                .channel(clip.channel())
+                .is_some_and(|track| track.tempo_mode() == AudioTempo::Stretch),
+            TempoCommand::FitBar | TempoCommand::FitClip => true,
+        }
+    }
+
+    fn tempo_command_available(&self, command: TempoCommand) -> bool {
+        !self.session.is_demo()
+            && match command {
+                TempoCommand::Detect | TempoCommand::Extract => {
+                    self.tempo_analysis_target().is_some()
+                }
+                TempoCommand::FitClip | TempoCommand::DefineFile => self
+                    .timing_clip()
+                    .is_some_and(|clip| self.tempo_command_fits(command, clip)),
+                TempoCommand::FitBar => true,
+            }
+    }
+
+    fn run_tempo_command(&mut self, command: TempoCommand, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.clip_actions_allowed(w, cx) || self.automation_focused(w, cx) {
+            cx.propagate();
+            return;
+        }
+        if !self.tempo_command_available(command) {
+            return;
+        }
+        match command {
+            TempoCommand::Detect => self.show_tempo_analysis(TempoOperation::Detect, w, cx),
+            TempoCommand::Extract => self.show_tempo_analysis(TempoOperation::Extract, w, cx),
+            TempoCommand::FitBar => self.open_bar_fit(w, cx),
+            TempoCommand::FitClip => self.open_clip_fit(false, None, w, cx),
+            TempoCommand::DefineFile => self.open_clip_fit(true, None, w, cx),
+        }
     }
 
     fn edit_view(&mut self, intent: ViewIntent, w: &mut Window, cx: &mut Context<Self>) {

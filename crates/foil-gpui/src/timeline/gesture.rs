@@ -2,15 +2,18 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::{
-    clip_edit::{RangeEnds, Tool},
-    messages::{Locale, Message, Notice},
+    clip_edit::{
+        RangeEnds, Tool,
+        audio_timing::{FitRefusal, FitValue, file_impact, fit_text, prepare_fit},
+    },
+    messages::{Locale, Message, Notice, audio_timing as timing_copy, sentence},
 };
 use foil_project::{
     session::{
         Command, EditError,
         editing::{ClipEdit, ClipPreview, Edge, EditBasis, Operation, Selection},
         midi::MidiEdit,
-        timing::{AudioTempo, FileTiming},
+        timing::{AudioTempo, FileTiming, TimingEdit},
     },
     time::TempoMap,
 };
@@ -183,6 +186,15 @@ enum Kind {
         from: Time,
     },
     Split(Vec<ClipId>),
+    /// Alt on a WAV edge: the other edge stays and the clip is stretched to the pointer.
+    Fit {
+        clip: ClipId,
+        edge: Edge,
+        from: Time,
+        fixed: Time,
+        /// The drawn length sets the file's tempo instead of the clip's speed.
+        define_file: bool,
+    },
     Paint,
     Erase {
         clips: BTreeSet<ClipId>,
@@ -199,6 +211,12 @@ impl Kind {
             Self::Move(_) => m::MOVE_CLIPS,
             Self::Trim { .. } => m::TRIM_CLIP,
             Self::Split(_) => m::SPLIT_CLIPS,
+            Self::Fit {
+                define_file: false, ..
+            } => timing_copy::FIT_CLIP,
+            Self::Fit {
+                define_file: true, ..
+            } => timing_copy::DEFINE_TEMPO,
             Self::Paint => m::PAINT_CLIP,
             Self::Erase { .. } => crate::messages::clip_edit::ERASER,
         }
@@ -217,6 +235,10 @@ enum Caption {
     Unchanged,
     Invalid(EditError),
     Blocked(Message),
+    Fit {
+        range: Range<Time>,
+        value: FitValue,
+    },
     Destination {
         track: ChannelId,
         rows: usize,
@@ -229,6 +251,8 @@ struct Candidate {
     target: Result<Target, EditError>,
     snapped: bool,
     edit: Option<(ClipEdit, ClipPreview)>,
+    /// The dragged range and the checked timing edit of a fit.
+    fit: Option<(Range<Time>, TimingEdit)>,
     caption: Caption,
     version: u64,
     invalid: bool,
@@ -365,7 +389,9 @@ impl Gesture {
                 };
                 Ok(Target::Move { at, track })
             }
-            Kind::Trim { from, .. } => Ok(Target::At(offset(*from, false)?)),
+            Kind::Trim { from, .. } | Kind::Fit { from, .. } => {
+                Ok(Target::At(offset(*from, false)?))
+            }
             Kind::Split(_) => Ok(Target::At(time(beat, shift)?)),
             Kind::Paint if row == self.row => {
                 let view = self.geometry.viewport;
@@ -463,6 +489,7 @@ impl Gesture {
             }),
             _ => None,
         };
+        let mut fit = None;
         let (edit, caption, invalid) = match (operation, &target) {
             (Some(operation), _) => {
                 let request = app.clip_request(operation);
@@ -537,6 +564,40 @@ impl Gesture {
                 (None, Caption::Blocked(m::PAINT_SAME_TRACK), true)
             }
             (None, Err(_)) => (None, Caption::Unchanged, true),
+            (None, Ok(Target::At(at))) => {
+                let Kind::Fit {
+                    clip,
+                    edge,
+                    fixed,
+                    define_file,
+                    ..
+                } = self.kind
+                else {
+                    unreachable!("trims and splits have an operation")
+                };
+                let range = match edge {
+                    Edge::Start => *at..fixed,
+                    Edge::End => fixed..*at,
+                };
+                if range.is_empty() {
+                    (None, Caption::Invalid(EditError::ClipBounds), true)
+                } else {
+                    match prepare_fit(&app.session, clip, range.clone(), define_file) {
+                        Ok(prepared) => {
+                            fit = Some((range, prepared.edit));
+                            let caption = Caption::Fit {
+                                range: prepared.range,
+                                value: prepared.value,
+                            };
+                            (None, caption, false)
+                        }
+                        Err(FitRefusal::NeedsStretch) => {
+                            (None, Caption::Blocked(timing_copy::NEEDS_STRETCH), true)
+                        }
+                        Err(FitRefusal::Edit(error)) => (None, Caption::Invalid(error), true),
+                    }
+                }
+            }
             _ => unreachable!("the drag target must match its operation"),
         };
         self.version += 1;
@@ -544,6 +605,7 @@ impl Gesture {
             target,
             snapped,
             edit,
+            fit,
             caption,
             version: self.version,
             invalid,
@@ -731,7 +793,11 @@ impl FoilApp {
                     Kind::Split(clips)
                 }
                 (Tool::Pointer, Some(id)) => {
-                    let Some(time) = self.time.clip(id).and_then(|clip| clip.time_range()) else {
+                    let Some(pressed) = self.time.clip(id) else {
+                        return;
+                    };
+                    let wav = matches!(pressed.material(), Material::Wav(_));
+                    let Some(time) = pressed.time_range() else {
                         return;
                     };
                     if let Some(edge) = geometry.edge_at(&time, tempo, event.position.x) {
@@ -740,10 +806,24 @@ impl FoilApp {
                         } else {
                             time.end
                         };
-                        Kind::Trim {
-                            clip: id,
-                            edge,
-                            from,
+                        if event.modifiers.alt && wav {
+                            Kind::Fit {
+                                clip: id,
+                                edge,
+                                from,
+                                fixed: if edge == Edge::Start {
+                                    time.end
+                                } else {
+                                    time.start
+                                },
+                                define_file: event.modifiers.secondary(cx),
+                            }
+                        } else {
+                            Kind::Trim {
+                                clip: id,
+                                edge,
+                                from,
+                            }
                         }
                     } else {
                         let ids = match &edit.selection {
@@ -908,7 +988,20 @@ impl FoilApp {
             return;
         }
         if let Some(candidate) = gesture.candidate.take() {
-            if let Some((edit, preview)) = candidate.edit {
+            if let Some((range, edit)) = candidate.fit {
+                if let Kind::Fit {
+                    clip,
+                    define_file: true,
+                    ..
+                } = gesture.kind
+                {
+                    // A file tempo reaches every use of the file, so it is confirmed first.
+                    self.select_clip(clip, window, cx);
+                    self.open_clip_fit(true, Some(range), window, cx);
+                } else {
+                    self.execute(Command::Timing(Box::new(edit)), window, cx);
+                }
+            } else if let Some((edit, preview)) = candidate.edit {
                 if !preview.is_empty() {
                     let painted = gesture.painted.get();
                     let already_shown = candidate.version == painted
@@ -1296,6 +1389,15 @@ impl FoilApp {
                 );
             }
         }
+        if let Some((range, _)) = candidate.and_then(|c| c.fit.as_ref())
+            && self.time.gesture.as_ref().is_some_and(|g| g.track == id)
+            && let Some(outline) = highlight(
+                axis,
+                &(tempo.beat_at(range.start)..tempo.beat_at(range.end)),
+            )
+        {
+            layers.push(outline.border_1().border_color(p.text));
+        }
         if let Some((_, preview)) = candidate
             .and_then(|c| c.edit.as_ref())
             .filter(|(_, p)| !p.is_empty())
@@ -1360,6 +1462,25 @@ impl FoilApp {
                 m::preview_invalid(locale, action, error, candidate.snapped)
             }
             (Caption::Unchanged, _) => m::preview_unchanged(locale, action, candidate.snapped),
+            (Caption::Fit { range, value }, _) => {
+                let mut result = fit_text(locale, self.session.tempo(), range, *value);
+                if let (FitValue::FileTempo(_), Some(Material::Wav(media))) = (
+                    value,
+                    gesture
+                        .clip
+                        .and_then(|id| self.session.clip(id))
+                        .map(|clip| clip.material()),
+                ) {
+                    result.push_str(" · ");
+                    result.push_str(&file_impact(&self.session, *media, locale));
+                }
+                sentence!(
+                    locale,
+                    timing_copy::FIT_PREVIEW,
+                    action = action,
+                    result = result
+                )
+            }
             (
                 Caption::Destination {
                     track,

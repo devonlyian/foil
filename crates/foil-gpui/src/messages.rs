@@ -19,12 +19,14 @@ pub(crate) mod mixer;
 pub(crate) mod output;
 pub(crate) mod overlaps;
 mod pack;
+pub(crate) mod performance;
 pub(crate) mod preferences;
 pub(crate) mod print;
 pub(crate) mod project;
 pub(crate) mod recording;
 pub(crate) mod reference;
 pub(crate) mod takes;
+pub(crate) mod tempo_analysis;
 pub(crate) mod timeline;
 pub(crate) mod transport;
 
@@ -405,12 +407,14 @@ pub(crate) fn translatable() -> impl Iterator<Item = Message> {
         mixer::CATALOG,
         output::CATALOG,
         overlaps::CATALOG,
+        performance::CATALOG,
         preferences::CATALOG,
         print::CATALOG,
         project::CATALOG,
         recording::CATALOG,
         reference::CATALOG,
         takes::CATALOG,
+        tempo_analysis::CATALOG,
         timeline::CATALOG,
         transport::CATALOG,
     ]

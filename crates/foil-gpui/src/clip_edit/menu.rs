@@ -14,7 +14,10 @@ use crate::{
     app_assets::StudioIcon,
     arrange::{button, chrome_group, column, row, toolbar_button, toolbar_icon_button},
     layout::{Layout, TOOLBAR_GRID_MIN_WIDTH, TOOLBAR_SNAP_BUTTON_WIDTH},
-    messages::{Locale, audio_timing as at, globals as g, overlaps as o, transport::FOLLOW},
+    messages::{
+        Locale, Message, audio_timing as at, globals as g, overlaps as o, performance as perf,
+        transport::FOLLOW,
+    },
     theme::{BODY_SIZE, CAPTION_SIZE, Palette, palette, unit},
     timeline::Viewport,
 };
@@ -78,6 +81,14 @@ impl FoilApp {
                 let trim = app.trim_target().is_some();
                 let parts = app.selected_parts();
                 let wav = app.timing_clip().is_some();
+                let [fit_bar, detect, extract, fit_clip, define] = [
+                    TempoCommand::FitBar,
+                    TempoCommand::Detect,
+                    TempoCommand::Extract,
+                    TempoCommand::FitClip,
+                    TempoCommand::DefineFile,
+                ]
+                .map(|command| app.tempo_command_available(command));
                 let overlapping = app.overlapping_clips();
                 let layered = app.audio_layers();
                 let view = menu_view.clone();
@@ -146,12 +157,6 @@ impl FoilApp {
                     print::BOUNCE_SELECTION.text(cx),
                     Box::new(BounceSelection),
                     matches!(selection, Some(Selection::Clips(_))),
-                )
-                .menu_with_enable(at::FILE_TEMPO_MENU.text(cx), Box::new(EditFileTempo), wav)
-                .menu_with_enable(
-                    at::SPEED_MENU.text(cx),
-                    Box::new(EditClipSpeed),
-                    wav,
                 );
                 let menu = overlap_menu(menu, overlapping, view, w, cx).separator();
                 let menu = if compact_menu {
@@ -162,6 +167,22 @@ impl FoilApp {
                     move_trim(menu, cx)
                 };
                 let menu = menu
+                    .separator()
+                    .menu_with_enable(at::FILE_TEMPO_MENU.text(cx), Box::new(EditFileTempo), wav)
+                    .menu_with_enable(at::SPEED_MENU.text(cx), Box::new(EditClipSpeed), wav)
+                    .menu_with_enable(perf::FIT_BAR_MENU.text(cx), Box::new(FitBarToTime), fit_bar)
+                    .menu_with_enable(perf::DETECT_MENU.text(cx), Box::new(DetectTempo), detect)
+                    .menu_with_enable(perf::EXTRACT_MENU.text(cx), Box::new(ExtractTempo), extract)
+                    .menu_with_enable(
+                        perf::FIT_CLIP_MENU.text(cx),
+                        Box::new(FitClipToTime),
+                        fit_clip,
+                    )
+                    .menu_with_enable(
+                        perf::DEFINE_TEMPO_MENU.text(cx),
+                        Box::new(DefineFileTempo),
+                        define,
+                    )
                     .separator()
                     .menu_with_check(
                         m::SNAP.text(cx),
@@ -370,6 +391,80 @@ impl FoilApp {
             );
         }
         controls
+    }
+
+    /// Tempo commands of a lane's context menu. The WAV ones act on the clip in front at
+    /// `beat`, or on the selected clip when the menu was opened from the keyboard.
+    pub(crate) fn lane_tempo_menu(
+        &self,
+        mut menu: PopupMenu,
+        view: &WeakEntity<Self>,
+        track: ChannelId,
+        beat: Option<f64>,
+        cx: &App,
+    ) -> PopupMenu {
+        let clip = match beat {
+            Some(beat) => self.session.tempo().time_at(beat).ok().and_then(|at| {
+                self.session
+                    .clips()
+                    .iter()
+                    .filter(|clip| {
+                        clip.channel() == track
+                            && clip.time_range().is_some_and(|range| range.contains(&at))
+                    })
+                    .max_by_key(|clip| {
+                        (
+                            clip.layer(),
+                            clip.time_range().map(|range| range.start),
+                            clip.id(),
+                        )
+                    })
+                    .map(AsRef::as_ref)
+            }),
+            None => self.timing_clip().filter(|clip| clip.channel() == track),
+        }
+        .filter(|clip| matches!(clip.material(), Material::Wav(_)));
+        let item = |label: Message, command, target: Option<ClipId>, enabled: bool| {
+            let view = view.clone();
+            PopupMenuItem::new(label.text(cx))
+                .disabled(!enabled || self.session.is_demo())
+                .on_click(move |_, window, cx| {
+                    let view = view.clone();
+                    // The menu gives the focus back first.
+                    window.defer(cx, move |window, cx| {
+                        view.update(cx, |app, cx| {
+                            if let Some(id) = target {
+                                if !app.clip_actions_allowed(window, cx) {
+                                    return;
+                                }
+                                app.select_clip(id, window, cx);
+                                app.focus_timeline_clip(id, window, cx);
+                                app.refresh_waveforms(window);
+                                cx.notify();
+                            }
+                            app.run_tempo_command(command, window, cx);
+                        })
+                        .ok();
+                    });
+                })
+        };
+        menu = menu.item(item(perf::FIT_BAR_MENU, TempoCommand::FitBar, None, true));
+        if let Some(clip) = clip {
+            for (label, command) in [
+                (perf::DETECT_MENU, TempoCommand::Detect),
+                (perf::EXTRACT_MENU, TempoCommand::Extract),
+                (perf::FIT_CLIP_MENU, TempoCommand::FitClip),
+                (perf::DEFINE_TEMPO_MENU, TempoCommand::DefineFile),
+            ] {
+                menu = menu.item(item(
+                    label,
+                    command,
+                    Some(clip.id()),
+                    self.tempo_command_fits(command, clip),
+                ));
+            }
+        }
+        menu
     }
 
     /// The selected WAV clip and every clip sharing time with it on its track, front first.

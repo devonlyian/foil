@@ -17,16 +17,25 @@ catalog! { "audio_timing":
     pub(crate) const RECORDED = "Recorded with the song tempo", "녹음 당시 곡 템포";
     pub(crate) const NO_FILE_TEMPO = "No file tempo — only the start follows", "파일 템포가 없어 시작 위치만 따라갑니다";
     pub(crate) const REPLACES_VARIATION = "A constant tempo replaces the file’s tempo changes.", "고정 템포가 파일의 템포 변화 정보를 대체합니다.";
-    pub(crate) const IMPACT = "Affects {clips} clips and {takes} takes on: {tracks}", "영향: 클립 {clips}개, 테이크 {takes}개 · 트랙: {tracks}";
+    pub(crate) const IMPACT = "Clips: {clips} · Takes: {takes} · Tracks: {tracks}", "영향: 클립 {clips}개, 테이크 {takes}개 · 트랙: {tracks}";
     pub(crate) const HIDDEN = "Also used by frozen originals on: {tracks}", "프리즈된 원본에도 쓰입니다: {tracks}";
     pub(crate) const SPEED_IMPACT = "Changes only this clip: {clip}", "이 클립만 바뀝니다: {clip}";
     pub(crate) const FROM_NAME = "{bpm} BPM from the file name", "파일 이름의 {bpm} BPM";
-    pub(crate) const FROM_LENGTH = "{bpm} BPM if {bars} bars", "{bars}마디라면 {bpm} BPM";
+    pub(crate) const FROM_LENGTH = "{bpm} BPM · Estimated bars: {bars}", "{bars}마디라면 {bpm} BPM";
     pub(crate) const HALF = "½×", "½×";
     pub(crate) const DOUBLE = "2×", "2×";
     pub(crate) const CLEAR = "Clear file tempo", "파일 템포 지우기";
     pub(crate) const INVALID_BPM = "Enter 1–65535 BPM with up to three decimals.", "1–65535 BPM을 소수 셋째 자리까지 입력하세요.";
     pub(crate) const INVALID_SPEED = "Enter a factor from 0.125 to 8.", "0.125에서 8 사이의 배율을 입력하세요.";
+    pub(crate) const FIT_CLIP = "Stretch clip", "클립 늘이기";
+    pub(crate) const DEFINE_TEMPO = "Define file tempo", "파일 템포 정의";
+    pub(crate) const START = "Start position", "시작 위치";
+    pub(crate) const END = "End position", "끝 위치";
+    pub(crate) const FIT_SPEED = "{range} · speed ×{speed}", "{range} · 재생 속도 ×{speed}";
+    pub(crate) const FIT_TEMPO = "{range} · file tempo {bpm} BPM", "{range} · 파일 템포 {bpm} BPM";
+    pub(crate) const FIT_PREVIEW = "{action}: {result}", "{action}: {result}";
+    pub(crate) const NEEDS_STRETCH = "Set the track to Timestretch to define the file tempo.", "파일 템포를 정의하려면 트랙을 ‘길이도 맞추기’로 바꾸세요.";
+    pub(crate) const INVALID_RANGE = "Enter bar.beat.subdivision.pulses, with the end after the start.", "마디.박.세분.펄스로 입력하고, 끝은 시작보다 뒤여야 합니다.";
     pub(crate) const APPLY = "Apply", "적용";
     pub(crate) const CANCEL = "Cancel", "취소";
 }

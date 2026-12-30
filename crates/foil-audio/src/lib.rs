@@ -22,6 +22,7 @@ mod reference;
 mod render;
 mod routing;
 mod streaming;
+mod tempo;
 
 use std::{error::Error, ops::Range, sync::Arc};
 
@@ -66,7 +67,9 @@ pub use routing::{
     ChainStatus, EffectFailureKind, EffectSlotState, EffectSlotStatus, ParameterList,
     PluginEditorState,
 };
+pub use tempo::{TempoError, TempoJob, TempoOperation};
 
+pub use foil_dsp::beats::BeatEstimate;
 pub use foil_project::time::TICKS_PER_SECOND;
 pub const MAX_TRACKS: usize = foil_project::session::MAX_SOURCE_TRACKS;
 pub const MAX_BUSES: usize =

@@ -196,6 +196,56 @@ async fn transport_tempo_commits_once_and_undo_redo_preserve_wav_time(cx: &mut T
 }
 
 #[gpui_kit::test]
+async fn tempo_map_tapping_the_caption_drafts_a_tempo_that_applies_once(cx: &mut TestAppContext) {
+    let (h, view) = open(cx).await;
+    let bpm = |cx: &App| view.read(cx).session.tempo().initial_rate().bpm();
+    let edits = |cx: &App| view.read(cx).session.history().past().len();
+    let tap_after = |cx: &mut TestAppContext, millis| {
+        cx.executor().advance_clock(Duration::from_millis(millis));
+        act(cx, h, |w, cx| w.click("tap-tempo", cx));
+        cx.run_until_parked();
+        act(cx, h, |w, _| {
+            w.find("tempo-input").value().unwrap().to_owned()
+        })
+    };
+
+    // One tap measures nothing; the draft never reaches the song by itself.
+    assert_eq!(tap_after(cx, 0), "120.00");
+    assert_eq!(tap_after(cx, 600), "100.00");
+    assert_eq!(tap_after(cx, 600), "100.00");
+    assert_eq!(tap_after(cx, 900), "100.00");
+    // A long pause restarts the measurement and keeps the last draft until the next pair.
+    assert_eq!(tap_after(cx, 2_100), "100.00");
+    assert_eq!(tap_after(cx, 750), "80.00");
+    cx.update(|cx| assert_eq!((bpm(cx), edits(cx)), (120., 0)));
+
+    act(cx, h, |w, cx| w.press("enter", cx));
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("tempo-input").is_none());
+        assert_eq!((bpm(cx), edits(cx)), (80., 1));
+    });
+
+    // The apply button commits a new measurement; Escape drops one.
+    tap_after(cx, 3_000);
+    assert_eq!(tap_after(cx, 500), "120.00");
+    act(cx, h, |w, cx| w.press("escape", cx));
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("tempo-input").is_none());
+        assert_eq!((bpm(cx), edits(cx)), (80., 1));
+    });
+    tap_after(cx, 3_000);
+    assert_eq!(tap_after(cx, 400), "150.00");
+    act(cx, h, |w, cx| w.click("tempo-apply", cx));
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("tempo-input").is_none());
+        assert_eq!((bpm(cx), edits(cx)), (150., 2));
+    });
+}
+
+#[gpui_kit::test]
 async fn adding_a_piano_and_undo_leave_the_playing_transport_running(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (h, view, mut output) = open_manual(cx).await;

@@ -3,7 +3,7 @@ use crate::messages::globals as g;
 use foil_project::{
     session::{
         EditError,
-        timing::{Marker, MarkerBase, MarkerTrack, TimingChange, TimingEdit},
+        timing::{AudioTempo, Marker, MarkerBase, MarkerTrack, TimingChange, TimingEdit},
     },
     time::{MeterChange, TempoPoint, TempoRate, Transition},
 };
@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 pub(crate) mod actions;
 mod form;
-pub(crate) use form::{bpm_text, parse_bpm};
+pub(crate) use form::{bpm_text, parse_bpm, parse_position, position_text};
 mod pointer;
 mod rows;
 use self::{form::Form, pointer::Drag};
@@ -86,6 +86,7 @@ pub(crate) enum GlobalDialog {
     Signature { old: Option<u64>, bar: u64 },
     Marker { old: Option<Uuid>, at: u64 },
     Range,
+    BarFit { bar: u64 },
 }
 impl GlobalDialog {
     pub(crate) fn edit(key: Key, session: &Session) -> Option<Self> {
@@ -166,6 +167,26 @@ impl FoilApp {
         !self.refuse_during_recording(cx)
             && !self.session.is_demo()
             && self.music_pointer_allowed(cx)
+    }
+    /// Whether an audio waveform used as a timing reference moves with the tempo map: the
+    /// selected audio clip's track, or without one any track holding audio.
+    pub(crate) fn bar_fit_reference_moves(&self) -> bool {
+        let moves = |clip: &Arc<Clip>| {
+            self.session
+                .channel(clip.channel())
+                .is_some_and(|track| track.tempo_mode() != AudioTempo::Fixed)
+        };
+        match self
+            .selected_clip()
+            .filter(|clip| clip.placement().is_some())
+        {
+            Some(clip) => moves(clip),
+            None => self
+                .session
+                .clips()
+                .iter()
+                .any(|clip| clip.placement().is_some() && moves(clip)),
+        }
     }
     pub(crate) fn global_error(&mut self, error: EditError, cx: &mut Context<Self>) {
         self.error =

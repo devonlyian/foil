@@ -33,6 +33,13 @@ catalog! { "globals":
     pub(crate) const DENOMINATOR = "Beat unit", "박 단위";
     pub(crate) const MINIMUM = "Minimum", "최소";
     pub(crate) const MAXIMUM = "Maximum", "최대";
+    pub(crate) const FIT_BAR = "Fit bar to time…", "마디를 시간에 맞추기…";
+    pub(crate) const BAR = "Bar", "마디";
+    pub(crate) const TARGET_TIME = "Target time (s)", "목표 시간(초)";
+    pub(crate) const ADD_ANCHOR = "Add a tempo anchor at this bar", "이 마디에 템포 앵커 추가";
+    pub(crate) const REFERENCE_FIXED = "Set the reference track to Don’t follow", "기준 트랙을 고정으로 바꾸세요";
+    pub(crate) const INVALID_BAR = "Choose bar 2 or later.", "2마디 이후를 선택하세요.";
+    pub(crate) const INVALID_BAR_TIME = "Choose a time after the previous tempo point that keeps the tempo in range.", "이전 템포 점보다 뒤이고 템포 범위를 벗어나지 않는 시간을 선택하세요.";
     pub(crate) const APPLY = "Apply", "적용";
     pub(crate) const CANCEL = "Cancel", "취소";
     pub(crate) const INVALID_POSITION = "Choose an available position in the song.", "곡 안의 빈 위치를 선택하세요.";

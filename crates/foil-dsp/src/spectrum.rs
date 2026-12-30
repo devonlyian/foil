@@ -89,7 +89,11 @@ pub(crate) struct PowerSpectrum {
 
 impl PowerSpectrum {
     pub(crate) fn new(rate_hz: u32) -> Self {
-        let len = window_frames(rate_hz);
+        Self::with_len(window_frames(rate_hz))
+    }
+
+    /// A spectrum over windows of `len` frames; `len` is at least 2.
+    pub(crate) fn with_len(len: usize) -> Self {
         let fft = FftPlanner::new().plan_fft_forward(len);
         let window = (0..len)
             .map(|index| {

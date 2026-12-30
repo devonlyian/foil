@@ -4,7 +4,7 @@ use gpui_kit::component::menu::PopupMenuItem;
 use super::*;
 use crate::{
     layout::Dock,
-    messages::{Message, editor},
+    messages::{Message, editor, performance as perf},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,9 +86,32 @@ impl FoilApp {
                 } else {
                     menu.label(editor::CURSOR_INSIDE_WAV.text(cx))
                 };
+                let timing = |label: Message, command| {
+                    let view = view.clone();
+                    let focus = focus.clone();
+                    PopupMenuItem::new(label.text(cx))
+                        .disabled(!app.tempo_command_available(command))
+                        .on_click(move |_, window, cx| {
+                            view.update(cx, |app, cx| {
+                                let current = app
+                                    .audio_edit_target(window, cx)
+                                    .map(|clip| app.audio_edit_snapshot(clip));
+                                if current == Ok(target) {
+                                    focus.focus(window, cx);
+                                    app.run_tempo_command(command, window, cx);
+                                }
+                            })
+                            .ok();
+                        })
+                };
                 menu.item(item(m::TRIM_START, EditIntent::Trim(Edge::Start), inside))
                     .item(item(m::TRIM_END, EditIntent::Trim(Edge::End), inside))
                     .item(item(m::DUPLICATE, EditIntent::Duplicate, true))
+                    .separator()
+                    .item(timing(perf::DETECT_MENU, TempoCommand::Detect))
+                    .item(timing(perf::EXTRACT_MENU, TempoCommand::Extract))
+                    .item(timing(perf::FIT_CLIP_MENU, TempoCommand::FitClip))
+                    .item(timing(perf::DEFINE_TEMPO_MENU, TempoCommand::DefineFile))
                     .separator()
                     .item(item(m::DELETE, EditIntent::Delete, true).danger())
             });

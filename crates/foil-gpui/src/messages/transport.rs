@@ -38,6 +38,8 @@ catalog! { "transport":
         "오디오 트랙 위치를 바꾸려면 먼저 입력 모니터링을 끄세요.";
     pub(crate) const TEMPO = "Tempo (BPM)", "템포(BPM)";
     pub(crate) const TEMPO_CAPTION = "Tempo", "템포";
+    pub(crate) const TAP_TEMPO = "Tap tempo", "탭 템포";
+    pub(crate) const APPLY_TEMPO = "Apply", "적용";
     pub(crate) const INVALID_TEMPO =
         "Enter 1 to 65,535 BPM with up to three decimals.",
         "1~65,535 BPM을 소수 셋째 자리까지 입력하세요.";

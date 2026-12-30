@@ -1,5 +1,6 @@
 use super::*;
 use crate::session::{Command, midi::MidiEdit};
+use crate::time::{MeterChange, TempoMap, TempoPoint, TempoRate, Transition};
 
 fn raw(format: u16, ppq: u16, tracks: &[&[u8]]) -> Vec<u8> {
     let mut bytes = b"MThd\0\0\0\x06".to_vec();
@@ -98,11 +99,11 @@ fn smf_format_one_summarizes_conductor_and_repairs_unpaired_notes() {
     assert_eq!(data.tracks[1].cc, [CcInput::new(5, 11, 10, 100)]);
     let mut session = Session::empty();
     import(&mut session, data, 3840);
-    assert_eq!(session.tempo().bpm(), 92);
+    assert_eq!(session.tempo().initial_rate().bpm(), 92.);
     assert_eq!(session.channels()[0].name(), "Lead");
     assert_eq!(session.clips()[0].pulse_range(), Some(3840..3890));
     session.execute(Command::Undo).unwrap();
-    assert_eq!(session.tempo().bpm(), 120);
+    assert_eq!(session.tempo().initial_rate().bpm(), 120.);
     assert!(session.clips().is_empty());
 }
 
@@ -263,9 +264,34 @@ fn smf_export_round_trip_preserves_events_across_clips_and_effective_velocity() 
     assert_eq!(at_3885, ["off", "off", "cc", "on"]);
     let mut roundtrip = Session::empty();
     import(&mut roundtrip, read_smf(&bytes).unwrap(), 0);
-    assert_eq!(roundtrip.tempo().bpm(), 92);
+    assert_eq!(roundtrip.tempo().initial_rate().bpm(), 92.);
     assert_eq!(absolute_events(&roundtrip), absolute_events(&session));
     assert!(absolute_events(&roundtrip).contains(&MusicalEvent::Note(3855, 30, 8, 60, 127)));
+}
+
+#[test]
+fn tempo_map_export_refuses_changes_it_cannot_write() {
+    let session = multi_clip_session(30);
+    let start = session.tempo().points()[0];
+    let later = TempoPoint::new(3840, TempoRate::from_bpm(60.).unwrap(), Transition::Hold);
+    let common = session.tempo().meters()[0];
+    for (points, meters) in [
+        (vec![start, later], vec![common]),
+        (vec![start], vec![MeterChange::new(1, 3, 4).unwrap()]),
+        (
+            vec![start],
+            vec![common, MeterChange::new(3, 6, 8).unwrap()],
+        ),
+    ] {
+        let mut session = multi_clip_session(30);
+        session.tempo = TempoMap::new(points, meters).unwrap();
+        let mut output = Vec::new();
+        assert!(matches!(
+            write_smf(&session, &mut output),
+            Err(MidiFileError::Timing)
+        ));
+        assert!(output.is_empty());
+    }
 }
 
 #[test]

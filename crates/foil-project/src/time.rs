@@ -113,8 +113,6 @@ impl Hash for TempoMap {
 }
 
 impl TempoMap {
-    pub const BEATS_PER_BAR: u8 = 4;
-
     /// Quarter position, rounded start, BPM and BPM per quarter of each linear piece.
     pub fn linear_segments(&self) -> impl Iterator<Item = (f64, Time, f64, f64)> + '_ {
         self.0
@@ -204,6 +202,77 @@ impl TempoMap {
         })))
     }
 
+    /// Inserts `point`, or with `old` replaces the point at that pulse, which may move it.
+    /// The origin cannot move and no point can replace another.
+    pub fn with_point(&self, old: Option<u64>, point: TempoPoint) -> Result<Self, TimeError> {
+        if old == Some(0) && point.pulse() != 0 {
+            return Err(TimeError::InvalidTempo);
+        }
+        let mut points = self.points().to_vec();
+        if let Some(old) = old {
+            points.remove(self.point_index(old)?);
+        }
+        let Err(index) = points.binary_search_by_key(&point.pulse(), |p| p.pulse()) else {
+            return Err(TimeError::InvalidTempo);
+        };
+        points.insert(index, point);
+        Self::new(points, self.meters().to_vec())
+    }
+
+    /// Removes a point other than the origin. The new last point holds its tempo.
+    pub fn without_point(&self, pulse: u64) -> Result<Self, TimeError> {
+        let index = self.point_index(pulse)?;
+        if index == 0 {
+            return Err(TimeError::InvalidTempo);
+        }
+        let mut points = self.points().to_vec();
+        points.remove(index);
+        if let Some(last) = points.last_mut() {
+            *last = TempoPoint::new(last.pulse(), last.rate(), Transition::Hold);
+        }
+        Self::new(points, self.meters().to_vec())
+    }
+
+    /// Inserts `meter`, or with `old_bar` replaces the change at that bar, which may move it.
+    /// The change at bar 1 cannot move and no change can replace another.
+    pub fn with_meter(&self, old_bar: Option<u64>, meter: MeterChange) -> Result<Self, TimeError> {
+        if old_bar == Some(1) && meter.bar() != 1 {
+            return Err(TimeError::InvalidMeter);
+        }
+        let mut meters = self.meters().to_vec();
+        if let Some(old) = old_bar {
+            meters.remove(self.meter_change_index(old)?);
+        }
+        let Err(index) = meters.binary_search_by_key(&meter.bar(), |m| m.bar()) else {
+            return Err(TimeError::InvalidMeter);
+        };
+        meters.insert(index, meter);
+        Self::new(self.points().to_vec(), meters)
+    }
+
+    /// Removes a meter change other than the one at bar 1.
+    pub fn without_meter(&self, bar: u64) -> Result<Self, TimeError> {
+        let index = self.meter_change_index(bar)?;
+        if index == 0 {
+            return Err(TimeError::InvalidMeter);
+        }
+        let mut meters = self.meters().to_vec();
+        meters.remove(index);
+        Self::new(self.points().to_vec(), meters)
+    }
+
+    fn point_index(&self, pulse: u64) -> Result<usize, TimeError> {
+        self.points()
+            .binary_search_by_key(&pulse, |p| p.pulse())
+            .map_err(|_| TimeError::InvalidTempo)
+    }
+
+    fn meter_change_index(&self, bar: u64) -> Result<usize, TimeError> {
+        self.meters()
+            .binary_search_by_key(&bar, |m| m.bar())
+            .map_err(|_| TimeError::InvalidMeter)
+    }
+
     pub fn points(&self) -> &[TempoPoint] {
         &self.0.points
     }
@@ -215,9 +284,6 @@ impl TempoMap {
     }
     pub fn initial_rate(&self) -> TempoRate {
         self.points()[0].rate()
-    }
-    pub fn bpm(&self) -> u16 {
-        self.initial_rate().bpm().round() as u16
     }
 
     pub fn time_at_pulse(&self, pulse: u64) -> Result<Time, TimeError> {
@@ -435,6 +501,49 @@ mod tests {
                 .nano_bpm(),
             92_307_692_308
         );
+    }
+
+    #[test]
+    fn tempo_map_edits_only_exact_targets_and_keeps_the_origin() {
+        let ramp = Transition::Ramp { bend: 0, end: None };
+        assert_eq!(
+            TempoMap::audio().with_point(Some(0), point(0, 120., ramp)),
+            Err(TimeError::InvalidTempo),
+            "a lone point must hold"
+        );
+        let map = TempoMap::audio()
+            .with_point(None, point(3840, 90., Transition::Hold))
+            .unwrap()
+            .with_point(Some(0), point(0, 120., ramp))
+            .unwrap();
+        for (old, new) in [
+            (None, point(3840, 80., Transition::Hold)),
+            (Some(1), point(1, 80., Transition::Hold)),
+            (Some(0), point(1, 120., Transition::Hold)),
+            (Some(3840), point(0, 90., Transition::Hold)),
+        ] {
+            assert_eq!(map.with_point(old, new), Err(TimeError::InvalidTempo));
+        }
+        for pulse in [0, 1] {
+            assert_eq!(map.without_point(pulse), Err(TimeError::InvalidTempo));
+        }
+        let removed = map.without_point(3840).unwrap();
+        assert_eq!(removed.points(), [point(0, 120., Transition::Hold)]);
+
+        let three = MeterChange::new(3, 3, 4).unwrap();
+        let metered = map.with_meter(None, three).unwrap();
+        for (old, new) in [
+            (None, three),
+            (Some(2), three),
+            (Some(1), MeterChange::new(2, 4, 4).unwrap()),
+            (Some(3), MeterChange::new(1, 3, 4).unwrap()),
+        ] {
+            assert_eq!(metered.with_meter(old, new), Err(TimeError::InvalidMeter));
+        }
+        for bar in [1, 2] {
+            assert_eq!(metered.without_meter(bar), Err(TimeError::InvalidMeter));
+        }
+        assert_eq!(metered.without_meter(3), Ok(map));
     }
 
     #[test]

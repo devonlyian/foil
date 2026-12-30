@@ -14,6 +14,7 @@ use crate::{
     session::{
         midi::{EventId, MidiCc, MidiNote, MidiTake},
         routing::{self, MAX_FX_RETURNS, MAX_GROUPS, PluginState, RouteKind},
+        timing::MarkerBase,
     },
 };
 
@@ -132,9 +133,7 @@ pub(super) fn merge_rows(
         song: Song::clone(&working.0),
     };
     merge.song.counters = source.0.counters.max(working.0.counters);
-    if merge.has(Key::Tempo) {
-        merge.song.tempo = merge.source.tempo.clone();
-    }
+    merge.timing();
     merge.frozen();
     merge.channels();
     merge.takes();
@@ -196,6 +195,24 @@ impl Merge<'_> {
     fn together(&mut self, reason: RestoreReason, rows: &[Key]) {
         if rows.iter().any(|&key| self.has(key)) {
             self.require(reason, rows);
+        }
+    }
+
+    /// Tempo, time signatures and markers are independent columns of the song.
+    fn timing(&mut self) {
+        let (source, working) = (self.source, self.working);
+        let pick = |key| if self.has(key) { source } else { working };
+        let (tempo, meter) = (&pick(Key::Tempo).tempo, &pick(Key::Meter).tempo);
+        if self.has(Key::Markers) {
+            self.song.markers = source.markers.clone();
+        }
+        if tempo == meter {
+            self.song.tempo = tempo.clone();
+            return;
+        }
+        match TempoMap::new(tempo.points().to_vec(), meter.meters().to_vec()) {
+            Ok(map) => self.song.tempo = map,
+            Err(_) => self.blame(RestoreReason::TimeRange, [Key::Tempo, Key::Meter]),
         }
     }
 
@@ -575,7 +592,8 @@ impl Merge<'_> {
             .picked
             .iter()
             .any(|key| matches!(key, Key::Clip(..) | Key::Note(..) | Key::Cc(..)));
-        let retimed = source.tempo != working.tempo && self.has(Key::Tempo);
+        // A picked row differs, and only the tempo column moves pulses in time.
+        let retimed = self.has(Key::Tempo);
         if !edits_clips && !retimed {
             return;
         }
@@ -873,6 +891,15 @@ impl Merge<'_> {
         let mix = Arc::clone(&self.song.mix);
         let tracks: HashSet<_> = self.song.channels.iter().map(Channel::id).collect();
 
+        let markers = &self.song.markers;
+        if markers.base() == MarkerBase::Musical
+            && markers
+                .items()
+                .last()
+                .is_some_and(|marker| tempo.time_at_pulse(marker.at()).is_err())
+        {
+            self.blame(RestoreReason::TimeRange, [Key::Tempo, Key::Markers]);
+        }
         for (&param, envelope) in &mix.envelopes {
             if envelope
                 .points()
@@ -1282,7 +1309,7 @@ pub(super) fn content_rows(songs: [&Song; 2], id: ChannelId, changed: &HashSet<K
             Key::Crossfade(left, right) => clips.contains(&left) || clips.contains(&right),
             Key::Take(take, _) => takes.contains(&take),
             Key::Note(event, _) | Key::Cc(event, _) => events.contains(&event),
-            Key::Tempo => false,
+            Key::Tempo | Key::Meter | Key::Markers => false,
         })
         .collect();
     rows.sort_unstable();

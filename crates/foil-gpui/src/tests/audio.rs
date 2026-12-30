@@ -28,6 +28,7 @@ mod print;
 mod recording;
 mod reference;
 mod surfaces;
+mod tempo_map;
 
 const TIMEOUT: Duration = Duration::from_secs(1);
 const SUPPORTED_SIZES: &[(f32, f32)] = &[
@@ -332,7 +333,7 @@ async fn picker_cancellation_and_invalid_batch_leave_the_empty_project_unchanged
         let app = view.read(cx);
         assert_eq!(app.selected, ChannelId::Master);
         assert_eq!(app.transport.beat, 0.);
-        assert_eq!(app.session.tempo().bpm(), 120);
+        assert_eq!(app.session.tempo().initial_rate().bpm().round() as u16, 120);
         assert!(!app.transport.looping && !app.transport.playing);
         assert!(w.find("browser-home-instruments").visible());
         assert_eq!(w.find("play").disabled(), Some(true));

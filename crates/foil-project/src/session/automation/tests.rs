@@ -393,7 +393,7 @@ fn automation_prevents_tempo_overflow_even_when_read_is_off() {
     for command in [Command::SetTempo(60), Command::Midi(midi)] {
         assert_eq!(session.execute(command), Err(EditError::InvalidMidi));
         assert_eq!(stamp(&session), before);
-        assert_eq!(session.tempo().bpm(), 120);
+        assert_eq!(session.tempo().initial_rate().bpm(), 120.);
         assert_eq!(session.envelope(gain).unwrap().points(), &[distant]);
     }
     edit(
@@ -404,7 +404,7 @@ fn automation_prevents_tempo_overflow_even_when_read_is_off() {
         },
     );
     session.execute(Command::SetTempo(60)).unwrap();
-    assert_eq!(session.tempo().bpm(), 60);
+    assert_eq!(session.tempo().initial_rate().bpm(), 60.);
 }
 
 #[test]
@@ -566,7 +566,7 @@ fn plugin_curves_undo_with_their_description_and_leave_the_graph_running() {
     // Plug-in curves bound the tempo like every other curve.
     let last = session.tempo().pulse_at(Time::from_ticks(u64::MAX));
     insert(&mut session, param, point(last.unwrap() - 1, 1.));
-    let slower = session.tempo().bpm() - 1;
+    let slower = session.tempo().initial_rate().bpm() as u16 - 1;
     assert_eq!(
         session.execute(Command::SetTempo(slower)),
         Err(EditError::InvalidMidi)

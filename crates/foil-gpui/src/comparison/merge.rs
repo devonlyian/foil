@@ -455,7 +455,7 @@ fn conflict_row(
                 let change = &rows[ix];
                 let value = [change.before(), change.after()][side]?;
                 let tempo = music.songs()[side].tempo();
-                Some(copy::value(change.key(), value, tempo, locale))
+                Some(copy::value(change, value, tempo, locale))
             })
             .unwrap_or_else(|| "—".into())
     });

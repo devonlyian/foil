@@ -18,9 +18,10 @@ use crate::{
         midi::{EventId, MidiCc, MidiNote, MidiPhrase, MidiTake},
         output_groups,
         routing::{PluginKey, PluginState, SendMode},
+        timing::{MarkerBase, MarkerTrack},
         versions::{BranchId, CheckpointId, SongSnapshot},
     },
-    time::{TempoMap, Time},
+    time::{MeterChange, TempoMap, TempoPoint, Time},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -90,7 +91,12 @@ pub enum CcProperty {
 /// A row's identity does not depend on its values, location, or whether A or B has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MusicChangeKey {
+    /// The tempo points as one column.
     Tempo,
+    /// The time signature changes as one column.
+    Meter,
+    /// The marker track as one column.
+    Markers,
     Channel(ChannelId, ChannelProperty),
     Clip(ClipId, ClipProperty),
     Crossfade(ClipId, ClipId),
@@ -188,7 +194,9 @@ pub struct AutomatedParameter {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MusicValue {
-    Tempo(TempoMap),
+    Tempo(Arc<[TempoPoint]>),
+    Meter(Arc<[MeterChange]>),
+    Markers(MarkerTrack),
     Channel {
         name: Arc<str>,
         instrument: Option<Arc<str>>,
@@ -620,7 +628,8 @@ impl Playback {
 }
 
 /// Compares real project snapshots. Output is sorted by B's track order (then A-only tracks),
-/// earliest affected absolute time, and typed object/property ID. Global tempo comes first.
+/// earliest affected absolute time, and typed object/property ID. Global tempo, time signatures
+/// and markers come first, each as one row.
 /// Parent placement and tempo changes are not repeated as edits of unchanged relative MIDI data.
 pub fn compare(before: &SongSnapshot, after: &SongSnapshot) -> Vec<MusicChange> {
     let songs = [before, after];
@@ -666,7 +675,7 @@ fn compare_channels(songs: [&SongSnapshot; 2], changes: &mut Vec<MusicChange>) {
         .into_iter()
         .collect();
     let tempos = songs.map(SongSnapshot::tempo);
-    if tempos[0] != tempos[1] {
+    if tempos[0].points() != tempos[1].points() {
         let locations = std::array::from_fn(|ix| {
             let song = songs[ix];
             let mut range = MusicRange::new(
@@ -693,10 +702,12 @@ fn compare_channels(songs: [&SongSnapshot; 2], changes: &mut Vec<MusicChange>) {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        out.property(MusicChangeKey::Tempo, tempos, |tempo| {
-            MusicValue::Tempo(tempo.clone())
-        });
+        out.row(
+            MusicChangeKey::Tempo,
+            tempos.map(|tempo| Some(MusicValue::Tempo(tempo.points().into()))),
+        );
     }
+    compare_timing(songs, changes);
 
     fn indexed(song: &SongSnapshot) -> impl Iterator<Item = (ChannelId, (usize, &Channel))> {
         rows(song).enumerate().map(|(ix, ch)| (ch.id(), (ix, ch)))
@@ -1019,6 +1030,69 @@ fn compare_channels(songs: [&SongSnapshot; 2], changes: &mut Vec<MusicChange>) {
             MusicValue::Toggle,
         );
     });
+}
+
+/// The time signature and marker columns. Each side's range is empty and marks the first place
+/// the columns differ, so it can be revealed without adding to what has to be heard.
+fn compare_timing(songs: [&SongSnapshot; 2], changes: &mut Vec<MusicChange>) {
+    let tempos = songs.map(SongSnapshot::tempo);
+    let meters = tempos.map(TempoMap::meters);
+    if meters[0] != meters[1] {
+        let ix = first_difference(meters);
+        let locations = std::array::from_fn(|side| {
+            // A bar number is placed by each side's own earlier time signatures.
+            let pulse = meters
+                .iter()
+                .filter_map(|column| column.get(ix))
+                .map(|meter| meter.bar())
+                .min()
+                .and_then(|bar| tempos[side].bar_start(bar).ok());
+            let range = pulse.and_then(|pulse| {
+                let time = tempos[side].time_at_pulse(pulse).ok()?;
+                Some(MusicRange::new(time..time, Some(pulse..pulse)))
+            });
+            Location { track: None, range }
+        });
+        Rows::new(changes, locations).row(
+            MusicChangeKey::Meter,
+            meters.map(|column| Some(MusicValue::Meter(column.into()))),
+        );
+    }
+
+    let markers = songs.map(SongSnapshot::markers);
+    if markers[0] != markers[1] {
+        let ix = first_difference(markers.map(MarkerTrack::items));
+        let locations = std::array::from_fn(|side| {
+            let position = markers
+                .iter()
+                .filter_map(|track| {
+                    let at = track.items().get(ix)?.at();
+                    match track.base() {
+                        MarkerBase::Musical => {
+                            let time = tempos[side].time_at_pulse(at).ok()?;
+                            Some((time, Some(at)))
+                        }
+                        MarkerBase::Seconds => Some((Time::from_ticks(at), None)),
+                    }
+                })
+                .min_by_key(|&(time, _)| time);
+            let range = position
+                .map(|(time, pulse)| MusicRange::new(time..time, pulse.map(|pulse| pulse..pulse)));
+            Location { track: None, range }
+        });
+        Rows::new(changes, locations).row(
+            MusicChangeKey::Markers,
+            markers.map(|track| Some(MusicValue::Markers(track.clone()))),
+        );
+    }
+}
+
+fn first_difference<T: PartialEq>([before, after]: [&[T]; 2]) -> usize {
+    before
+        .iter()
+        .zip(after)
+        .position(|(old, new)| old != new)
+        .unwrap_or_else(|| before.len().min(after.len()))
 }
 
 fn clip_range(clip: &Clip) -> Option<MusicRange> {

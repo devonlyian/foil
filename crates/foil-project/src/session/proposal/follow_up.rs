@@ -86,7 +86,9 @@ fn compose(
 ) -> Result<Vec<MidiOp>, EditError> {
     let mut operations = Vec::new();
     if original.tempo() != candidate.tempo() {
-        operations.push(MidiOp::SetTempo(candidate.tempo().bpm()));
+        operations.push(MidiOp::SetTempo(
+            candidate.tempo().initial_rate().bpm().round() as u16,
+        ));
     }
     let mut instrument_clips = BTreeMap::<_, Vec<_>>::new();
     for after in candidate.clips() {

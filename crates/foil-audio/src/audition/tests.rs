@@ -14,8 +14,8 @@ use crate::{
     InputRoute, InputSetup, ManualOutput, MidiInputRoute, MidiInputSource, PlaybackState,
     RecordSchedule, RecordingDestination, RecordingPlan, TrackInput,
     project::tests::{
-        add_piano, add_unavailable_instrument, assert_audio, import, on_half_a_worker_stack, time,
-        write_wav,
+        add_piano, add_unavailable_instrument, assert_audio, import, on_half_a_worker_stack,
+        set_marker, set_tempo_points, time, write_wav,
     },
     reference::tests::{tone, write as write_reference},
 };
@@ -520,6 +520,29 @@ fn automation_audition_cache_tracks_curve_edits_and_wav_tempo() {
     session.execute(Command::SetTempo(60)).unwrap();
     let slower = listen(&session, &mut cache);
     assert_audio(&[audition_first_frame(&slower)], &expected(-10.5));
+}
+
+#[test]
+fn tempo_map_audition_cache_follows_later_tempo_changes_and_ignores_markers() {
+    let mut session = Session::empty();
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Part",
+            0,
+            9_600,
+            vec![NoteInput::new(0, 60, 0, 960, 100)],
+            vec![],
+        ),
+    );
+    set_tempo_points(&mut session, &[(0, 120.), (7_680, 60.)]);
+    let prepare = |session: &Session| SidePlan::prepare(session, &(0..128), RATE, None).unwrap().0;
+    let original = prepare(&session);
+    set_marker(&mut session, "Verse", 960);
+    assert!(original.same_mix(&prepare(&session)));
+    // Both maps sound alike inside the compared range.
+    set_tempo_points(&mut session, &[(0, 120.), (7_680, 90.)]);
+    assert!(!original.same_mix(&prepare(&session)));
 }
 
 #[test]

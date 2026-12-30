@@ -4,9 +4,10 @@ use foil_project::{
         automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
         editing::Selection,
         midi::{MidiChange, MidiClipInput, MidiEdit, MidiOp, NoteInput},
+        timing::{Marker, MarkerBase, MarkerTrack, TimingChange, TimingEdit},
         versions::{CheckpointId, VersionFrom, VersionOp, VersionReason},
     },
-    time::{MIDI_PPQ, Time},
+    time::{MIDI_PPQ, MeterChange, TempoPoint, TempoRate, Time, Transition},
 };
 
 use super::*;
@@ -496,6 +497,76 @@ async fn rows(cx: &mut TestAppContext, h: AnyWindowHandle, key: MusicChangeKey) 
 }
 
 #[gpui_kit::test]
+async fn tempo_map_comparison_names_and_reveals_the_first_difference(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _) = open_manual(cx).await;
+    cx.update(|cx| cx.set_global(RecoveryDir(Some(dir.path().into()))));
+    choose_view(cx, h, "History").await;
+    let bar = |bar: u64| (bar - 1) * 4 * MIDI_PPQ;
+    let before = act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            add_phrase(app, w, cx);
+            let before = snapshot(app);
+            let mut map = app.session.tempo().clone();
+            for (at, bpm) in [(bar(3), 60.), (bar(5), 100.)] {
+                let rate = TempoRate::from_bpm(bpm).unwrap();
+                map = map
+                    .with_point(None, TempoPoint::new(at, rate, Transition::Hold))
+                    .unwrap();
+            }
+            map = map
+                .with_meter(None, MeterChange::new(7, 3, 4).unwrap())
+                .unwrap();
+            let markers = [("Chorus", bar(5)), ("Outro", bar(101))]
+                .map(|(name, at)| Marker::new(uuid::Uuid::new_v4(), name.into(), at).unwrap());
+            for change in [
+                TimingChange::Map(map),
+                TimingChange::Markers(
+                    MarkerTrack::new(MarkerBase::Musical, markers.into()).unwrap(),
+                ),
+            ] {
+                let edit = TimingEdit::new(&app.session, change).unwrap();
+                app.execute(Command::Timing(Box::new(edit)), w, cx);
+            }
+            // The last marker stays reachable past the end of the music.
+            assert!(app.time.viewport().pan_end() >= (bar(101) / MIDI_PPQ) as f64);
+            before
+        })
+    });
+    act(cx, h, |w, cx| compare(w, cx, before));
+    for key in [
+        MusicChangeKey::Tempo,
+        MusicChangeKey::Meter,
+        MusicChangeKey::Markers,
+    ] {
+        rows(cx, h, key).await;
+    }
+    for (key, values, first_bar) in [
+        (
+            MusicChangeKey::Tempo,
+            "A: No point · 1 more · B: 60 BPM · 1 more",
+            3,
+        ),
+        (MusicChangeKey::Meter, "A: No change · B: 3/4", 7),
+        (
+            MusicChangeKey::Markers,
+            "A: No marker · 1 more · B: Chorus · 1 more",
+            5,
+        ),
+    ] {
+        act(cx, h, |w, cx| {
+            let id = music_id("music-locate", key);
+            let label = w.find(id.clone()).label().unwrap().to_owned();
+            assert!(label.ends_with(values), "{label}");
+            w.click(id, cx);
+            let beat = view.read(cx).transport.beat;
+            let expected = (bar(first_bar) / MIDI_PPQ) as f64;
+            assert!((beat - expected).abs() < 1e-3, "{key:?}: {beat}");
+        });
+    }
+}
+
+#[gpui_kit::test]
 async fn history_restores_only_checked_changes_and_keeps_later_work(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (h, view, _) = open_manual(cx).await;
@@ -854,7 +925,10 @@ async fn history_brings_bars_from_another_tempo_after_showing_where_they_land(
             let expected = if audio { 5. } else { 4. * 60. / 92. };
             assert!((seconds - expected).abs() < 1e-3, "{audio}: {seconds}");
         }
-        assert_eq!(view.read(cx).session.tempo().bpm(), 92);
+        assert_eq!(
+            view.read(cx).session.tempo().initial_rate().bpm().round() as u16,
+            92
+        );
         view.update(cx, |app, cx| app.execute(Command::Undo, w, cx));
         assert_eq!(clips(view.read(cx)).len(), 2);
     });

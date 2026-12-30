@@ -34,6 +34,7 @@ pub mod references;
 pub mod routing;
 pub mod storage;
 mod takes;
+pub mod timing;
 pub mod versions;
 
 use editing::ClipEdit;
@@ -654,6 +655,8 @@ pub struct Session {
     merged: Arc<[versions::CheckpointId]>,
     proposal_permission_generation: u64,
     tempo: TempoMap,
+    markers: timing::MarkerTrack,
+    tempo_view: Option<(u16, u16)>,
     end_time: Time,
     saved: Arc<Mix>,
     mix: Arc<Mix>,
@@ -681,14 +684,10 @@ impl Session {
         let origin = Self::next_origin();
         let (channels, clips, tempo, end_time) = if is_demo {
             let tempo = TempoMap::demo();
-            let bpm = u64::from(tempo.bpm());
-            let ticks = BARS as u64 * u64::from(TempoMap::BEATS_PER_BAR) * 60 * TICKS_PER_SECOND;
-            (
-                demo::channels(),
-                demo::clips(),
-                tempo,
-                Time::from_ticks((ticks + bpm / 2) / bpm),
-            )
+            let end = tempo
+                .time_at_pulse(tempo.bar_start(BARS as u64 + 1).expect("demo bar"))
+                .expect("demo duration");
+            (demo::channels(), demo::clips(), tempo, end)
         } else {
             (
                 vec![Channel::plain(ChannelId::Master, Arc::from("Master"))],
@@ -722,6 +721,8 @@ impl Session {
             merged: Arc::default(),
             proposal_permission_generation: 0,
             tempo,
+            markers: timing::MarkerTrack::default(),
+            tempo_view: None,
             end_time,
             mix: Arc::clone(&saved),
             origin,
@@ -747,6 +748,30 @@ impl Session {
 
     pub const fn tempo(&self) -> &TempoMap {
         &self.tempo
+    }
+
+    pub fn markers(&self) -> &timing::MarkerTrack {
+        &self.markers
+    }
+
+    pub fn tempo_view(&self) -> (u16, u16) {
+        self.tempo_view.unwrap_or((60, 240))
+    }
+
+    pub fn set_tempo_view(&mut self, min: u16, max: u16) -> Result<(), EditError> {
+        if self.is_demo() {
+            return Err(EditError::Unavailable);
+        }
+        if min == 0 || min >= max {
+            return Err(EditError::InvalidTiming(
+                crate::time::TimeError::InvalidTempo,
+            ));
+        }
+        if self.tempo_view() != (min, max) {
+            self.versions.touch().map_err(|_| EditError::Exhausted)?;
+            self.tempo_view = ((min, max) != (60, 240)).then_some((min, max));
+        }
+        Ok(())
     }
 
     pub const fn end_time(&self) -> Time {
@@ -1149,6 +1174,39 @@ impl ImportDelta {
     }
 }
 
+/// One working revision, including the ID high-water marks of other branches.
+#[derive(Debug, Clone)]
+struct Base {
+    origin: u64,
+    revision: u64,
+    project: Uuid,
+    branch: versions::BranchId,
+    counters: versions::Counters,
+    song: versions::SongSnapshot,
+}
+
+impl Base {
+    fn read(session: &Session) -> Self {
+        Self {
+            origin: session.origin(),
+            revision: session.revision(),
+            project: session.versions().project_id(),
+            branch: session.versions().active_branch(),
+            counters: versions::Counters::read(session),
+            song: session.song_snapshot(),
+        }
+    }
+
+    fn is_current(&self, session: &Session) -> bool {
+        self.origin == session.origin()
+            && self.revision == session.revision()
+            && self.project == session.versions().project_id()
+            && self.branch == session.versions().active_branch()
+            && self.counters == versions::Counters::read(session)
+            && self.song.matches(session)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Command {
     Automation(automation::AutomationEdit),
@@ -1159,6 +1217,7 @@ pub enum Command {
         values: Vec<(EffectParameter, f32)>,
     },
     SetTempo(u16),
+    Timing(Box<timing::TimingEdit>),
     Midi(MidiEdit),
     Approve(proposal::Approval),
     /// Presses M: mutes a channel that is heard, and opens one that mute or solo silences.
@@ -1192,6 +1251,12 @@ pub enum Command {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EditError {
+    #[error("Invalid song timing: {0}")]
+    InvalidTiming(crate::time::TimeError),
+    #[error("The song changed. Edit the timing again.")]
+    StaleTiming,
+    #[error("Choose a valid marker name and a distinct position.")]
+    InvalidMarker,
     #[error("The limiter at the end of mastering cannot be moved, removed or bypassed.")]
     MasteringLimiter,
     #[error("The project changed. Edit the automation again.")]
@@ -1640,12 +1705,10 @@ impl Session {
                 }
             }
             SetTempo(bpm) => {
-                let delta = self.prepare_tempo(bpm)?;
-                if delta.is_empty() {
-                    return Ok(());
-                }
-                Edit::Tempo(Arc::new(delta))
+                let edit = timing::TimingEdit::initial(self, bpm)?;
+                return self.apply_timing(edit);
             }
+            Timing(edit) => return self.apply_timing(*edit),
             Midi(batch) => {
                 let delta = self.preview_midi(&batch)?;
                 if delta.is_empty() {
@@ -1961,7 +2024,12 @@ impl Session {
                     }
                 }
             }
-            Edit::Tempo(delta) | Edit::Midi(delta) => {
+            Edit::Markers(delta) => self.markers.clone_from(delta.song(forward).markers()),
+            Edit::Tempo(delta) => {
+                self.install_song(delta.song(forward));
+                self.structure_revision += 1;
+            }
+            Edit::Midi(delta) => {
                 self.write_midi(delta, forward);
                 self.structure_revision += 1;
             }

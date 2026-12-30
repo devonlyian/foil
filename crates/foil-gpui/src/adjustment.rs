@@ -1598,7 +1598,7 @@ impl FoilApp {
         self.end_adjustment_drag(window, cx);
         self.begin_numeric(
             NumericTarget::Tempo,
-            self.session.tempo().bpm().to_string(),
+            (self.session.tempo().initial_rate().bpm().round() as u16).to_string(),
             window,
             cx,
         );
@@ -1695,7 +1695,9 @@ impl FoilApp {
         };
         let unchanged = match command {
             Command::Set(param, value) => self.session.value(param) == Some(value),
-            Command::SetTempo(bpm) => self.session.tempo().bpm() == bpm,
+            Command::SetTempo(bpm) => {
+                self.session.tempo().initial_rate().bpm().round() as u16 == bpm
+            }
             Command::EditClips(_) => false,
             _ => unreachable!("numeric editors only set parameters or tempo"),
         };
@@ -1733,7 +1735,7 @@ impl FoilApp {
 
         let tempo = self.session.tempo();
         // The label names the value an edit replaces; the field shows the cursor's tempo.
-        let bpm = tempo.bpm();
+        let bpm = tempo.initial_rate().bpm().round() as u16;
         let current = tempo.bpm_at(self.cursor_time());
         let display = transport::tempo_value(current);
         let colors = palette(cx);

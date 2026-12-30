@@ -15,8 +15,11 @@ use foil_project::session::{
     midi::{CcInput, MidiClipInput, MidiEdit, MidiOp, NoteInput},
     routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
     storage::{SaveTarget, read_project, save_project},
+    timing::{Marker, MarkerBase, MarkerTrack, TimingChange, TimingEdit},
 };
 use foil_project::time::{TempoMap, TempoPoint, TempoRate, Transition};
+
+use uuid::Uuid;
 
 use super::*;
 use crate::{
@@ -522,6 +525,29 @@ pub(crate) fn add_piano(session: &mut Session, clip: MidiClipInput) {
         }],
     );
     session.execute(Command::Midi(command)).unwrap();
+}
+
+pub(crate) fn edit_timing(session: &mut Session, change: TimingChange) {
+    let edit = TimingEdit::new(session, change).unwrap();
+    session.execute(Command::Timing(Box::new(edit))).unwrap();
+}
+
+/// Replaces the song's tempo with held changes at `(pulse, bpm)`, keeping its meters.
+pub(crate) fn set_tempo_points(session: &mut Session, points: &[(u64, f64)]) {
+    let points = points
+        .iter()
+        .map(|&(pulse, bpm)| {
+            TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), Transition::Hold)
+        })
+        .collect();
+    let map = TempoMap::new(points, session.tempo().meters().to_vec()).unwrap();
+    edit_timing(session, TimingChange::Map(map));
+}
+
+pub(crate) fn set_marker(session: &mut Session, name: &str, pulse: u64) {
+    let marker = Marker::new(Uuid::new_v4(), name.into(), pulse).unwrap();
+    let markers = MarkerTrack::new(MarkerBase::Musical, vec![marker]).unwrap();
+    edit_timing(session, TimingChange::Markers(markers));
 }
 
 pub(crate) fn add_unavailable_instrument(session: &mut Session) -> ChannelId {

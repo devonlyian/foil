@@ -184,7 +184,7 @@ fn touch(row: &MusicChange, changed: &mut HashSet<Key>) {
         Key::Cc(id, _) => {
             changed.insert(Key::Cc(id, CcProperty::Presence));
         }
-        Key::Tempo => return,
+        Key::Tempo | Key::Meter | Key::Markers => return,
         Key::Crossfade(..) => {}
     }
     for side in sides(row) {

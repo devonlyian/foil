@@ -294,6 +294,60 @@ fn printed_tracks_sound_like_the_live_ones_at_both_rates() {
 }
 
 #[test]
+fn tempo_map_prints_sound_like_the_live_tracks_across_a_tempo_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = write_float(&dir.path().join("audio.wav"), 48_000, true, 96_000, |at| {
+        [(at as f32 * 0.05).sin() * 0.4; 2]
+    });
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![audio],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Part",
+            0,
+            3_840,
+            vec![
+                NoteInput::new(0, 57, 0, 1_440, 100),
+                NoteInput::new(0, 69, 1_920, 960, 90),
+            ],
+            vec![],
+        ),
+    );
+    let [audio, piano] = sources(&session)[..] else {
+        unreachable!()
+    };
+    // The change falls inside the first note, the curve and the delay's quarter note.
+    set_tempo_points(&mut session, &[(0, 120.), (960, 60.), (2_400, 150.)]);
+    insert(&mut session, piano, BuiltInEffect::Delay, &[(6, 50.)]);
+    for (pulse, value) in [(480, -9.), (2_880, 2.)] {
+        let point = AutomationPoint::new(pulse, value, Interpolation::Linear);
+        edit_automation(
+            &mut session,
+            Param::Gain(audio),
+            AutomationOp::Insert(point),
+        );
+    }
+    let end = session.tempo().time_at_pulse(3_840).unwrap();
+    let all = [audio, piano];
+    for hz in [44_100, 48_000] {
+        let live = mix(&session, dir.path(), hz, end);
+        for kind in [PrintKind::Freeze, PrintKind::BounceTracks] {
+            let mut session = session.song_snapshot().open();
+            let plan = PrintPlan::tracks(&session, kind, &all, hz, Tail::Off).unwrap();
+            let printed = print(plan, &dir.path().join("renders")).unwrap();
+            apply(&mut session, printed);
+            assert_audio(&mix(&session, dir.path(), hz, end), &live);
+        }
+    }
+}
+
+#[test]
 fn a_print_ignores_mute_and_solo_and_what_it_does_not_hear() {
     let dir = tempfile::tempdir().unwrap();
     let files: Vec<_> = ["a", "b", "key"]

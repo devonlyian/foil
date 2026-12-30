@@ -162,7 +162,7 @@ fn legacy_v3_history_still_hashes_and_backup_preserves_original() {
             r#"{{"tempo_bpm":{},"counters":{{"next_track_id":0,"next_clip_id":0,"next_media_id":0,"next_take_id":1,"next_event_id":1}},"#,
             r#""master":{{"gain_db":0.0,"pan":0.0,"muted":false}},"tracks":[],"clips":[],"midi_clips":[],"takes":[],"midi_takes":[],"crossfades":[],"media":[]}}"#,
         ),
-        session.tempo().bpm()
+        session.tempo().initial_rate().bpm().round() as u16
     );
     let digest = digest_hex(Sha256::digest(song.as_bytes()).into());
     assert!(wire["versions"]["songs"].get(&digest).is_some());
@@ -2416,6 +2416,7 @@ mod clap;
 mod groups;
 mod plugin_automation;
 mod print;
+mod timing;
 mod vst3;
 
 #[test]

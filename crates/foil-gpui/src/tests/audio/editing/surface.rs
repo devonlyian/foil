@@ -1,6 +1,6 @@
 use super::super::*;
 use super::{assert_clip, beat_fraction, clip_target, seek_beat};
-use foil_project::{session::editing::Selection, time::TempoMap};
+use foil_project::session::editing::Selection;
 use gpui_kit::{Modifiers, test::ClickOptions};
 
 const COPY: &str = if cfg!(target_os = "macos") {
@@ -417,7 +417,7 @@ async fn free_grid_aligns_the_ruler_range_loop_and_wav_drop_after_zoom(cx: &mut 
     let (span, ruler_width, target_x) = act(cx, h, |w, cx| {
         // Keep the imported clip's reveal bar visible after zoom so the drop and result
         // share a viewport and can be compared at the original pointer position.
-        let reveal_end = start + f64::from(TempoMap::BEATS_PER_BAR);
+        let reveal_end = start + 4.;
         seek_beat(w, cx, &view, 0.);
         while {
             let vp = view.read(cx).time.viewport();
@@ -911,7 +911,7 @@ async fn audio_editor_splits_the_zoomed_wav_and_restores_it_in_one_undo(cx: &mut
         act(cx, h, |w, cx| {
             let app = view.read(cx);
             assert_eq!(app.layout(w).show_arrange, show_arrange);
-            assert_eq!(app.session.tempo().bpm(), 120);
+            assert_eq!(app.session.tempo().initial_rate().bpm().round() as u16, 120);
             let revision = app.session.revision();
             let beat = app.transport.beat;
             let fade_in = format!("fade-handle-{:?}", FadeTarget::In(id));

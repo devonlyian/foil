@@ -12,8 +12,11 @@ use crate::{
         midi::{CcInput, MidiChange, MidiClipInput, MidiEdit, MidiOp, NoteInput},
         routing::{AuKey, PluginKey, RoutingEdit, RoutingOp},
         storage::{read_project, write_recovery},
+        timing::{Marker, MarkerBase, MarkerTrack, TimingChange, TimingEdit},
     },
+    time::{MeterChange, TempoMap, TempoPoint, TempoRate, Transition},
 };
+use uuid::Uuid;
 
 pub(in crate::session::versions) fn run(
     session: &mut Session,
@@ -183,6 +186,67 @@ fn blocked(result: Result<VersionTransition, VersionError>) -> Vec<(RestoreReaso
             .collect(),
         other => panic!("expected a blocked restore: {other:?}"),
     }
+}
+
+pub(in crate::session::versions) fn timing(session: &mut Session, change: TimingChange) {
+    let edit = TimingEdit::new(session, change).unwrap();
+    session.execute(Command::Timing(Box::new(edit))).unwrap();
+}
+
+/// One held tempo and one time signature in quarter notes.
+pub(in crate::session::versions) fn map(bpm: f64, numerator: u8) -> TempoMap {
+    let rate = TempoRate::from_bpm(bpm).unwrap();
+    TempoMap::new(
+        vec![TempoPoint::new(0, rate, Transition::Hold)],
+        vec![MeterChange::new(1, numerator, 4).unwrap()],
+    )
+    .unwrap()
+}
+
+pub(in crate::session::versions) fn marker(at: u64) -> MarkerTrack {
+    let marker = Marker::new(Uuid::new_v4(), "Chorus".into(), at).unwrap();
+    MarkerTrack::new(MarkerBase::Musical, vec![marker]).unwrap()
+}
+
+#[test]
+fn tempo_map_restores_tempo_without_meter_markers_or_mix() {
+    let mut session = Session::empty();
+    let gain = Param::Gain(ChannelId::Master);
+    let from = checkpoint(&mut session);
+    timing(&mut session, TimingChange::Map(map(90., 3)));
+    timing(&mut session, TimingChange::Markers(marker(3840)));
+    session.execute(Command::Set(gain, -6.)).unwrap();
+    let markers = session.markers().clone();
+
+    let op = restore(&session, from, &[Key::Tempo]);
+    apply(&mut session, op);
+
+    assert_eq!(session.tempo(), &map(120., 3));
+    assert_eq!(session.markers(), &markers);
+    assert_eq!(session.song_snapshot().value(gain), Some(-6.));
+}
+
+#[test]
+fn tempo_map_restore_refuses_a_tempo_that_puts_a_marker_out_of_range() {
+    let mut session = Session::empty();
+    timing(&mut session, TimingChange::Map(map(1., 4)));
+    let from = checkpoint(&mut session);
+    timing(&mut session, TimingChange::Map(map(120., 4)));
+    // Representable at 120 BPM but not at 1 BPM.
+    timing(
+        &mut session,
+        TimingChange::Markers(marker(20_000_000_000_000)),
+    );
+
+    let op = restore(&session, from, &[Key::Tempo]);
+    assert_eq!(
+        blocked(session.prepare_version(op)),
+        [(RestoreReason::TimeRange, BTreeSet::from([Key::Markers]))]
+    );
+    let op = restore(&session, from, &[Key::Tempo, Key::Markers]);
+    apply(&mut session, op);
+    assert_eq!(session.tempo(), &map(1., 4));
+    assert!(session.markers().items().is_empty());
 }
 
 pub(in crate::session::versions) fn keys(

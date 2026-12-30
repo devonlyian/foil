@@ -28,7 +28,7 @@ async fn midi_file_menu_cancel_and_drop_commit_one_undo(cx: &mut TestAppContext)
     act(cx, h, |w, cx| w.press("escape", cx));
     cx.update(|cx| {
         let session = &view.read(cx).session;
-        assert_eq!(session.tempo().bpm(), 120);
+        assert_eq!(session.tempo().initial_rate().bpm().round() as u16, 120);
         assert!(session.clips().is_empty());
         assert!(session.history().past().is_empty());
     });
@@ -46,7 +46,7 @@ async fn midi_file_menu_cancel_and_drop_commit_one_undo(cx: &mut TestAppContext)
     cx.update(|cx| {
         let app = view.read(cx);
         let session = &app.session;
-        assert_eq!(session.tempo().bpm(), 92);
+        assert_eq!(session.tempo().initial_rate().bpm().round() as u16, 92);
         // The playhead keeps its time, 2 s, not its beat, when the song adopts the file tempo.
         assert!((app.transport.beat - 4. * 92. / 120.).abs() < 1e-8);
         assert_eq!(session.history().past().len(), 1);
@@ -60,7 +60,7 @@ async fn midi_file_menu_cancel_and_drop_commit_one_undo(cx: &mut TestAppContext)
     cx.update(|cx| {
         let app = view.read(cx);
         let session = &app.session;
-        assert_eq!(session.tempo().bpm(), 120);
+        assert_eq!(session.tempo().initial_rate().bpm().round() as u16, 120);
         assert!(session.clips().is_empty());
         assert!(session.history().past().is_empty());
         assert_eq!(session.history().future().len(), 1);
@@ -149,7 +149,7 @@ async fn midi_file_import_into_existing_song_uses_cursor_and_keeps_tempo(cx: &mu
     act(cx, h, |w, cx| w.click("confirm-midi-import", cx));
     cx.update(|cx| {
         let session = &view.read(cx).session;
-        assert_eq!(session.tempo().bpm(), 120);
+        assert_eq!(session.tempo().initial_rate().bpm().round() as u16, 120);
         assert_eq!(session.clips()[0].time_range().unwrap().start.seconds(), 0.);
         assert_eq!(session.clips()[1].pulse_range(), Some(3840..3936));
     });

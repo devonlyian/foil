@@ -883,7 +883,10 @@ impl FoilApp {
             return;
         };
         let projected = music.input.preview_row(row).unwrap_or(row);
-        let target = projected.after().or_else(|| projected.before()).cloned();
+        let mut target = projected.after().or_else(|| projected.before()).cloned();
+        if let Some(side) = &mut target {
+            side.range = copy::located(projected, side, self.session.tempo());
+        }
         let target_key = projected.key();
         let range = self.comparison_selection(music);
         self.save_music_location(window, cx);
@@ -1030,7 +1033,7 @@ pub(crate) fn mark_label(
     format!(
         "{} {}",
         copy::sign(change.kind()),
-        copy::value(change.key(), side, tempo, Locale::get(cx))
+        copy::value(change, side, tempo, Locale::get(cx))
     )
 }
 
@@ -1558,9 +1561,7 @@ pub(super) fn row_title(music: &MusicComparison, change: &MusicChange, locale: L
                     .and_then(|id| song.channels().iter().find(|channel| channel.id() == id))
                     .map(|channel| channel.name()),
             };
-            let at = side
-                .range
-                .as_ref()
+            let at = copy::located(visible, side, song.tempo())
                 .map(|range| copy::position(range.time.start, song.tempo()));
             match (track, at) {
                 (Some(track), Some(at)) => format!("{track} · {at}"),
@@ -1600,7 +1601,7 @@ fn music_diff_row(
     let values = [0, 1].map(|ix| {
         sides[ix].map_or_else(
             || "—".to_owned(),
-            |side| copy::value(visible.key(), side, music.input.songs[ix].tempo(), locale),
+            |side| copy::value(visible, side, music.input.songs[ix].tempo(), locale),
         )
     });
     let title = row_title(music, change, locale);

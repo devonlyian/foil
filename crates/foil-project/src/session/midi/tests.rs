@@ -11,6 +11,7 @@ use crate::session::{
     routing::{AuKey, MAX_PLUGIN_STATE_BYTES, PluginKey},
     storage::{SaveTarget, read_project, save_project, write_recovery},
 };
+use crate::time::Transition;
 
 fn phrase(clip: &Clip) -> &MidiPhrase {
     let Material::Midi(phrase) = clip.material() else {
@@ -183,7 +184,7 @@ fn au_instrument_track_is_refused_by_proposal_even_with_creation_permission() {
 #[test]
 fn eight_bars_at_92_bpm_round_trip_last_note_cc_and_velocity() {
     let mut session = Session::empty();
-    let length = 8 * u64::from(TempoMap::BEATS_PER_BAR) * MIDI_PPQ;
+    let length = 8 * 4 * MIDI_PPQ;
     assert_eq!(length, 30_720);
     let edit = MidiEdit::new(
         &session,
@@ -200,7 +201,7 @@ fn eight_bars_at_92_bpm_round_trip_last_note_cc_and_velocity() {
     let delta = session.preview_midi(&edit).unwrap();
     assert_eq!(delta.after()[0].pulse_range(), Some(0..30_720));
     assert!(session.clips().is_empty());
-    assert_eq!(session.tempo().bpm(), 120);
+    assert_eq!(session.tempo().initial_rate().bpm(), 120.);
     session.execute(Command::Midi(edit)).unwrap();
     assert_eq!((session.revision(), session.structure_revision()), (1, 1));
     assert_eq!(session.end_time().ticks(), 589_022_609);
@@ -240,7 +241,7 @@ fn eight_bars_at_92_bpm_round_trip_last_note_cc_and_velocity() {
         let file = read_project(&path).unwrap();
         let restored = Session::from_project_file(file, None, Vec::new()).unwrap();
         let clip = restored.clip(id).unwrap();
-        assert_eq!(restored.tempo().bpm(), 92);
+        assert_eq!(restored.tempo().initial_rate().bpm(), 92.);
         assert_eq!(clip.pulse_range(), Some(0..length));
         assert_eq!(
             phrase(clip).notes(),
@@ -613,4 +614,69 @@ fn v3_rejects_malformed_midi_and_legacy_files_reject_midi_fields() {
         change(&mut malformed);
         assert!(loaded(malformed).is_err());
     }
+}
+
+fn slowing_map() -> TempoMap {
+    let rate = |bpm| TempoRate::from_bpm(bpm).unwrap();
+    TempoMap::new(
+        vec![
+            TempoPoint::new(0, rate(120.), Transition::Hold),
+            TempoPoint::new(2 * MIDI_PPQ, rate(60.), Transition::Hold),
+        ],
+        TempoMap::audio().meters().to_vec(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn tempo_map_retimes_parts_across_changes_and_keeps_audio() {
+    let mut session = Session::empty();
+    add(
+        &mut session,
+        vec![source("voice.wav", 48_000, 4800)],
+        at(1),
+        NEW_TRACK,
+    );
+    run(
+        &mut session,
+        vec![piano(vec![input(
+            MIDI_PPQ,
+            3 * MIDI_PPQ,
+            Vec::new(),
+            Vec::new(),
+        )])],
+    )
+    .unwrap();
+    let wav = Arc::clone(&session.clips()[0]);
+    let midi = session.clips()[1].id();
+
+    let delta = session.prepare_tempo(&slowing_map()).unwrap();
+    session.write_midi(&delta, true);
+    // Quarters 0..2 last half a second each, later ones a whole second.
+    let start = Time::from_ticks(TICKS_PER_SECOND / 2);
+    assert_eq!(session.clip(midi).unwrap().time_range(), Some(start..at(3)));
+    assert_eq!(session.end_time(), at(3));
+    assert_eq!(
+        session.clip(midi).unwrap().pulse_range(),
+        Some(MIDI_PPQ..4 * MIDI_PPQ)
+    );
+    assert!(Arc::ptr_eq(&session.clips()[0], &wav));
+
+    session.write_midi(&delta, false);
+    assert_eq!(session.tempo(), &TempoMap::audio());
+    assert_eq!(
+        session.clip(midi).unwrap().time_range().unwrap().start,
+        start
+    );
+    assert_eq!(session.end_time(), at(2));
+}
+
+#[test]
+fn tempo_map_integer_tempo_replaces_only_the_first_value() {
+    let map = slowing_map();
+    let changed = initial_tempo(&map, 90).unwrap();
+    assert_eq!(changed.initial_rate().bpm(), 90.);
+    assert_eq!(changed.points()[1..], map.points()[1..]);
+    assert_eq!(changed.meters(), map.meters());
+    assert_eq!(initial_tempo(&map, 0), Err(EditError::InvalidMidi));
 }

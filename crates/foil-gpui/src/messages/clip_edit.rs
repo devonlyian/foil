@@ -250,6 +250,15 @@ catalog! { "clip_edit":
     pub(crate) const CROSSFADE_LIMIT =
         "The crossfade can be at most {maximum} ms at this boundary.",
         "이 경계에서 크로스페이드를 최대 {maximum}ms까지 설정할 수 있습니다.";
+    pub(crate) const INVALID_TIMING =
+        "Use a valid tempo, time signature, and position",
+        "템포, 박자, 위치를 올바르게 지정하세요.";
+    pub(crate) const STALE_TIMING =
+        "The project changed. Edit the tempo, time signature, or markers again.",
+        "프로젝트가 변경되었습니다. 템포, 박자, 마커를 다시 편집하세요.";
+    pub(crate) const INVALID_MARKER =
+        "Markers need their own positions and names of 1 to 128 characters",
+        "마커는 서로 다른 위치에 두고 이름을 1~128자로 입력하세요.";
     pub(crate) const IDS_EXHAUSTED =
         "The project has exhausted its edit identifiers",
         "프로젝트에서 더 이상 편집 ID를 발급할 수 없습니다.";
@@ -445,6 +454,9 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         EditError::FadeBounds => FADE_BOUNDS,
         EditError::CrossfadeBoundary => CROSSFADE_BOUNDARY,
         EditError::Exhausted => IDS_EXHAUSTED,
+        EditError::InvalidTiming(_) => INVALID_TIMING,
+        EditError::StaleTiming => STALE_TIMING,
+        EditError::InvalidMarker => INVALID_MARKER,
     };
     message.in_locale(locale).into()
 }

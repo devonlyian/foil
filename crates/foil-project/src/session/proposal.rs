@@ -486,7 +486,7 @@ impl EditProposal {
         let mut targets = BTreeSet::new();
         for change in changes {
             match change.key() {
-                MusicChangeKey::Tempo => {}
+                MusicChangeKey::Tempo | MusicChangeKey::Meter | MusicChangeKey::Markers => {}
                 MusicChangeKey::Channel(id, _) if mix => {
                     targets.insert(id);
                 }
@@ -732,7 +732,9 @@ impl ProposalGroup {
             _ => None,
         };
         match change.key() {
-            MusicChangeKey::Tempo => true,
+            // The request's bars and seconds were read from both; markers sound nothing.
+            MusicChangeKey::Tempo | MusicChangeKey::Meter => true,
+            MusicChangeKey::Markers => false,
             MusicChangeKey::Channel(ChannelId::Master, _) => true,
             MusicChangeKey::Channel(_, ChannelProperty::Solo) => {
                 track_related || matches!(self.draft, Draft::Instrument { .. })

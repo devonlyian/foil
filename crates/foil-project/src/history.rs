@@ -5,7 +5,7 @@ use crate::{
     session::{
         Automation, ChangeId, Channel, ChannelId, DeviceId, EffectDelta, ImportDelta, Param,
         RecordDelta, RecordingRebases, editing::ClipDelta, media::RelinkDelta, midi::MidiDelta,
-        print::PrintDelta, routing::RoutingDelta, versions::RestoreDelta,
+        print::PrintDelta, routing::RoutingDelta, timing::TimingDelta, versions::RestoreDelta,
     },
 };
 
@@ -62,7 +62,8 @@ pub enum Edit {
         status: Status,
         changes: [Option<DecisionEdit>; 2],
     },
-    Tempo(Arc<MidiDelta>),
+    Tempo(Arc<TimingDelta>),
+    Markers(Arc<TimingDelta>),
     Midi(Arc<MidiDelta>),
     Approved(Arc<crate::session::proposal::ApprovedDelta>),
     Import(Arc<ImportDelta>),
@@ -137,6 +138,9 @@ impl History {
                 Edit::Relink(delta) => RelinkDelta::rebase_recordings(delta, changes),
                 Edit::Restore(delta) => RestoreDelta::rebase_recordings(delta, changes),
                 Edit::Print(delta) => PrintDelta::rebase_recordings(delta, changes),
+                Edit::Tempo(delta) | Edit::Markers(delta) => {
+                    TimingDelta::rebase_recordings(delta, changes)
+                }
                 _ => {}
             }
         }

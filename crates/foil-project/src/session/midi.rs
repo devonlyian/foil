@@ -4,6 +4,7 @@ use super::{
     import::{Names, next_id},
     *,
 };
+use crate::time::{TempoPoint, TempoRate};
 
 mod record;
 pub mod smf;
@@ -488,10 +489,14 @@ pub(super) fn span(
             .time_at_pulse(pulse)
             .map_err(|_| EditError::ClipBounds)
     };
+    let time = time_at(start_pulse)?..time_at(end)?;
+    if time.is_empty() {
+        return Err(EditError::ClipBounds);
+    }
     Ok(ClipSpan::Midi {
         start_pulse,
         length_pulses,
-        time: time_at(start_pulse)?..time_at(end)?,
+        time,
     })
 }
 
@@ -651,11 +656,16 @@ impl Clip {
     }
 }
 
-fn tempo(session: &Session, bpm: u16) -> Result<TempoMap, EditError> {
-    if bpm == 0 {
-        return Err(EditError::InvalidMidi);
-    }
-    let tempo = TempoMap::with_bpm(bpm);
+/// `map` with an integer tempo in place of its first value. Later points and meters stay.
+pub(super) fn initial_tempo(map: &TempoMap, bpm: u16) -> Result<TempoMap, EditError> {
+    let rate = TempoRate::from_bpm(f64::from(bpm)).map_err(|_| EditError::InvalidMidi)?;
+    let mut points = map.points().to_vec();
+    points[0] = TempoPoint::new(0, rate, points[0].transition());
+    TempoMap::new(points, map.meters().to_vec()).map_err(|_| EditError::InvalidMidi)
+}
+
+/// Whether everything that no clip or take places, on and off the timeline, fits `tempo`.
+fn check_map(session: &Session, tempo: &TempoMap) -> Result<(), EditError> {
     for envelope in session.mix.envelopes.values() {
         if let Some(last) = envelope.points().last() {
             tempo
@@ -663,8 +673,7 @@ fn tempo(session: &Session, bpm: u16) -> Result<TempoMap, EditError> {
                 .map_err(|_| EditError::InvalidMidi)?;
         }
     }
-    session.mix.check_frozen_tempo(&tempo)?;
-    Ok(tempo)
+    session.mix.check_frozen_tempo(tempo)
 }
 
 /// The notes and controllers of a MIDI clip.
@@ -717,13 +726,10 @@ impl Session {
         let mut next_channel = self.next_channel;
         for (ix, op) in edit.operations.iter().enumerate() {
             match op {
-                MidiOp::SetTempo(bpm)
-                    if ix == 0
-                        && self.clips.is_empty()
-                        && self.takes.is_empty()
-                        && self.midi_takes.is_empty() =>
-                {
-                    prepared.delta.after_tempo = tempo(self, *bpm)?
+                MidiOp::SetTempo(bpm) if ix == 0 && self.has_empty_timing() => {
+                    let tempo = initial_tempo(&self.tempo, *bpm)?;
+                    check_map(self, &tempo)?;
+                    prepared.delta.after_tempo = tempo;
                 }
                 MidiOp::SetTempo(_) => return Err(EditError::InvalidMidi),
                 MidiOp::AddTrack { name, clips } => {
@@ -767,12 +773,13 @@ impl Session {
         Ok(prepared.finish())
     }
 
-    pub(super) fn prepare_tempo(&self, bpm: u16) -> Result<MidiDelta, EditError> {
+    pub(super) fn prepare_tempo(&self, map: &TempoMap) -> Result<MidiDelta, EditError> {
         if self.is_demo() {
             return Err(EditError::Unavailable);
         }
         let mut delta = MidiDelta::new(self);
-        delta.after_tempo = tempo(self, bpm)?;
+        check_map(self, map)?;
+        delta.after_tempo = map.clone();
         if delta.before_tempo != delta.after_tempo {
             for take in self.midi_takes.iter() {
                 let range = take.pulse_range();

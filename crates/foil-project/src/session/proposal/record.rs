@@ -275,7 +275,13 @@ impl ApprovedValue {
             _ => Err(EditError::Invalid),
         };
         match &side.value {
-            MusicValue::Tempo(tempo) => Ok(Self::Tempo { bpm: tempo.bpm() }),
+            // Only the whole-number tempo of an empty song can be approved, never a map.
+            MusicValue::Tempo(points) => match points.as_ref() {
+                [point] if point.rate().bpm().fract() == 0. => Ok(Self::Tempo {
+                    bpm: point.rate().bpm() as u16,
+                }),
+                _ => Err(EditError::Invalid),
+            },
             MusicValue::Channel { name, .. } => Ok(Self::Track {
                 id: track()?,
                 name: name.to_string(),

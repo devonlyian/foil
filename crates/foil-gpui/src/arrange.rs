@@ -573,8 +573,8 @@ impl FoilApp {
         // Keep the document, chat and output engine (including the Panic latch).
         // Only the arrangement and its per-branch controls are now different.
         self.assistant.branch_changed();
-        self.assistant
-            .sync_default_tempo(self.session.tempo().bpm(), window, cx);
+        let bpm = self.session.tempo().initial_rate().bpm().round() as u16;
+        self.assistant.sync_default_tempo(bpm, window, cx);
         self.stop_playback(cx);
         self.clear_music_comparison(cx);
         self.stop_listening(cx);
@@ -896,6 +896,7 @@ impl FoilApp {
                 | Command::RecordCombined(..)
                 | Command::Comp(_)
                 | Command::SetTempo(_)
+                | Command::Timing(_)
                 | Command::Midi(_)
                 | Command::Approve(_)
                 | Command::Print(_)
@@ -993,13 +994,15 @@ impl FoilApp {
         self.close_piano_form(window, cx);
         self.takes.clear_selection();
         self.cancel_import_for_edit(window, cx);
-        if basis.structure != self.session.structure_revision() {
-            let history = self.session.history();
-            let applied = if basis.undo {
-                history.future().first()
-            } else {
-                history.past().last()
-            };
+        let history = self.session.history();
+        let applied = if basis.undo {
+            history.future().first()
+        } else {
+            history.past().last()
+        };
+        if matches!(applied, Some(ProjectEdit::Markers(_))) {
+            self.time.refresh_markers(&self.session);
+        } else if basis.structure != self.session.structure_revision() {
             let applied = applied.cloned();
             let midi = match &applied {
                 Some(ProjectEdit::Midi(delta)) => Some(delta.as_ref()),
@@ -1018,7 +1021,8 @@ impl FoilApp {
                     (before, after)
                 };
                 if old != new {
-                    self.assistant.sync_default_tempo(new.bpm(), window, cx);
+                    let bpm = new.initial_rate().bpm().round() as u16;
+                    self.assistant.sync_default_tempo(bpm, window, cx);
                     // When output is unavailable, the UI cursor still keeps its absolute time.
                     if let Ok(time) = old.time_at(self.transport.beat) {
                         self.transport.beat = new.beat_at(time);

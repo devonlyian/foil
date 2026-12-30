@@ -625,3 +625,50 @@ fn midi_record_incomplete_last_line_is_dropped_but_corrupt_middle_line_is_quaran
     );
     assert_eq!(std::fs::read(events).unwrap(), corrupt);
 }
+
+#[test]
+fn tempo_map_midi_record_recovers_the_live_pulses_at_the_project_tempo() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    session.execute(Command::SetTempo(60)).unwrap();
+    let edit = MidiEdit::new(
+        &session,
+        vec![MidiOp::AddTrack {
+            name: "Piano".into(),
+            clips: Vec::new(),
+        }],
+    );
+    session.execute(Command::Midi(edit)).unwrap();
+    let route = MidiInputRoute {
+        track: session.channels()[0].id(),
+        source: MidiInputSource::ComputerKeyboard,
+        channel: None,
+        monitor: false,
+        mode: MidiRecordMode::Merge,
+    };
+    let schedule = RecordSchedule::new(time(2 * BEAT), None, None, 1, false);
+    let mut driver = Driver::start_session(root.path(), schedule, session, route);
+    // One 4/4 bar at 60 BPM lasts eight 120 BPM beats.
+    let count_in = 8 * BEAT;
+    driver.advance(count_in);
+    assert_eq!(driver.engine.poll().recording.recorded_frames, 0);
+    driver.input(count_in + 2 * BEAT, [0x90, 69, 96]);
+    driver.input(count_in + 4 * BEAT, [0x80, 69, 0]);
+    driver.advance(count_in + 6 * BEAT);
+    let result = driver.stop();
+    assert_eq!(result.common_frames, 6 * BEAT);
+    let live = result.midi_passes.clone();
+    drop(result);
+    let recovered = RecordingJournal::new(root.path().join("recovery"))
+        .leftovers()
+        .pop()
+        .unwrap()
+        .unwrap()
+        .recover()
+        .unwrap();
+    assert_eq!(recovered.summary().midi_passes, live);
+    let pass = &recovered.summary().midi_passes[0].pass;
+    assert_eq!((pass.start_pulse(), pass.length_pulses()), (960, 2880));
+    let note = &pass.notes()[0];
+    assert_eq!((note.start_pulse, note.duration_pulses), (960, 960));
+}

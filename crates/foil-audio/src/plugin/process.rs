@@ -17,7 +17,7 @@ use super::{
     stream::Stream,
 };
 
-pub(super) const PROTOCOL_VERSION: u32 = 5;
+pub(super) const PROTOCOL_VERSION: u32 = 6;
 const REAP_GRACE: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
@@ -99,7 +99,37 @@ fn host_path() -> io::Result<PathBuf> {
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
-    fn foil_au_run() -> i32;
+    // Owns stdin in the host process. No caller-supplied memory or preconditions.
+    safe fn foil_au_run() -> i32;
+
+    #[cfg(feature = "test-support")]
+    fn foil_au_test_transport(
+        json: *const u8,
+        length: usize,
+        rate_hz: f64,
+        first_frame: f64,
+        position: *mut super::AudioUnitPosition,
+    ) -> bool;
+}
+
+#[cfg(all(feature = "test-support", target_os = "macos"))]
+pub(super) fn probe_transport(
+    json: &[u8],
+    rate_hz: f64,
+    first_frame: u64,
+) -> Option<super::AudioUnitPosition> {
+    let mut position = super::AudioUnitPosition::default();
+    // SAFETY: the probe retains neither the borrowed JSON bytes nor the writable output.
+    unsafe {
+        foil_au_test_transport(
+            json.as_ptr(),
+            json.len(),
+            rate_hz,
+            first_frame as f64,
+            &mut position,
+        )
+    }
+    .then_some(position)
 }
 
 /// Runs only in the re-executed `foil-app`, on its main thread, before desktop startup.
@@ -111,8 +141,7 @@ pub fn run_host() -> Result<(), String> {
 /// Runs only in the re-executed `foil-app`, on its main thread, before desktop startup.
 #[cfg(target_os = "macos")]
 pub fn run_host() -> Result<(), String> {
-    // The native entry point owns stdin for this process; no Rust pointers cross the boundary.
-    match unsafe { foil_au_run() } {
+    match foil_au_run() {
         0 => Ok(()),
         1 => Err("The Audio Unit host requires a connected private control socket on stdin".into()),
         _ => Err("The Audio Unit host rejected its initial protocol handshake".into()),

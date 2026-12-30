@@ -13,16 +13,14 @@ use foil_dsp::equalizer::{
     BANDS, Band, CONTROL_FRAMES, DynamicEqualizer, Dynamics, LinearPhase, Placement, Shape,
 };
 use foil_dsp::spatial::{ECHO_LIMIT_SECONDS, Echo, EchoSettings, Reverb, ReverbSettings};
-use foil_project::{
-    session::{
-        DeviceId,
-        effects::{BuiltInEffect, EffectParameter, LONGEST_DELAY_SECONDS, Scale, delay_seconds},
-    },
-    time::MIDI_PPQ,
+use foil_project::session::{
+    DeviceId,
+    effects::{BuiltInEffect, EffectParameter, LONGEST_DELAY_SECONDS, Scale, delay_seconds},
 };
 
 use super::{CurveTable, DeviceCurves, Insert, Processing, TransportClock};
 use crate::EffectMonitor;
+use crate::recording::BeatGrid;
 
 /// Parameters ahead of the first band, and in each band.
 const GLOBAL: usize = 2;
@@ -285,7 +283,7 @@ pub(crate) struct BuiltIn {
     /// The linear output gain.
     gain: f32,
     /// The tempo a delay was last set for.
-    bpm: u16,
+    bpm: f64,
     /// The parts of the DSP whose values changed.
     dirty: u32,
     /// Nothing has played since the start or a reset, so there is nothing to ramp from.
@@ -386,7 +384,7 @@ impl BuiltIn {
             peaks: (effect == BuiltInEffect::Limiter && processing.feeds_monitors())
                 .then(Box::default),
             gain: 1.,
-            bpm: 0,
+            bpm: 0.,
             dirty: ALL_DIRTY,
             fresh: true,
             ramp_frames: ((processing.rate_hz + 100) / 200).max(1),
@@ -462,6 +460,7 @@ impl BuiltIn {
     pub(crate) fn process(
         &mut self,
         clock: TransportClock,
+        grid: &BeatGrid,
         block: &mut [[f32; 2]],
         side: Option<&[[f32; 2]]>,
         song_frame: &dyn Fn(usize, u64) -> u64,
@@ -497,13 +496,35 @@ impl BuiltIn {
         if self.fresh {
             self.listen.snap();
         }
+        let synced = matches!(self.dsp, Dsp::Echo(_));
+        let before = self.latency_before as u64;
         let mut offset = 0;
         while offset < block.len() {
             let phase = ((clock.sample + offset as u64) % CONTROL_FRAMES as u64) as usize;
-            if self.fresh || phase == 0 {
-                self.control(clock, offset, song_frame);
+            let mut end = block.len().min(offset + CONTROL_FRAMES - phase);
+            let control = self.fresh || phase == 0;
+            if synced {
+                // A delay also changes on the very frame of a new tempo.
+                let position = song_frame(offset, before);
+                let changes = position
+                    .checked_sub(1)
+                    .is_some_and(|last| grid.next_boundary(last) == Some(position));
+                if control || changes {
+                    let bpm = grid.bpm_at_frame(position);
+                    if self.bpm != bpm {
+                        self.bpm = bpm;
+                        self.dirty |= GAIN;
+                    }
+                }
+                if let Some(next) = grid.next_boundary(position) {
+                    end = end.min(offset.saturating_add((next - position) as usize));
+                }
             }
-            let end = block.len().min(offset + CONTROL_FRAMES - phase);
+            if control {
+                self.control(grid, offset, song_frame);
+            } else if self.dirty != 0 {
+                self.apply(false);
+            }
             self.render(&mut block[offset..end], side.map(|side| &side[offset..end]));
             offset = end;
         }
@@ -574,30 +595,20 @@ impl BuiltIn {
     }
 
     /// Sets the values for the frames from `offset` to the next control point.
-    fn control(
-        &mut self,
-        clock: TransportClock,
-        offset: usize,
-        song_frame: &dyn Fn(usize, u64) -> u64,
-    ) {
+    fn control(&mut self, grid: &BeatGrid, offset: usize, song_frame: &dyn Fn(usize, u64) -> u64) {
         self.refresh_curves();
         let fresh = std::mem::take(&mut self.fresh);
         if fresh {
             self.blend.snap();
             self.dirty = ALL_DIRTY;
         }
-        if matches!(self.dsp, Dsp::Echo(_)) && self.bpm != clock.bpm {
-            self.bpm = clock.bpm;
-            self.dirty |= GAIN;
-        }
         let entry = self.entry.map(|entry| &self.curves[entry]);
         let before = self.latency_before as u64;
         let linear = matches!(&self.dsp, Dsp::Equalizer(eq) if eq.linear.is_some());
         let (input, output) = entry.map_or((0., 0.), |_| {
-            let scale = f64::from(clock.bpm) * MIDI_PPQ as f64 / (60. * f64::from(clock.rate_hz));
-            let input = song_frame(offset, before) as f64 * scale;
+            let input = grid.pulse_at_frame(song_frame(offset, before));
             let output = if linear {
-                song_frame(offset, before + self.latency() as u64) as f64 * scale
+                grid.pulse_at_frame(song_frame(offset, before + self.latency() as u64))
             } else {
                 input
             };
@@ -891,12 +902,23 @@ mod tests {
         automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
         routing::{RoutingEdit, RoutingOp},
     };
+    use foil_project::time::{MeterChange, TempoMap, TempoPoint, TempoRate, Transition};
 
     use super::*;
 
     const RATE: u32 = 48_000;
     /// At this tempo and rate one pulse is 25 frames.
-    const BPM: u16 = 120;
+    const BPM: f64 = 120.;
+
+    /// Holds each tempo from its pulse on.
+    fn grid(tempos: &[(u64, f64)]) -> BeatGrid {
+        let points = tempos.iter().map(|&(pulse, bpm)| {
+            let rate = TempoRate::from_bpm(bpm).unwrap();
+            TempoPoint::new(pulse, rate, Transition::Hold)
+        });
+        let meters = vec![MeterChange::new(1, 4, 4).unwrap()];
+        BeatGrid::new(RATE, &TempoMap::new(points.collect(), meters).unwrap())
+    }
 
     /// An effect on a track, with its parameters' values as the engine shares them.
     struct Device {
@@ -1026,21 +1048,20 @@ mod tests {
 
     /// Plays `block` from `sample`, where the song position is the sample less the delay.
     fn play(effect: &mut BuiltIn, sample: u64, block: &mut [[f32; 2]]) {
-        play_at(effect, BPM, sample, block);
+        play_at(effect, &grid(&[(0, BPM)]), sample, block);
     }
 
-    fn play_at(effect: &mut BuiltIn, bpm: u16, sample: u64, block: &mut [[f32; 2]]) {
+    fn play_at(effect: &mut BuiltIn, grid: &BeatGrid, sample: u64, block: &mut [[f32; 2]]) {
         let clock = TransportClock {
             sample,
             timeline: sample,
             rate_hz: RATE,
-            bpm,
             moving: true,
             recording: false,
             cycle: None,
         };
         let song_frame = |offset: usize, latency| (sample + offset as u64).saturating_sub(latency);
-        effect.process(clock, block, None, &song_frame, None);
+        effect.process(clock, grid, block, None, &song_frame, None);
     }
 
     fn gain(db: f32) -> f32 {
@@ -1129,17 +1150,70 @@ mod tests {
         let mut effect = device.effect(0);
         let mut sample = 0;
         // A quarter note at each tempo.
-        for (bpm, frames) in [(120, 24_000), (60, 48_000)] {
+        for (bpm, frames) in [(120., 24_000), (60., 48_000)] {
+            let grid = grid(&[(0, bpm)]);
             // Long enough for the new time to fade in and the last repeats to go.
             let mut silence = vec![[0.; 2]; 20 * RATE as usize];
-            play_at(&mut effect, bpm, sample, &mut silence);
+            play_at(&mut effect, &grid, sample, &mut silence);
             sample += silence.len() as u64;
             let mut block = vec![[0.; 2]; frames + 32];
             block[0] = [1.; 2];
-            play_at(&mut effect, bpm, sample, &mut block);
+            play_at(&mut effect, &grid, sample, &mut block);
             sample += block.len() as u64;
             let first = block.iter().position(|frame| frame[0].abs() > 0.1);
             assert_eq!(first, Some(frames), "{bpm} BPM");
+        }
+    }
+
+    #[test]
+    fn tempo_map_delay_changes_the_same_way_however_the_song_is_split() {
+        let device = Device::with(BuiltInEffect::Delay);
+        // Frame 24_025 is between two control points.
+        let grid = grid(&[(0, 120.), (961, 60.)]);
+        let input: Vec<[f32; 2]> = (0..96_000)
+            .map(|frame| [((frame * 37 % 101) as f32 / 101.) - 0.5; 2])
+            .collect();
+        let render = |cuts: &[usize]| {
+            let mut effect = device.effect(0);
+            let mut output = input.clone();
+            let mut at = 0;
+            for &size in cuts.iter().cycle() {
+                let end = output.len().min(at + size);
+                play_at(&mut effect, &grid, at as u64, &mut output[at..end]);
+                at = end;
+                if at == output.len() {
+                    break;
+                }
+            }
+            output
+        };
+        let whole = render(&[96_000]);
+        for cuts in [&[24_025, 71_975][..], &[7], &[256]] {
+            for (frame, (a, b)) in render(cuts).iter().zip(&whole).enumerate() {
+                assert!((a[0] - b[0]).abs() < 1e-6, "{cuts:?} at {frame}");
+            }
+        }
+    }
+
+    #[test]
+    fn tempo_map_curves_follow_the_song_across_a_tempo_change() {
+        let mut device = Device::new();
+        device.draw(0, &[(0, 0.), (100, 1.)]);
+        let grid = grid(&[(0, 120.), (10, 60.)]);
+        let mut effect = device.effect(0);
+        let mut block = [[1.; 2]; 1_024];
+        play_at(&mut effect, &grid, 0, &mut block);
+        // Ten pulses of 25 frames, then pulses of 50 frames.
+        for frame in [192_u16, 256, 640] {
+            let position = f32::from(frame);
+            let pulse = if frame < 250 {
+                position / 25.
+            } else {
+                10. + (position - 250.) / 50.
+            };
+            let expected = gain(-24. + 48. * pulse / 100.);
+            let out = block[usize::from(frame)][0];
+            assert!((out / expected - 1.).abs() < 1e-5, "{frame}");
         }
     }
 

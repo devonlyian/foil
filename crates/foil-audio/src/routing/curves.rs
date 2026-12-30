@@ -8,13 +8,13 @@ use std::sync::{
     },
 };
 
-use foil_project::{
-    session::{DeviceId, automation::Envelope},
-    time::MIDI_PPQ,
-};
+use foil_project::session::{DeviceId, automation::Envelope};
 
 use super::TransportClock;
-use crate::plugin::{MAX_PARAMETER_EVENTS, ParameterEvent, UnitInfo};
+use crate::{
+    plugin::{MAX_PARAMETER_EVENTS, ParameterEvent, UnitInfo},
+    recording::BeatGrid,
+};
 
 /// How often a continuous curve sends its value: every 1.3 ms at 48 kHz.
 const STEP: u64 = 64;
@@ -207,15 +207,15 @@ impl BlockCurves {
     pub fn block(
         &mut self,
         clock: TransportClock,
+        grid: &BeatGrid,
         frames: usize,
-    ) -> impl Iterator<Item = ParameterEvent> {
+    ) -> std::vec::Drain<'_, ParameterEvent> {
         self.events.clear();
         self.refresh();
         if clock.moving && self.units.iter().any(|unit| !unit.curves.is_empty()) {
             let frames = frames as u64;
             let continues = self.anchor.as_ref().is_some_and(|anchor| {
-                (anchor.next.timeline, anchor.next.cycle, anchor.next.bpm)
-                    == (clock.timeline, clock.cycle, clock.bpm)
+                (anchor.next.timeline, anchor.next.cycle) == (clock.timeline, clock.cycle)
             });
             let (timeline, consumed) = match &self.anchor {
                 Some(anchor) if continues => (anchor.timeline, anchor.consumed),
@@ -226,7 +226,8 @@ impl BlockCurves {
                 }
             };
             for (index, unit) in self.units.iter_mut().enumerate() {
-                unit.render(index, clock, (timeline, consumed), frames, &mut self.events);
+                let playback = (timeline, consumed);
+                unit.render(index, clock, grid, playback, frames, &mut self.events);
             }
             self.events
                 .sort_unstable_by_key(|event| (event.offset, event.unit, event.address));
@@ -247,12 +248,11 @@ impl Unit {
         &mut self,
         index: usize,
         clock: TransportClock,
+        grid: &BeatGrid,
         (anchor, consumed): (u64, u64),
         frames: u64,
         events: &mut Vec<ParameterEvent>,
     ) {
-        let pulses_per_frame =
-            f64::from(clock.bpm) * MIDI_PPQ as f64 / (60. * f64::from(clock.rate_hz));
         self.curves.iter_mut().for_each(|curve| curve.count = 0);
         let mut offset = 0;
         while offset < frames {
@@ -275,7 +275,7 @@ impl Unit {
                     position,
                     frames: if held { 1 } else { run },
                     offset,
-                    pulses_per_frame,
+                    grid,
                 };
                 curve.render(index, span, wrapped, events);
             }
@@ -286,34 +286,29 @@ impl Unit {
 
 /// Frames of a block that play one stretch of the timeline.
 #[derive(Clone, Copy)]
-struct Span {
+struct Span<'a> {
     position: u64,
     frames: u64,
     offset: u64,
-    pulses_per_frame: f64,
+    grid: &'a BeatGrid,
 }
 
-impl Span {
-    fn pulse(self, position: u64) -> f64 {
-        position as f64 * self.pulses_per_frame
-    }
-
-    /// The first frame that has reached `pulse`.
+impl Span<'_> {
+    /// The frame on which `pulse` takes effect.
     fn position_of(self, pulse: u64) -> u64 {
-        let pulse = pulse as f64;
-        let mut position = (pulse / self.pulses_per_frame).ceil() as u64;
-        while position > 0 && self.pulse(position - 1) >= pulse {
-            position -= 1;
-        }
-        while self.pulse(position) < pulse {
-            position += 1;
-        }
-        position
+        // A pulse past the representable song is never reached.
+        self.grid.frame_at_pulse(pulse).unwrap_or(u64::MAX)
     }
 }
 
 impl Curve {
-    fn render(&mut self, unit: usize, span: Span, wrapped: bool, events: &mut Vec<ParameterEvent>) {
+    fn render(
+        &mut self,
+        unit: usize,
+        span: Span<'_>,
+        wrapped: bool,
+        events: &mut Vec<ParameterEvent>,
+    ) {
         let end = span.position.saturating_add(span.frames);
         if self.sent.is_none() || wrapped {
             self.send(unit, span, span.position, events);
@@ -341,7 +336,13 @@ impl Curve {
         }
     }
 
-    fn send(&mut self, unit: usize, span: Span, position: u64, events: &mut Vec<ParameterEvent>) {
+    fn send(
+        &mut self,
+        unit: usize,
+        span: Span<'_>,
+        position: u64,
+        events: &mut Vec<ParameterEvent>,
+    ) {
         if self.count == MAX_CURVE_EVENTS {
             // Too many to follow. The next block starts with the value it should have by then.
             self.sent = None;
@@ -350,7 +351,15 @@ impl Curve {
         let Some(parameter) = self.envelope.parameter() else {
             return;
         };
-        let value = parameter.plain(self.envelope.value_at(span.pulse(position)));
+        let pulse = if self.envelope.stepped() {
+            // The rounded frame of a point may lie just before its pulse.
+            let points = self.envelope.points();
+            let reached = points.partition_point(|p| span.position_of(p.pulse()) <= position);
+            points[reached.saturating_sub(1)].pulse() as f64
+        } else {
+            span.grid.pulse_at_frame(position)
+        };
+        let value = parameter.plain(self.envelope.value_at(pulse));
         if self.sent == Some(value) {
             return;
         }

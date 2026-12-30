@@ -22,7 +22,7 @@ pub use runtime::{
     RecordingResult, RecordingStatus,
 };
 pub(crate) use runtime::{RecordingRun, StopCause, audio_offset_ns};
-pub(crate) use schedule::BeatGrid;
+pub(crate) use schedule::{BeatGrid, PulseCursor};
 pub use schedule::{FrameSchedule, RecordSchedule};
 pub use storage::*;
 pub(crate) use worker::{

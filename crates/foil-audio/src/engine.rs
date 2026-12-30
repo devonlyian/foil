@@ -29,8 +29,8 @@ use crate::{
     preview::{PreviewDisk, PreviewPhase, PreviewRequest, PreviewSource, PreviewStatus},
     project::{self, SessionMix},
     recording::{
-        BeatGrid, Capture, InputChoice, InputMeter, InputSetup, RecordingId, RecordingPlan,
-        RecordingResult, RecordingRun, RecordingStatus, StopCause,
+        Capture, InputChoice, InputMeter, InputSetup, RecordingId, RecordingPlan, RecordingResult,
+        RecordingRun, RecordingStatus, StopCause,
     },
     render::{
         Coefficients, EffectGraphs, Gate, RenderLayout, RenderRecording, RenderSetup, Renderer,
@@ -385,7 +385,7 @@ impl Arrangement {
         let plan = Arc::new(Prepared::prepare(
             &self.tracks,
             rate_hz,
-            Arc::clone(&self.controls),
+            self.controls.for_rate(rate_hz),
             wanted,
         )?);
         *self.prepared.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&plan));
@@ -463,7 +463,6 @@ struct Request {
     midi_serial: u64,
     midi_refresh: u64,
     recording: Option<Arc<RecordingRequest>>,
-    tempo_bpm: Option<u16>,
     monitoring: MonitoringSettings,
     // This plan can replace the clip layout in a compatible stream, even if a
     // later transport request reaches the control thread before the edit does.
@@ -669,6 +668,12 @@ impl Client {
         opener: Arc<dyn SourceOpener>,
         mode: InstallMode,
     ) -> Result<(), AudioError> {
+        let retimed = self.mix.tempo != plan.mix.tempo;
+        // A new map needs new clocks, scores and graphs, which a clip edit would keep.
+        let mode = match mode {
+            InstallMode::Edit(range) if retimed => InstallMode::Arrangement(range),
+            mode => mode,
+        };
         let same_fx = self.mix.routing.same_graph(&plan.mix.routing);
         let clip_edit = matches!(mode, InstallMode::Edit(_));
         let retry_effects = matches!(mode, InstallMode::RetryEffects);
@@ -702,7 +707,11 @@ impl Client {
                 "Clip edits require the same project and tracks.",
             ));
         }
-        if !retry_effects && same_fx && old.is_some_and(|old| old.structure == plan.structure) {
+        if !retry_effects
+            && !retimed
+            && same_fx
+            && old.is_some_and(|old| old.structure == plan.structure)
+        {
             return self.sync_mix(&plan.mix, None);
         }
         let (end_ticks, media) = validate_plan(&plan)?;
@@ -738,6 +747,7 @@ impl Client {
                         buses: plan.mix.routing.buses.iter().map(|bus| bus.id).collect(),
                         ..RenderLayout::default()
                     }),
+                    NOMINAL_RATE_HZ,
                 )
             }
         };
@@ -877,7 +887,9 @@ impl Client {
             live,
         )?;
         let changed_graph = !self.mix.routing.same_graph(&mix.routing);
-        if changed_graph {
+        // A new map replaces the clocks and scores, even when the devices stay.
+        let retimed = self.mix.tempo != mix.tempo;
+        if changed_graph || retimed {
             let editors = plan.editors();
             // While the song plays, a plug-in is replaced without a gap instead.
             let is_stopped = !self.request.playing
@@ -892,7 +904,7 @@ impl Client {
                             || is_stopped && editor.can_restore(device)
                     })
                 });
-            if state_only && restore_states(&editors, &self.mix.routing, &mix.routing) {
+            if !retimed && state_only && restore_states(&editors, &self.mix.routing, &mix.routing) {
                 plan.sync_mirrors(&self.mix.routing, &mix.routing)?;
                 plan.routing
                     .lock()
@@ -1121,6 +1133,10 @@ impl Client {
     }
 }
 
+/// The rate of controls that no output has asked for yet. Every output rebuilds the beat grid
+/// at its own rate with [`Coefficients::for_rate`].
+const NOMINAL_RATE_HZ: u32 = 48_000;
+
 fn loop_at_tempo(
     tempo: &TempoMap,
     range: Option<Range<Time>>,
@@ -1130,7 +1146,10 @@ fn loop_at_tempo(
     };
     Ok(Some(LoopRange {
         range_ticks: range.start.ticks()..range.end.ticks(),
-        minimum_ticks: tempo.time_at(1.)?.ticks(),
+        minimum_ticks: tempo
+            .minimum_loop_end(range.start)?
+            .ticks()
+            .saturating_sub(range.start.ticks()),
     }))
 }
 
@@ -1198,21 +1217,17 @@ fn validate_mix(
         (&mix.automation, tracks),
         (&mix.bus_automation, mix.routing.buses.len()),
     ] {
-        if !automation.is_empty()
-            && (automation.len() != slots || !mix.tempo_bpm.is_some_and(|bpm| bpm > 0))
-        {
+        if !automation.is_empty() && (automation.len() != slots || mix.tempo.is_none()) {
             return Err(AudioError::Plan(
-                "Fader automation requires matching mix slots and a positive tempo.",
+                "Fader automation requires matching mix slots and a tempo map.",
             ));
         }
     }
     if !mix.routing.valid(tracks) {
         return Err(AudioError::Plan("Invalid plug-in or FX routing slots."));
     }
-    if !mix.routing.instruments.is_empty() && !mix.tempo_bpm.is_some_and(|bpm| bpm > 0) {
-        return Err(AudioError::Plan(
-            "Plug-in instruments require a positive tempo.",
-        ));
+    if !mix.routing.instruments.is_empty() && mix.tempo.is_none() {
+        return Err(AudioError::Plan("Plug-in instruments require a tempo map."));
     }
     if !live_valid(live, mix)
         || mix
@@ -1369,7 +1384,6 @@ fn read_request(
             at: schedule.start_frame(),
             loop_range: schedule.loop_range(),
             repeat_short: false,
-            tempo_bpm: request.tempo_bpm,
             end: schedule.stop_frame().map_or(ReadEnd::OpenEnded, |end| {
                 ReadEnd::Until(end.saturating_add(delay))
             }),
@@ -1396,7 +1410,6 @@ fn read_request(
         at,
         loop_range,
         repeat_short,
-        tempo_bpm: request.tempo_bpm,
         end,
     }
 }
@@ -1990,7 +2003,6 @@ impl AudioEngine {
         }
         self.session_mix = Some(binding);
         self.tempo = session.tempo().clone();
-        self.client.request.tempo_bpm = Some(self.tempo.bpm());
         self.publish();
         Ok(())
     }
@@ -3383,16 +3395,12 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     .is_some_and(|rec| rec.midi_playback.is_some()),
             ));
             renderer.configure(RenderSetup {
-                controls: Arc::clone(&arrangement.controls),
+                controls: arrangement.controls.for_rate(rate_hz),
                 graphs,
                 midi,
                 monitor,
                 recording,
                 clock_origin,
-                grid: BeatGrid {
-                    rate_hz,
-                    bpm: request.tempo_bpm.unwrap_or(120),
-                },
             });
         }
         if matches!(read, Some(DiskRead::Song(_))) {
@@ -5040,7 +5048,8 @@ mod tests {
                 Arc::from(bytes),
             )
         };
-        plan.mix.tempo_bpm = Some(120);
+        plan.mix.tempo = Some(TempoMap::audio());
+        plan.mix.routing.tempo = plan.mix.tempo.clone();
         plan.mix.routing.sources = vec![vec![], vec![]];
         plan.mix.routing.outputs = vec![None; 2];
         plan.mix.routing.instruments = vec![
@@ -5107,7 +5116,8 @@ mod tests {
             clips: Vec::new(),
         });
         with_au.mix.tracks.push(TrackMix::default());
-        with_au.mix.tempo_bpm = Some(120);
+        with_au.mix.tempo = Some(TempoMap::audio());
+        with_au.mix.routing.tempo = with_au.mix.tempo.clone();
         with_au.mix.routing.sources = vec![vec![], vec![]];
         with_au.mix.routing.outputs = vec![None; 2];
         let device = DeviceId::Plugin("daae03be-195f-4057-91af-501fb9176623".parse().unwrap());
@@ -5996,5 +6006,55 @@ mod tests {
         driver.render(&mut out, 2);
         assert_eq!(out, [0., -1., 0., -1.]);
         assert_eq!(driver.poll().non_finite_samples, 2);
+    }
+
+    #[test]
+    fn tempo_map_loop_minimum_follows_the_beat_at_the_loop_start() {
+        use foil_project::time::{MeterChange, TempoPoint, TempoRate, Transition};
+
+        let point = |pulse, bpm| {
+            TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), Transition::Hold)
+        };
+        // Bar 3 starts at four seconds: 2/2 at 60 BPM, a two-second beat.
+        let map = TempoMap::new(
+            vec![point(0, 120.), point(7_680, 60.)],
+            vec![
+                MeterChange::new(1, 4, 4).unwrap(),
+                MeterChange::new(3, 2, 2).unwrap(),
+            ],
+        )
+        .unwrap();
+        let seconds = |seconds: u64| Time::from_frames(seconds * 48_000, 48_000).unwrap();
+        for (start, beat) in [(0, seconds(1).ticks() / 2), (4, seconds(2).ticks())] {
+            let start = seconds(start);
+            let range = start..Time::from_ticks(start.ticks() + beat);
+            let mut range = loop_at_tempo(&map, Some(range)).unwrap().unwrap();
+            let song_end = seconds(20).ticks();
+            assert!(valid_loop(&range, song_end));
+            range.range_ticks.end -= 1;
+            assert!(!valid_loop(&range, song_end));
+        }
+    }
+
+    #[test]
+    fn tempo_map_change_installs_new_controls_for_the_same_structure() {
+        let mut plan = session(1, 24_000, SourceChannels::Stereo);
+        plan.mix.tempo = Some(TempoMap::audio());
+        plan.mix.routing.tempo = plan.mix.tempo.clone();
+        let mut mix = plan.mix.clone();
+        let (mut driver, _) = driver(plan, |_, _, _| [0.25; 2], 1);
+        let layout = |driver: &Harness| {
+            let plan = driver.engine.client.request.plan.as_ref().unwrap();
+            plan.controls.layout.id
+        };
+        let before = layout(&driver);
+        driver.engine.client.sync_mix(&mix, None).unwrap();
+        assert_eq!(layout(&driver), before);
+
+        mix.tempo = Some(TempoMap::demo());
+        mix.routing.tempo = mix.tempo.clone();
+        driver.engine.client.sync_mix(&mix, None).unwrap();
+        assert_ne!(layout(&driver), before);
+        assert!(driver.engine.client.mix.tempo == mix.tempo);
     }
 }

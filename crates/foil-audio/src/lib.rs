@@ -25,7 +25,7 @@ mod streaming;
 
 use std::{error::Error, ops::Range, sync::Arc};
 
-use foil_project::session::automation::Envelope;
+use foil_project::{session::automation::Envelope, time::TempoMap};
 
 pub use cpal::DeviceId;
 
@@ -209,7 +209,7 @@ pub(crate) struct MixState {
     pub bus_automation: Vec<TrackAutomation>,
     pub clip_gains_db: Vec<f32>,
     pub master: MasterMix,
-    pub tempo_bpm: Option<u16>,
+    pub tempo: Option<TempoMap>,
     pub routing: routing::RoutingPlan,
 }
 

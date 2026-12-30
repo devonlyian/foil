@@ -347,40 +347,115 @@ struct StateEventWire {
     timing: UnitInfo,
 }
 
-/// Musical context at the first frame of the next PCM block. Set it again when tempo, meter, or
-/// transport changes; otherwise the host advances the beat position from the anchor frame.
+/// Musical context at the first frame of the next PCM block, read from the song's tempo map. It holds
+/// until the next one, so set it again wherever tempo, meter, or transport changes; otherwise the
+/// host advances the position from the anchor frame at `tempo_bpm`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Transport {
+    /// The PCM block frame the other positions describe.
     pub anchor_frame: u64,
+    /// The song position at the anchor, in samples.
+    pub timeline_frame: u64,
     pub tempo_bpm: f64,
+    /// The song position at the anchor, in quarter notes.
     pub beat: f64,
+    /// Where the anchor's bar began, in quarter notes.
     pub bar_start_beat: f64,
+    /// The anchor's bar, counted from zero.
+    pub bar_number: u64,
+    /// Samples from the anchor to the first whole quarter note at or after it.
+    pub next_beat_frames: u32,
     pub numerator: u32,
     pub denominator: u32,
     pub moving: bool,
     pub recording: bool,
+    /// The loop in quarter notes.
     pub cycle: Option<(f64, f64)>,
+    /// The same loop in song samples.
+    pub cycle_frames: Option<(u64, u64)>,
     pub changed: bool,
 }
 
+/// Where a block starts in the song.
 #[cfg(any(target_os = "macos", windows))]
+#[derive(Clone, Copy, Debug)]
+struct Position {
+    frame: u64,
+    beat: f64,
+    bar_start_beat: f64,
+    bar_number: u64,
+}
+
 impl Transport {
-    /// The beat at the first frame of `block`, and the beat its bar began at.
-    fn position(&self, block: Block, rate_hz: f64) -> Option<(f64, f64)> {
+    /// Whether every host can be told this context.
+    fn is_valid(&self) -> bool {
+        self.anchor_frame <= EXACT_FRAME_LIMIT
+            && self.timeline_frame <= EXACT_FRAME_LIMIT
+            && self.bar_number <= EXACT_FRAME_LIMIT
+            && self.tempo_bpm.is_finite()
+            && self.tempo_bpm > 0.
+            && self.beat.is_finite()
+            && self.bar_start_beat.is_finite()
+            && self.numerator > 0
+            && self.denominator.is_power_of_two()
+            && self.cycle.is_some() == self.cycle_frames.is_some()
+            && self
+                .cycle
+                .is_none_or(|(start, end)| start.is_finite() && end.is_finite() && start < end)
+            && self
+                .cycle_frames
+                .is_none_or(|(start, end)| start < end && end <= EXACT_FRAME_LIMIT)
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    fn position(&self, block: Block, rate_hz: f64) -> Option<Position> {
         let frames_per_beat = rate_hz * 60. / self.tempo_bpm;
         let moved = if self.moving {
-            (block.first_frame as f64 - self.anchor_frame as f64) / frames_per_beat
+            block.first_frame.saturating_sub(self.anchor_frame)
         } else {
-            0.
+            0
         };
-        let beat = self.beat + moved;
+        let beat = self.beat + moved as f64 / frames_per_beat;
         if !beat.is_finite() || !frames_per_beat.is_finite() || frames_per_beat <= 0. {
             return None;
         }
         let bar_beats = f64::from(self.numerator) * 4. / f64::from(self.denominator);
         let bars = ((beat - self.bar_start_beat) / bar_beats).floor();
-        Some((beat, self.bar_start_beat + bars * bar_beats))
+        Some(Position {
+            frame: self.timeline_frame.saturating_add(moved),
+            beat,
+            bar_start_beat: self.bar_start_beat + bars * bar_beats,
+            bar_number: self.bar_number.saturating_add(bars as u64),
+        })
     }
+}
+
+/// What the Audio Unit host's musical context and transport blocks report.
+#[cfg(all(feature = "test-support", target_os = "macos"))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AudioUnitPosition {
+    pub tempo_bpm: f64,
+    pub numerator: f64,
+    pub denominator: i64,
+    pub beat: f64,
+    pub next_beat_frames: i64,
+    pub bar_start_beat: f64,
+    pub sample_position: f64,
+    pub cycle_start_beat: f64,
+    pub cycle_end_beat: f64,
+}
+
+/// Sends `transport` over the Audio Unit wire and asks the native host's blocks about the block
+/// that starts at `first_frame`.
+#[cfg(all(feature = "test-support", target_os = "macos"))]
+pub fn audio_unit_position(
+    transport: Transport,
+    rate_hz: f64,
+    first_frame: u64,
+) -> Option<AudioUnitPosition> {
+    let json = serde_json::to_vec(&transport).ok()?;
+    process::probe_transport(&json, rate_hz, first_frame)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -794,18 +869,7 @@ impl ChainWorker {
     }
 
     pub fn set_transport(&mut self, transport: Option<Transport>) -> Result<(), Error> {
-        if transport.is_some_and(|context| {
-            context.anchor_frame > EXACT_FRAME_LIMIT
-                || !context.tempo_bpm.is_finite()
-                || context.tempo_bpm <= 0.
-                || !context.beat.is_finite()
-                || !context.bar_start_beat.is_finite()
-                || context.numerator == 0
-                || !context.denominator.is_power_of_two()
-                || context.cycle.is_some_and(|(start, end)| {
-                    !start.is_finite() || !end.is_finite() || end <= start
-                })
-        }) {
+        if transport.is_some_and(|context| !context.is_valid()) {
             return Err(Error::Invalid("invalid plug-in musical context"));
         }
         for segment in &mut self.segments {

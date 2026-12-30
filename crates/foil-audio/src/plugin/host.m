@@ -18,7 +18,7 @@ enum {
     ControlLimit = 64 * 1024 * 1024, StateLimit = ControlLimit / 4 * 3 - 1024, PresetStateLimit = 32 * 1024 * 1024,
     PCMHeader = 28, MIDIHeader = PCMHeader + 4, MIDIEventSize = 7, MIDIEventLimit = 4096,
     ParameterHeader = PCMHeader + 4, ParameterSize = 24, ParameterLimit = 8192,
-    FrameLimit = 65536, ProtocolVersion = 5,
+    FrameLimit = 65536, ProtocolVersion = 6,
 };
 static const uint64_t ExactFrameLimit = UINT64_C(1) << 53;
 
@@ -175,8 +175,8 @@ static NSArray *enumerate(BOOL instrument) {
 
 typedef struct {
     BOOL known, moving, recording, cycling, changed;
-    double anchor, tempo, beat, bar, cycleStart, cycleEnd;
-    uint32_t numerator, denominator;
+    double anchor, timeline, tempo, beat, bar, cycleStart, cycleEnd;
+    uint32_t numerator, denominator, nextBeat;
 } Transport;
 
 typedef struct {
@@ -200,9 +200,12 @@ static BOOL read_transport(id args, Transport *context) {
         return YES;
     }
     if (![args isKindOfClass:NSDictionary.class]) return NO;
-    uint64_t anchor, numerator, denominator;
+    uint64_t anchor, timeline, barNumber, nextBeat, numerator, denominator;
     Transport value = {.known = YES};
     if (!uint_value(args[@"anchor_frame"], &anchor) || anchor > ExactFrameLimit ||
+        !uint_value(args[@"timeline_frame"], &timeline) || timeline > ExactFrameLimit ||
+        !uint_value(args[@"bar_number"], &barNumber) || barNumber > ExactFrameLimit ||
+        !uint_value(args[@"next_beat_frames"], &nextBeat) || nextBeat > UINT32_MAX ||
         !uint_value(args[@"numerator"], &numerator) || numerator < 1 || numerator > UINT32_MAX ||
         !uint_value(args[@"denominator"], &denominator) || denominator < 1 || denominator > UINT32_MAX ||
         (denominator & (denominator - 1)) != 0 ||
@@ -210,13 +213,21 @@ static BOOL read_transport(id args, Transport *context) {
         !float_value(args[@"beat"], &value.beat) || !float_value(args[@"bar_start_beat"], &value.bar) ||
         !is_bool(args[@"moving"]) || !is_bool(args[@"recording"]) || !is_bool(args[@"changed"])) return NO;
     id cycle = args[@"cycle"];
+    id cycleFrames = args[@"cycle_frames"];
+    if ((cycle == NSNull.null) != (cycleFrames == NSNull.null)) return NO;
     if (cycle != NSNull.null) {
+        uint64_t first, end;
+        if (![cycleFrames isKindOfClass:NSArray.class] || [cycleFrames count] != 2 ||
+            !uint_value(cycleFrames[0], &first) || !uint_value(cycleFrames[1], &end) ||
+            first >= end || end > ExactFrameLimit) return NO;
         if (![cycle isKindOfClass:NSArray.class] || [cycle count] != 2 ||
             !float_value(cycle[0], &value.cycleStart) || !float_value(cycle[1], &value.cycleEnd) ||
             value.cycleStart >= value.cycleEnd) return NO;
         value.cycling = YES;
     }
     value.anchor = (double)anchor;
+    value.timeline = (double)timeline;
+    value.nextBeat = (uint32_t)nextBeat;
     value.numerator = (uint32_t)numerator;
     value.denominator = (uint32_t)denominator;
     value.moving = [args[@"moving"] boolValue];
@@ -226,13 +237,19 @@ static BOOL read_transport(id args, Transport *context) {
     return YES;
 }
 
+// Samples the song has moved from the transport's anchor to the block being rendered.
+static double moved_frames(const RenderContext *context) {
+    return context->transport.moving ? context->position - context->transport.anchor : 0.0;
+}
+
 static void install_context(AUAudioUnit *unit, RenderContext *context) {
     unit.musicalContextBlock = ^BOOL(double *tempo, double *numerator, NSInteger *denominator,
                                     double *beat, NSInteger *nextBeat, double *bar) {
         Transport value = context->transport;
         if (!value.known) return NO;
         double samplesPerBeat = context->rate * 60.0 / value.tempo;
-        double position = value.beat + (value.moving ? (context->position - value.anchor) / samplesPerBeat : 0.0);
+        double moved = moved_frames(context);
+        double position = value.beat + moved / samplesPerBeat;
         if (!isfinite(position) || samplesPerBeat <= 0 || !isfinite(samplesPerBeat)) return NO;
         double measureBeats = (double)value.numerator * 4.0 / value.denominator;
         if (tempo) *tempo = value.tempo;
@@ -240,7 +257,9 @@ static void install_context(AUAudioUnit *unit, RenderContext *context) {
         if (denominator) *denominator = value.denominator;
         if (beat) *beat = position;
         if (nextBeat) {
-            double offset = (ceil(position) - position) * samplesPerBeat;
+            // The map gave the first beat after the anchor; later beats of this run keep its tempo.
+            double offset = moved <= value.nextBeat ? value.nextBeat - moved
+                                                    : (ceil(position) - position) * samplesPerBeat;
             if (offset >= (double)NSIntegerMax) return NO;
             *nextBeat = (NSInteger)llround(offset);
         }
@@ -257,12 +276,48 @@ static void install_context(AUAudioUnit *unit, RenderContext *context) {
             if (value.recording) *flags |= AUHostTransportStateRecording;
             if (value.cycling) *flags |= AUHostTransportStateCycling;
         }
-        if (position) *position = context->position;
+        if (position) *position = value.known ? value.timeline + moved_frames(context) : context->position;
         if (cycleStart) *cycleStart = value.cycleStart;
         if (cycleEnd) *cycleEnd = value.cycleEnd;
         return YES;
     };
 }
+
+#ifdef FOIL_TEST_SUPPORT
+// Holds the blocks install_context gives a unit, so a test can call them.
+@interface FoilContextProbe : NSObject
+@property(nonatomic, copy) AUHostMusicalContextBlock musicalContextBlock;
+@property(nonatomic, copy) AUHostTransportStateBlock transportStateBlock;
+@end
+@implementation FoilContextProbe
+@end
+
+// Mirrors plugin::AudioUnitPosition.
+typedef struct {
+    double tempo, numerator;
+    int64_t denominator;
+    double beat;
+    int64_t nextBeat;
+    double bar, sample, cycleStart, cycleEnd;
+} FoilTestPosition;
+
+bool foil_au_test_transport(const uint8_t *json, size_t length, double rate, double firstFrame,
+                            FoilTestPosition *out) {
+    @autoreleasepool {
+        id args = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:length] options:0 error:nil];
+        RenderContext context = {.rate = rate, .position = firstFrame};
+        if (!args || !read_transport(args, &context.transport)) return false;
+        FoilContextProbe *probe = [FoilContextProbe new];
+        install_context((AUAudioUnit *)(id)probe, &context);
+        NSInteger denominator = 0, nextBeat = 0;
+        if (!probe.musicalContextBlock(&out->tempo, &out->numerator, &denominator, &out->beat, &nextBeat, &out->bar) ||
+            !probe.transportStateBlock(NULL, &out->sample, &out->cycleStart, &out->cycleEnd)) return false;
+        out->denominator = denominator;
+        out->nextBeat = nextBeat;
+        return true;
+    }
+}
+#endif
 
 static NSDictionary *read_state_bytes(NSData *bytes) {
     if (bytes.length < 8 || bytes.length > StateLimit || memcmp(bytes.bytes, "bplist00", 8)) return nil;

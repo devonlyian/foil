@@ -1,6 +1,7 @@
 //! The VST3 plug-ins that `vst3_host.rs` loads: an effect whose controls are a separate object, an
-//! instrument that is one object, a plug-in that crashes when it is created, and two effects that
-//! add their second input, stereo or mono, to the first.
+//! instrument that is one object, a plug-in that crashes when it is created, two effects that
+//! add their second input, stereo or mono, to the first, and a clock that plays back the process
+//! context it is told.
 //!
 //! Values run from 0 to 1, and one half stands for a gain of 1. The mode parameter makes the
 //! effect misbehave; see `Mode`.
@@ -38,6 +39,8 @@ use vst3::{
             MediaTypes_::kEvent,
             ParamID, ParamValue, ParameterInfo,
             ParameterInfo_::ParameterFlags_::{kCanAutomate, kIsReadOnly},
+            ProcessContext,
+            ProcessContext_::StatesAndFlags_::{kCycleActive, kPlaying, kRecording},
             ProcessData, ProcessSetup, ProgramListID, ProgramListInfo,
             RestartFlags_::{kIoChanged, kLatencyChanged, kReloadComponent},
             RoutingInfo, SpeakerArr, SpeakerArrangement, String128, TChar, UnitID, UnitInfo,
@@ -54,7 +57,8 @@ const TONE: TUID = uid(0x464F_494C, 0x4649_5854, 0x5552_4500, 0x0000_0003);
 const CRASH: TUID = uid(0x464F_494C, 0x4649_5854, 0x5552_4500, 0x0000_0004);
 const KEY: TUID = uid(0x464F_494C, 0x4649_5854, 0x5552_4500, 0x0000_0005);
 const MONO_KEY: TUID = uid(0x464F_494C, 0x4649_5854, 0x5552_4500, 0x0000_0006);
-const CLASSES: [(TUID, &str, &str, &str); 6] = [
+const CLOCK: TUID = uid(0x464F_494C, 0x4649_5854, 0x5552_4500, 0x0000_0007);
+const CLASSES: [(TUID, &str, &str, &str); 7] = [
     (
         GAIN,
         "Audio Module Class",
@@ -84,6 +88,12 @@ const CLASSES: [(TUID, &str, &str, &str); 6] = [
         MONO_KEY,
         "Audio Module Class",
         "Fixture Mono Key",
+        "Fx|Dynamics|Stereo",
+    ),
+    (
+        CLOCK,
+        "Audio Module Class",
+        "Fixture Clock",
         "Fx|Dynamics|Stereo",
     ),
 ];
@@ -1096,8 +1106,10 @@ impl IMidiMappingTrait for Tone {
     }
 }
 
-/// Passes its main input on and adds the second one, once the host turns that on.
+/// Passes its main input on and adds the second one, once the host turns that on. As a clock it
+/// puts out what it was told about the block instead.
 struct Key {
+    clock: bool,
     values: Values,
     handler: RefCell<Option<ComPtr<IComponentHandler>>>,
     rate_hz: Cell<f64>,
@@ -1112,8 +1124,9 @@ impl Class for Key {
 }
 
 impl Key {
-    fn new(side_channels: i32) -> Self {
+    fn new(side_channels: i32, clock: bool) -> Self {
         Self {
+            clock,
             values: Values::new(&GAIN_LIST),
             handler: RefCell::default(),
             rate_hz: Cell::new(0.),
@@ -1155,6 +1168,16 @@ impl Key {
             for (output, main) in output.iter_mut().zip(&main) {
                 output.copy_from_slice(main);
             }
+            if self.clock {
+                let heard = data.processContext.as_ref().map(observed);
+                for output in &mut output {
+                    output.fill(0.);
+                    for (sample, value) in output.iter_mut().zip(heard.iter().flatten()) {
+                        *sample = *value as f32;
+                    }
+                }
+                return kResultOk;
+            }
             if self.side_active.get() && data.numInputs > 1 {
                 let bus = &*data.inputs.add(1);
                 if bus.numChannels != self.inputs[1] {
@@ -1173,6 +1196,28 @@ impl Key {
         }
         kResultOk
     }
+}
+
+/// What a clock was told about its block, one value per frame: the sample position, beat, bar
+/// start, tempo, meter, loop beats and flags.
+fn observed(context: &ProcessContext) -> [f64; 9] {
+    let flags = [kPlaying, kRecording, kCycleActive]
+        .iter()
+        .enumerate()
+        .filter(|&(_, &flag)| context.state & flag != 0)
+        .map(|(bit, _)| f64::from(1_u8 << bit))
+        .sum();
+    [
+        context.projectTimeSamples as f64,
+        context.projectTimeMusic,
+        context.barPositionMusic,
+        context.tempo,
+        context.timeSigNumerator.into(),
+        context.timeSigDenominator.into(),
+        context.cycleStartMusic,
+        context.cycleEndMusic,
+        flags,
+    ]
 }
 
 component!(Key, notes: 0, saved: &SAVED);
@@ -1214,8 +1259,9 @@ impl IPluginFactoryTrait for Factory {
                 .to_com_ptr::<FUnknown>(),
                 TONE => ComWrapper::new(Tone::new()).to_com_ptr::<FUnknown>(),
                 CRASH => std::process::abort(),
-                KEY => ComWrapper::new(Key::new(2)).to_com_ptr::<FUnknown>(),
-                MONO_KEY => ComWrapper::new(Key::new(1)).to_com_ptr::<FUnknown>(),
+                KEY => ComWrapper::new(Key::new(2, false)).to_com_ptr::<FUnknown>(),
+                MONO_KEY => ComWrapper::new(Key::new(1, false)).to_com_ptr::<FUnknown>(),
+                CLOCK => ComWrapper::new(Key::new(2, true)).to_com_ptr::<FUnknown>(),
                 _ => None,
             };
             made.map_or(kInvalidArgument, |made| {

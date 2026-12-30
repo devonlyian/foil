@@ -70,8 +70,8 @@ pub(super) struct Segment {
     pub(super) beat: f64,
     pub(super) time: Time,
     seconds: f64,
-    bpm: f64,
-    slope: f64,
+    pub(super) bpm: f64,
+    pub(super) slope: f64,
 }
 
 pub(super) fn ticks(value: f64) -> Result<Time, TimeError> {

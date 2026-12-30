@@ -16,7 +16,9 @@ static ALLOCATOR: foil_audio::CallbackAllocator = foil_audio::CallbackAllocator;
 use foil_audio::{
     AudioEngine, BufferChoice, EffectFailureKind, EffectSlotState, EngineStatus, ExportDepth,
     ExportError, ExportJob, ExportRange, ExportSettings, ManualOutput, MidiMessage, PrintJob,
-    plugin::{self, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent, UnitSpec},
+    plugin::{
+        self, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent, Transport, UnitSpec,
+    },
 };
 use foil_dsp::wav::{SampleFormat, WavReader, WavSpec, WavWriter};
 use foil_project::{
@@ -43,6 +45,7 @@ const BLOCK: usize = 256;
 const GAIN: &str = "org.foil.fixture.gain";
 const TONE: &str = "org.foil.fixture.tone";
 const SIDECHAIN: &str = "org.foil.fixture.sidechain";
+const CLOCK: &str = "org.foil.fixture.clock";
 const GAIN_VALUE: u64 = 1;
 const GAIN_LATENCY: u64 = 2;
 const GAIN_TRIM: u64 = 3;
@@ -1677,4 +1680,117 @@ fn round_trip_time() {
         times[times.len() * 99 / 100],
         times[times.len() - 1]
     );
+}
+
+/// A transport anchored at the block that `sequence` numbers, with the song at `timeline_frame`.
+fn transport(
+    sequence: u64,
+    timeline_frame: u64,
+    tempo_bpm: f64,
+    beat: f64,
+    (bar_start_beat, bar_number, numerator): (f64, u64, u32),
+) -> Transport {
+    Transport {
+        anchor_frame: sequence * BLOCK as u64,
+        timeline_frame,
+        tempo_bpm,
+        beat,
+        bar_start_beat,
+        bar_number,
+        next_beat_frames: (f64::from(RATE) * 60. / tempo_bpm) as u32,
+        numerator,
+        denominator: 4,
+        moving: true,
+        recording: false,
+        cycle: None,
+        cycle_frames: None,
+        changed: true,
+    }
+}
+
+/// Processes one block and checks what the clock was told about it.
+fn assert_heard(worker: &mut ChainWorker, sequence: u64, expected: [f64; 12]) {
+    let input = [[0.; 2]; BLOCK];
+    let mut output = [[f32::NAN; 2]; BLOCK];
+    worker
+        .process(
+            1,
+            sequence,
+            sequence * BLOCK as u64,
+            input.as_flattened(),
+            None,
+            output.as_flattened_mut(),
+        )
+        .unwrap();
+    for (field, (heard, expected)) in output.iter().zip(expected).enumerate() {
+        assert!(
+            (f64::from(heard[0]) - expected).abs() < 1e-4,
+            "block {sequence}, value {field}: {} instead of {expected}",
+            heard[0]
+        );
+    }
+}
+
+#[test]
+fn tempo_map_transport_reaches_a_clap_plugin_in_its_process() {
+    setup();
+    let mut worker = worker(&[fresh(CLOCK)]);
+    let tell = |worker: &mut ChainWorker, context| worker.set_transport(Some(context)).unwrap();
+    // 120 BPM in 4/4 up to bar 3 at sample 192000, then 60 BPM in 3/4.
+    let before = 8. - 256. / 24_000.;
+    tell(&mut worker, transport(0, 191_744, 120., before, (4., 1, 4)));
+    assert_heard(
+        &mut worker,
+        0,
+        [191_744., before, 4., 120., 4., 4., 0., 0., 1., 1., 0., 0.],
+    );
+
+    // A seek to five seconds.
+    tell(&mut worker, transport(1, 240_000, 60., 9., (8., 2, 3)));
+    assert_heard(
+        &mut worker,
+        1,
+        [240_000., 9., 8., 60., 3., 4., 0., 0., 1., 2., 0., 0.],
+    );
+
+    // The position and the bar advance from the anchor without being told again.
+    let near = 11. - 128. / 48_000.;
+    tell(&mut worker, transport(2, 335_872, 60., near, (8., 2, 3)));
+    assert_heard(
+        &mut worker,
+        2,
+        [335_872., near, 8., 60., 3., 4., 0., 0., 1., 2., 0., 0.],
+    );
+    let past = 11. + 128. / 48_000.;
+    assert_heard(
+        &mut worker,
+        3,
+        [336_128., past, 11., 60., 3., 4., 0., 0., 1., 3., 0., 0.],
+    );
+
+    // Back at the loop start. The loop ends nine quarters and 240000 samples in, which the
+    // tempo at this point alone would not give.
+    let mut looped = transport(4, 0, 120., 0., (0., 0, 4));
+    looped.recording = true;
+    looped.cycle = Some((0., 9.));
+    looped.cycle_frames = Some((0, 240_000));
+    tell(&mut worker, looped);
+    assert_heard(
+        &mut worker,
+        4,
+        [0., 0., 0., 120., 4., 4., 0., 9., 7., 0., 0., 240_000.],
+    );
+
+    // Halfway down a ramp from 120 to 60 BPM, stopped: the sample is not the beat at 90 BPM.
+    let mut stopped = transport(5, 55_235, 90., 2., (0., 0, 4));
+    stopped.moving = false;
+    tell(&mut worker, stopped);
+    for sequence in [5, 6] {
+        assert_heard(
+            &mut worker,
+            sequence,
+            [55_235., 2., 0., 90., 4., 4., 0., 0., 0., 0., 0., 0.],
+        );
+    }
+    worker.close().unwrap();
 }

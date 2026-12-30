@@ -115,6 +115,61 @@ impl Hash for TempoMap {
 impl TempoMap {
     pub const BEATS_PER_BAR: u8 = 4;
 
+    /// Quarter position, rounded start, BPM and BPM per quarter of each linear piece.
+    pub fn linear_segments(&self) -> impl Iterator<Item = (f64, Time, f64, f64)> + '_ {
+        self.0
+            .segments
+            .iter()
+            .map(|s| (s.beat, s.time, s.bpm, s.slope))
+    }
+
+    pub fn minimum_loop_end(&self, start: Time) -> Result<Time, TimeError> {
+        let quarter = self.beat_at(start);
+        let mut pulse = self.pulse_at(start)?;
+        if pulse != 0 && self.time_at_pulse(pulse)? > start {
+            pulse -= 1;
+        }
+        let meter = self.meter_at(pulse);
+        self.time_at(quarter + 4. / f64::from(meter.denominator()))
+    }
+
+    /// Stable recovery identity independent of derived floating-point tables.
+    pub fn digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update((self.points().len() as u32).to_le_bytes());
+        for point in self.points() {
+            hash.update(point.pulse().to_le_bytes());
+            hash.update(point.rate().nano_bpm().to_le_bytes());
+            match point.transition() {
+                Transition::Hold => hash.update([0]),
+                Transition::Ramp { bend, end } => {
+                    hash.update([1, bend as u8, u8::from(end.is_some())]);
+                    if let Some(end) = end {
+                        hash.update(end.nano_bpm().to_le_bytes());
+                    }
+                }
+                Transition::Section {
+                    bend,
+                    from_ppb,
+                    to_ppb,
+                    end,
+                } => {
+                    hash.update([2, bend as u8]);
+                    hash.update(from_ppb.to_le_bytes());
+                    hash.update(to_ppb.to_le_bytes());
+                    hash.update(end.nano_bpm().to_le_bytes());
+                }
+            }
+        }
+        hash.update((self.meters().len() as u32).to_le_bytes());
+        for meter in self.meters() {
+            hash.update(meter.bar().to_le_bytes());
+            hash.update([meter.numerator(), meter.denominator()]);
+        }
+        hash.finalize().into()
+    }
+
     pub fn audio() -> Self {
         Self::with_bpm(120)
     }

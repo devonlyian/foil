@@ -340,12 +340,12 @@ impl BuiltInEffect {
 
 /// The time between the repeats of a delay with these values of Note and Time. A note too long to
 /// keep at a slow tempo is halved until it fits, which stays in time.
-pub fn delay_seconds(note: f32, time_ms: f32, bpm: u16) -> f32 {
+pub fn delay_seconds(note: f32, time_ms: f32, bpm: f64) -> f32 {
     let beats = (note as usize)
         .checked_sub(1)
         .and_then(|index| NOTE_BEATS.get(index));
     let mut seconds = beats.map_or(time_ms / 1_000., |beats| {
-        beats * 60. / f32::from(bpm.max(1))
+        (f64::from(*beats) * 60. / bpm.max(1.)) as f32
     });
     while seconds > LONGEST_DELAY_SECONDS {
         seconds /= 2.;
@@ -484,13 +484,15 @@ mod tests {
     #[test]
     fn a_delay_follows_the_tempo_or_its_own_time() {
         for (note, time_ms, bpm, expected) in [
-            (9., 250., 120, 0.5),
-            (8., 250., 120, 0.375),
+            (9., 250., 120., 0.5),
+            (8., 250., 120., 0.375),
             // 240 s, halved six times.
-            (14., 250., 1, 3.75),
-            (0., 250., 120, 0.25),
-            (0., 4_000., 120, 4.),
-            (1., 250., u16::MAX, 0.001),
+            (14., 250., 1., 3.75),
+            (0., 250., 120., 0.25),
+            (0., 4_000., 120., 4.),
+            (1., 250., 65_535., 0.001),
+            // Fractional tempos keep their precision.
+            (9., 250., 92.5, 60. / 92.5),
         ] {
             let seconds = delay_seconds(note, time_ms, bpm);
             assert!(

@@ -1334,6 +1334,10 @@ pub enum EditError {
     #[error("Clip {0:?} cannot stretch this far. Choose a closer tempo or Follow.")]
     StretchRange(ClipId),
     #[error(
+        "The playback speed cannot place the end within one frame. Choose a nearby end or split the clip."
+    )]
+    FitPrecision,
+    #[error(
         "The fade between {0:?} and {1:?} no longer fits. Shorten it before changing the timing."
     )]
     TimingFade(ClipId, ClipId),

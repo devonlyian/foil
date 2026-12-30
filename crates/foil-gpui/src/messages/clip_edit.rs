@@ -100,6 +100,9 @@ catalog! { "clip_edit":
     const STRETCH_RANGE =
         "Clip {clip} cannot stretch this far. Choose a closer tempo or Follow.",
         "{clip} 클립의 길이 조정 범위를 벗어났습니다. 더 가까운 템포나 시작만 따라가기를 선택하세요.";
+    const FIT_PRECISION =
+        "The playback speed cannot place the end within one frame. Choose a nearby end or split the clip.",
+        "재생 속도 조절로 끝 위치를 한 프레임 이내로 맞출 수 없습니다. 가까운 끝 위치를 선택하거나 클립을 나누세요.";
     const TOO_MANY_LAYERS =
         "Too many simultaneous audio layers on {track}. Turn off Play overlaps or move a clip.",
         "{track} 트랙에서 동시에 재생할 수 있는 오디오 수를 초과했습니다. 겹친 오디오 함께 재생을 끄거나 클립을 옮기세요.";
@@ -472,6 +475,7 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         EditError::EmptySelection => EMPTY_SELECTION,
         EditError::TrackBounds => TRACK_BOUNDS,
         EditError::ClipBounds => CLIP_BOUNDS,
+        EditError::FitPrecision => FIT_PRECISION,
         EditError::FadeBounds => FADE_BOUNDS,
         EditError::CrossfadeBoundary => CROSSFADE_BOUNDARY,
         EditError::Exhausted => IDS_EXHAUSTED,

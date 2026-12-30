@@ -3,8 +3,8 @@
 use std::{collections::HashSet, ops::Range, sync::Arc};
 
 use super::{
-    AudioAnchor, AudioPlacement, AudioTempo, FileTiming, PinnedWarp, TimingAction, TimingEdit,
-    warp_error,
+    AudioAnchor, AudioPlacement, AudioTempo, BeatAnchor, FileTiming, PinnedWarp, TimingAction,
+    TimingEdit, warp_error,
 };
 use crate::{
     session::{Base, ClipId, ClipSpan, EditError, Material, MediaId, MediaSource, Session},
@@ -53,7 +53,83 @@ fn quarter_anchor(quarter: f64) -> Result<AudioAnchor, EditError> {
     Ok(AudioAnchor::Quarter(value as u64))
 }
 
+/// The grid's quarter position at `source`, counted from its first beat. The outer
+/// intervals continue beyond the detected beats.
+fn grid_quarters(beats: &[BeatAnchor], source: Time) -> f64 {
+    let next = beats
+        .partition_point(|beat| beat.source() <= source)
+        .clamp(1, beats.len() - 1);
+    let (a, b) = (beats[next - 1], beats[next]);
+    let part =
+        (source.seconds() - a.source().seconds()) / (b.source().seconds() - a.source().seconds());
+    (a.pulse() as f64 + part * (b.pulse() - a.pulse()) as f64) / MIDI_PPQ as f64
+}
+
+/// The song bar line nearest to `pulse`. Before the song the first signature continues.
+fn nearest_bar_line(map: &TempoMap, pulse: f64) -> i64 {
+    if pulse < 0. {
+        let bar = map.meters()[0].bar_pulses() as f64;
+        return ((pulse / bar).round() * bar) as i64;
+    }
+    let floor = pulse as u64;
+    let meter = map.meter_at(floor);
+    let position = map.position(floor);
+    let start =
+        floor - u64::from(position.beat() - 1) * meter.beat_pulses() - u64::from(position.offset());
+    let next = start + meter.bar_pulses();
+    if next as f64 - pulse < pulse - start as f64 {
+        next as i64
+    } else {
+        start as i64
+    }
+}
+
+/// Whether a bar starts at `pulse`, which may lie before the song.
+fn is_bar_line(map: &TempoMap, pulse: i64) -> bool {
+    match u64::try_from(pulse) {
+        Ok(pulse) => {
+            let position = map.position(pulse);
+            position.beat() == 1 && position.offset() == 0
+        }
+        Err(_) => pulse
+            .unsigned_abs()
+            .is_multiple_of(map.meters()[0].bar_pulses()),
+    }
+}
+
 impl Session {
+    /// Where the first detected downbeat inside an audio clip sounds.
+    ///
+    /// A file stores no signature: its bars are those of the song, laid from the bar line
+    /// nearest to where the file's first detected downbeat sounds, through later meter changes.
+    pub fn downbeat_sync(&self, id: ClipId) -> Option<Time> {
+        let event = self.event(id).ok()?;
+        let file = self
+            .media
+            .binary_search_by_key(&event.media, MediaSource::id)
+            .ok()
+            .and_then(|index| self.media[index].file_timing());
+        let FileTiming::Grid(beats) = event.placement.effective_timing(file)? else {
+            return None;
+        };
+        let source = event.placement.source();
+        let origin = nearest_bar_line(
+            &self.tempo,
+            (self.tempo.beat_at(event.time.start)
+                - grid_quarters(beats, source.start) / event.speed())
+                * MIDI_PPQ as f64,
+        );
+        let first = beats.partition_point(|beat| beat.source() < source.start);
+        let downbeat = beats[first..]
+            .iter()
+            .take_while(|beat| beat.source() < source.end)
+            .find(|beat| is_bar_line(&self.tempo, origin + beat.pulse() as i64))?;
+        self.clips[event.index]
+            .audio_warp()?
+            .song_at(downbeat.source())
+            .ok()
+    }
+
     fn event(&self, id: ClipId) -> Result<Event, EditError> {
         let index = self
             .clips
@@ -101,36 +177,40 @@ impl Session {
             return Err(EditError::ClipBounds);
         }
         let event = self.event(id)?;
-        let file = self
-            .media
-            .binary_search_by_key(&event.media, MediaSource::id)
-            .ok()
-            .and_then(|index| self.media[index].file_timing());
+        let media = self.media(event.media).ok_or(EditError::ClipBounds)?;
+        let rate_hz = media.fingerprint().rate_hz();
+        let file = media.file_timing();
         // The musical clock that currently decides the event's length, if any.
         let clock = (event.mode == AudioTempo::Stretch && !event.pinned())
-            .then(|| event.placement.take_timing().or(file))
+            .then(|| event.placement.effective_timing(file))
             .flatten();
         if define_file && event.mode != AudioTempo::Stretch {
             return Err(EditError::Invalid);
         }
-        if range == event.time && (!define_file || matches!(clock, Some(FileTiming::Constant(_)))) {
+        // A take's or a pasted passage's own clock does not define the file.
+        let defined = !event.pinned() && matches!(file, Some(FileTiming::Constant(_)));
+        if range == event.time && (!define_file || defined) {
             return Ok(());
         }
         let source = event.placement.source();
         let quarters =
             |time: &Range<Time>| self.tempo.beat_at(time.end) - self.tempo.beat_at(time.start);
         if define_file {
-            let speed = event.speed();
+            // The rate is derived from the speed as stored, so the length stays exact.
+            let speed = ppm(event.speed());
             let seconds = source.end.seconds() - source.start.seconds();
-            let rate = TempoRate::from_bpm(60. * quarters(&range) * speed / seconds)
-                .map_err(|_| EditError::StretchRange(id))?;
+            let rate = TempoRate::from_bpm(
+                60. * quarters(&range) * (f64::from(speed) / UNIT_SPEED) / seconds,
+            )
+            .map_err(|_| EditError::StretchRange(id))?;
             let anchor = if range.start == event.time.start && !event.pinned() {
                 event.placement.anchor().clone()
             } else {
                 AudioAnchor::quarter_at(&self.tempo, range.start)
                     .map_err(EditError::InvalidTiming)?
             };
-            let next = AudioPlacement::new(source, anchor, None, ppm(speed))
+            let take = event.placement.take_timing().cloned();
+            let next = AudioPlacement::new(source, anchor, take, speed)
                 .map_err(|error| warp_error(id, error))?;
             self.set_placement(event.index, next);
             self.set_file_timing(event.media, Some(FileTiming::Constant(rate)))?;
@@ -158,15 +238,22 @@ impl Session {
                 speed,
             )
             .map_err(|error| warp_error(id, error))?;
-            if next == event.placement {
-                return Ok(());
+            if next != event.placement {
+                self.set_placement(event.index, next);
+                self.reproject_audio()?;
             }
-            self.set_placement(event.index, next);
-            self.reproject_audio()?;
         }
-        let start = self.event(id)?.time.start;
-        if start.ticks().abs_diff(range.start.ticks()) > START_SLACK {
+        let actual = self.clips[event.index]
+            .time_range()
+            .ok_or(EditError::ClipBounds)?;
+        if actual.start.ticks().abs_diff(range.start.ticks()) > START_SLACK {
             return Err(self.held_by_fade(id));
+        }
+        // Rounding a long event's speed to whole ppm can miss the target by many frames.
+        if actual.end.ticks().abs_diff(range.end.ticks())
+            > crate::time::TICKS_PER_SECOND / u64::from(rate_hz)
+        {
+            return Err(EditError::FitPrecision);
         }
         Ok(())
     }
@@ -174,10 +261,9 @@ impl Session {
     /// Stores a detected beat grid on the event's file. A stretched event also moves so that
     /// the first downbeat it contains lands on the nearest bar.
     pub(super) fn detect(&mut self, id: ClipId, timing: FileTiming) -> Result<(), EditError> {
-        let FileTiming::Grid(beats) = &timing else {
+        if !matches!(timing, FileTiming::Grid(_)) {
             return Err(EditError::Invalid);
-        };
-        let beats = Arc::clone(beats);
+        }
         let media = self.event(id)?.media;
         self.set_file_timing(media, Some(timing))?;
         let event = self.event(id)?;
@@ -185,44 +271,24 @@ impl Session {
             return Ok(());
         }
         let map = self.tempo.clone();
-        let bar_pulses = map
-            .meter_at(
-                map.pulse_at(event.time.start)
-                    .map_err(EditError::InvalidTiming)?,
-            )
-            .bar_pulses();
-        let source = event.placement.source();
-        let Some(sync) = beats
-            .iter()
-            .find(|beat| beat.pulse() % bar_pulses == 0 && source.contains(&beat.source()))
-            .map(|beat| beat.source())
-        else {
-            return Ok(());
-        };
         // A pasted passage follows its own clock; fitting the file releases it.
-        let placement = if event.pinned() {
-            AudioPlacement::new(
-                source,
+        if event.pinned() {
+            let released = AudioPlacement::new(
+                event.placement.source(),
                 AudioAnchor::quarter_at(&map, event.time.start)
                     .map_err(EditError::InvalidTiming)?,
-                None,
+                event.placement.take_timing().cloned(),
                 ppm(event.speed()),
             )
-            .map_err(|error| warp_error(id, error))?
-        } else {
-            event.placement.clone()
-        };
-        if event.pinned() {
-            self.set_placement(event.index, placement.clone());
+            .map_err(|error| warp_error(id, error))?;
+            self.set_placement(event.index, released);
             self.reproject_audio()?;
         }
+        let Some(sync_time) = self.downbeat_sync(id) else {
+            return Ok(());
+        };
         let event = self.event(id)?;
-        let clip = &self.clips[event.index];
-        let sync_time = clip
-            .audio_warp()
-            .ok_or(EditError::ClipBounds)?
-            .song_at(sync)
-            .map_err(|error| warp_error(id, error))?;
+        let placement = &event.placement;
         let sync_quarter = map.beat_at(sync_time);
         let start_quarter = map.beat_at(event.time.start);
         let pulse = map.pulse_at(sync_time).map_err(EditError::InvalidTiming)?;
@@ -263,14 +329,19 @@ impl Session {
     /// Re-expresses the event, and every piece crossfaded with it, so that `map` leaves what
     /// is heard where it is. File data and takes stay as they are.
     fn hold_under(&mut self, id: ClipId, map: &TempoMap) -> Result<(), EditError> {
+        let mut links: Vec<(ClipId, ClipId)> = self
+            .crossfades
+            .iter()
+            .flat_map(|fade| [(fade.left, fade.right), (fade.right, fade.left)])
+            .collect();
+        links.sort_unstable();
         let mut held = HashSet::from([id]);
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
-            for fade in self.crossfades.iter() {
-                for (near, far) in [(fade.left, fade.right), (fade.right, fade.left)] {
-                    if near == id && held.insert(far) {
-                        pending.push(far);
-                    }
+            let first = links.partition_point(|&(near, _)| near < id);
+            for &(_, far) in links[first..].iter().take_while(|&&(near, _)| near == id) {
+                if held.insert(far) {
+                    pending.push(far);
                 }
             }
         }
@@ -287,7 +358,7 @@ impl Session {
                 .ok()
                 .and_then(|index| self.media[index].file_timing());
             let clock = (event.mode == AudioTempo::Stretch)
-                .then(|| event.placement.take_timing().or(file))
+                .then(|| event.placement.effective_timing(file))
                 .flatten()
                 .cloned();
             let next = match clock {
@@ -305,7 +376,7 @@ impl Session {
                             start,
                             warp: Arc::new(pinned),
                         },
-                        None,
+                        event.placement.take_timing().cloned(),
                         UNIT_SPEED as u32,
                     )
                 }
@@ -419,6 +490,28 @@ mod tests {
     }
 
     #[test]
+    fn tempo_map_review_long_clip_fit_rejects_unrepresentable_end_times() {
+        let mut session = Session::empty();
+        add(
+            &mut session,
+            vec![source("long.wav", 48_000, 3600 * 48_000)],
+            at(0),
+            NEW_TRACK,
+        );
+        let id = session.clips()[0].id();
+        let before = session.song_snapshot();
+        for end in [3600.001, 3600.005] {
+            assert_eq!(
+                apply(&mut session, fit(id, 0., end, false)),
+                Err(EditError::FitPrecision)
+            );
+            assert!(before.matches(&session));
+        }
+        apply(&mut session, fit(id, 0., 3600.0036, false)).unwrap();
+        range(&session, 0, 0., 3600.0036);
+    }
+
+    #[test]
     fn tempo_map_fit_changes_only_the_event_speed() {
         let (mut session, clips) = song(2, 0, AudioTempo::Fixed);
         let old = session.song_snapshot();
@@ -475,6 +568,122 @@ mod tests {
         range(&session, 0, 0., 4.);
         range(&session, 1, 2., 3.);
         assert_eq!(session.clips()[0].placement().unwrap().speed_ppm(), 250_000);
+    }
+
+    fn place(
+        session: &mut Session,
+        clip: ClipId,
+        source: Range<Time>,
+        anchor: AudioAnchor,
+        take_timing: Option<FileTiming>,
+    ) {
+        let index = session.event(clip).unwrap().index;
+        let placement = AudioPlacement::new(source, anchor, take_timing, 1_000_000).unwrap();
+        session.set_placement(index, placement);
+        session.reproject_audio().unwrap();
+    }
+
+    #[test]
+    fn tempo_map_review_downbeats_follow_song_meter_changes_from_the_file_start() {
+        let mut session = Session::empty();
+        add(
+            &mut session,
+            vec![source("long.wav", 48_000, 480_000)],
+            at(0),
+            NEW_TRACK,
+        );
+        let track = session.clips()[0].channel();
+        let clip = session.clips()[0].id();
+        apply(
+            &mut session,
+            TimingChange::TrackMode(track, AudioTempo::Stretch),
+        )
+        .unwrap();
+        // 4/4 in bar 1, then 3/4: bar lines at pulses 0, 3840, 6720, 9600.
+        let meter = crate::time::MeterChange::new(2, 3, 4).unwrap();
+        let map = session.tempo().with_meter(None, meter).unwrap();
+        apply(&mut session, TimingChange::Map(map)).unwrap();
+        // Trimmed 4800 pulses into the file, which still starts with the song.
+        place(
+            &mut session,
+            clip,
+            seconds(2.5)..seconds(10.),
+            quarter_anchor(5.).unwrap(),
+            None,
+        );
+        let beats: Vec<_> = (0..20_u64)
+            .map(|beat| (beat as f64 * 0.5, beat * 960))
+            .collect();
+        let change = TimingChange::Detect {
+            clip,
+            timing: grid(&beats),
+        };
+        apply(&mut session, change).unwrap();
+        range(&session, 0, 2.5, 10.);
+        near(session.downbeat_sync(clip).unwrap(), 3.5);
+
+        // A file starting in the 3/4 part counts in threes from its own first beat.
+        place(
+            &mut session,
+            clip,
+            seconds(1.)..seconds(10.),
+            quarter_anchor(9.).unwrap(),
+            None,
+        );
+        near(session.downbeat_sync(clip).unwrap(), 5.);
+    }
+
+    #[test]
+    fn tempo_map_review_detect_releases_a_pasted_passage_without_a_downbeat() {
+        let (mut session, clips) = song(1, 0, AudioTempo::Stretch);
+        let pinned = PinnedWarp::new(TempoMap::audio(), at(0), None, 1_000_000).unwrap();
+        place(
+            &mut session,
+            clips[0],
+            at(1)..at(2),
+            AudioAnchor::Pinned {
+                start: at(1),
+                warp: Arc::new(pinned),
+            },
+            None,
+        );
+        apply(
+            &mut session,
+            TimingChange::Detect {
+                clip: clips[0],
+                timing: grid(&[(0., 0), (0.6, 960)]),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            session.clips()[0].placement().unwrap().anchor(),
+            AudioAnchor::Quarter(_)
+        ));
+        // One second of a 100 BPM file in a 120 BPM song.
+        range(&session, 0, 1., 1. + 5. / 6.);
+    }
+
+    #[test]
+    fn tempo_map_review_fit_defines_the_file_over_a_take_clock_of_the_same_length() {
+        let (mut session, clips) = song(2, 0, AudioTempo::Stretch);
+        let rate = TempoRate::from_bpm(90.).unwrap();
+        place(
+            &mut session,
+            clips[0],
+            at(0)..at(2),
+            quarter_anchor(0.).unwrap(),
+            Some(FileTiming::Constant(rate)),
+        );
+        range(&session, 0, 0., 1.5);
+        range(&session, 1, 2., 4.);
+
+        apply(&mut session, fit(clips[0], 0., 1.5, true)).unwrap();
+        assert_eq!(
+            session.media_sources()[0].file_timing(),
+            Some(&FileTiming::Constant(rate))
+        );
+        range(&session, 0, 0., 1.5);
+        range(&session, 1, 2., 3.5);
     }
 
     #[test]

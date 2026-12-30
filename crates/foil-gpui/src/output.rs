@@ -609,6 +609,8 @@ impl FoilApp {
             self.panic_music_comparison(cx);
             self.stop_listening(cx);
             self.stop_print(cx);
+            self.close_tempo_analysis(window, cx);
+            self.cancel_global_drag(cx);
             cx.notify();
         }
     }

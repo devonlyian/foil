@@ -1,6 +1,7 @@
 use thiserror::Error;
 
 mod meter;
+mod scale;
 mod tempo;
 
 pub use meter::{MeterChange, MusicalPosition};

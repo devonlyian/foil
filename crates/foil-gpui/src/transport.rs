@@ -930,13 +930,7 @@ impl FoilApp {
                             .child(footer_caption(m::METER.text(cx), p)),
                     )
                 })
-                .child(
-                    column()
-                        .items_center()
-                        .justify_center()
-                        .child(self.tempo_field(cx))
-                        .child(footer_caption(self.tempo_caption(cx), p)),
-                )
+                .child(self.tempo_column(cx))
                 .when(l.transport_click() && !self.session.is_demo(), |d| {
                     d.child(
                         transport_button("click", m::CLICK.text(cx), TRANSPORT_BUTTON_WIDTH)
@@ -981,7 +975,7 @@ fn fit_position(position: &SharedString, window: &Window) -> Option<gpui_kit::Pi
 
 // Studio Pro centres values 15.75 pt above their captions inside the 39 pt group.
 pub(crate) const FOOTER_VALUE_LINE: f32 = 16.;
-const FOOTER_CAPTION_LINE: f32 = 15.5;
+pub(crate) const FOOTER_CAPTION_LINE: f32 = 15.5;
 
 pub(crate) fn footer_caption(text: impl Into<SharedString>, p: Palette) -> Div {
     div()

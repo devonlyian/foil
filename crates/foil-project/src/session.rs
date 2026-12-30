@@ -794,6 +794,10 @@ impl Session {
         }
     }
 
+    pub fn approval_generation(&self) -> u64 {
+        self.proposal_permission_generation
+    }
+
     pub fn markers(&self) -> &timing::MarkerTrack {
         &self.markers
     }
@@ -1245,6 +1249,7 @@ impl ImportDelta {
 struct Base {
     origin: u64,
     revision: u64,
+    approval_generation: u64,
     project: Uuid,
     branch: versions::BranchId,
     counters: versions::Counters,
@@ -1255,6 +1260,7 @@ impl Base {
     fn read(session: &Session) -> Self {
         Self {
             origin: session.origin(),
+            approval_generation: session.approval_generation(),
             revision: session.revision(),
             project: session.versions().project_id(),
             branch: session.versions().active_branch(),

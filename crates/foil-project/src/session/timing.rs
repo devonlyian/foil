@@ -8,6 +8,7 @@ use super::{
 use crate::time::TempoMap;
 
 mod marker;
+mod performance;
 mod project;
 pub(super) use project::warp_error;
 mod warp;
@@ -25,6 +26,15 @@ pub enum TimingChange {
     File(super::MediaId, Option<FileTiming>),
     Speed(ClipId, u32),
     StretchNewTracks(bool),
+    FitClip {
+        clip: ClipId,
+        range: std::ops::Range<crate::time::Time>,
+        define_file: bool,
+    },
+    Detect {
+        clip: ClipId,
+        timing: FileTiming,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +48,9 @@ pub enum TimingAction {
     File,
     Speed,
     StretchNewTracks,
+    FitClip,
+    Detect,
+    Extract,
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +93,11 @@ impl TimingDelta {
 }
 
 impl TimingEdit {
+    /// Immutable result to review before committing this exact edit.
+    pub fn song(&self) -> &SongSnapshot {
+        &self.after
+    }
+
     pub(super) fn initial(session: &Session, bpm: u16) -> Result<Self, EditError> {
         Self::new(
             session,
@@ -130,6 +148,18 @@ impl TimingEdit {
             TimingChange::StretchNewTracks(enabled) => {
                 draft.stretch_new_tracks = enabled;
                 TimingAction::StretchNewTracks
+            }
+            TimingChange::FitClip {
+                clip,
+                range,
+                define_file,
+            } => {
+                draft.fit_clip(clip, range, define_file)?;
+                TimingAction::FitClip
+            }
+            TimingChange::Detect { clip, timing } => {
+                draft.detect(clip, timing)?;
+                TimingAction::Detect
             }
             TimingChange::Markers(markers) => {
                 markers.validate(draft.tempo())?;
@@ -219,7 +249,10 @@ impl Session {
         if self.is_demo() {
             return Err(EditError::Unavailable);
         }
-        if !edit.base.is_current(self) {
+        if !edit.base.is_current(self)
+            || (matches!(edit.action, TimingAction::Detect | TimingAction::Extract)
+                && edit.base.approval_generation != self.approval_generation())
+        {
             return Err(EditError::StaleTiming);
         }
         if edit.after.matches(self) {
@@ -234,6 +267,8 @@ impl Session {
         self.push_edit(match edit.action {
             TimingAction::Markers => Edit::Markers(delta),
             TimingAction::PlayOverlaps
+            | TimingAction::FitClip
+            | TimingAction::Detect
             | TimingAction::TrackMode
             | TimingAction::File
             | TimingAction::Speed
@@ -243,7 +278,10 @@ impl Session {
             {
                 Edit::Markers(delta)
             }
-            TimingAction::Tempo | TimingAction::Meter | TimingAction::Import => Edit::Tempo(delta),
+            TimingAction::Tempo
+            | TimingAction::Meter
+            | TimingAction::Import
+            | TimingAction::Extract => Edit::Tempo(delta),
         })
     }
 }

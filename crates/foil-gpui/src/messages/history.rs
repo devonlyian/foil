@@ -158,6 +158,9 @@ catalog! { "history":
     const METER_EDIT = "Edit time signature", "박자 편집";
     const MARKER_EDIT = "Edit markers", "마커 편집";
     const OVERLAPS_EDIT = "Change overlap playback", "겹친 오디오 재생 변경";
+    const FIT_CLIP = "Fit audio to time", "오디오를 시간에 맞추기";
+    const DETECT = "Detect file tempo", "파일 템포 감지";
+    const EXTRACT = "Extract to tempo track", "템포 트랙으로 추출";
     const TRACK_TEMPO = "Change track tempo mode", "트랙 템포 추종 변경";
     const FILE_TEMPO = "Change file tempo", "파일 템포 변경";
     const CLIP_SPEED = "Change clip speed", "클립 재생 속도 변경";
@@ -626,6 +629,9 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
         Edit::Tempo(delta) | Edit::Markers(delta) if delta.action() == TimingAction::Import => {
             IMPORT_TIMING.in_locale(locale).into()
         }
+        Edit::Tempo(delta) if delta.action() == TimingAction::Extract => {
+            EXTRACT.in_locale(locale).into()
+        }
         Edit::Tempo(delta) if matches!(delta.action(), TimingAction::Meter) => {
             METER_EDIT.in_locale(locale).into()
         }
@@ -647,11 +653,14 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
         Edit::Markers(_) => MARKER_EDIT.in_locale(locale).into(),
         Edit::AudioTiming(delta) => match delta.action() {
             TimingAction::TrackMode => TRACK_TEMPO,
+            TimingAction::FitClip => FIT_CLIP,
+            TimingAction::Detect => DETECT,
             TimingAction::File => FILE_TEMPO,
             TimingAction::Speed => CLIP_SPEED,
             TimingAction::StretchNewTracks => STRETCH_NEW,
             TimingAction::PlayOverlaps => OVERLAPS_EDIT,
             TimingAction::Tempo
+            | TimingAction::Extract
             | TimingAction::Meter
             | TimingAction::Markers
             | TimingAction::Import => unreachable!("song timing edit"),

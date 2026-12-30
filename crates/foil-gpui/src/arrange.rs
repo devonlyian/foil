@@ -479,6 +479,7 @@ impl FoilApp {
         }
     }
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.close_tempo_analysis(window, cx);
         if self.version_pending()
             || self.refuse_during_recording(cx)
             || self.refuse_during_export(cx)
@@ -540,6 +541,7 @@ impl FoilApp {
     }
 
     fn clear_song_gestures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tempo_analysis(window, cx);
         self.cancel_global_form(window, cx);
         self.cancel_timing_form(window, cx);
         self.cancel_global_drag(cx);
@@ -1250,6 +1252,7 @@ impl FoilApp {
         self.adjustments.editing()
             || self.time.globals.modal()
             || self.timing_form_open()
+            || self.document.tempo.modal()
             || self.mixer.filter_typing(w, cx)
             || self.mixer.name_typing(w, cx)
             || self.change_filter_typing(w, cx)
@@ -2584,6 +2587,7 @@ impl Render for FoilApp {
                     && !a.close_link_tracks(w, cx)
                     && !a.close_export(w, cx)
                     && !a.close_print(w, cx)
+                    && !a.close_tempo_analysis(w, cx)
                     && !a.close_recording_overlay(w, cx)
                     && !(a.import.modal() && a.cancel_import(w, cx))
                     && !a.close_piano_form(w, cx)
@@ -2799,6 +2803,7 @@ impl Render for FoilApp {
             .children(self.link_tracks_overlay(cx))
             .children(self.export_overlay(cx))
             .children(self.print_overlay(window, cx))
+            .children(self.tempo_analysis_overlay(cx))
             .children(self.version_overlay(cx))
             .children(self.parameter_picker_overlay(cx))
             .children(self.preferences_overlay(cx))

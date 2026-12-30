@@ -19,6 +19,7 @@ use gpui_kit::{
 use uuid::Uuid;
 
 use super::Key;
+use super::pointer::nearest_bar;
 use super::*;
 use crate::{
     adjustment::CancelValue,
@@ -93,9 +94,16 @@ enum Fields {
         min: Field,
         max: Field,
     },
+    BarFit {
+        bar: Field,
+        time: Field,
+        anchor: bool,
+    },
 }
 
 enum Problem {
+    Bar,
+    BarTime,
     Position,
     Tempo,
     Signature,
@@ -104,7 +112,7 @@ enum Problem {
 }
 
 enum Outcome {
-    Timing(TimingChange, Key),
+    Timing(TimingChange, Option<Key>),
     Range(u16, u16),
 }
 
@@ -136,6 +144,7 @@ impl Form {
             } => [bar, numerator, denominator].into_iter().any(composing),
             Fields::Marker { position, name, .. } => [position, name].into_iter().any(composing),
             Fields::Range { min, max } => [min, max].into_iter().any(composing),
+            Fields::BarFit { bar, time, .. } => [bar, time].into_iter().any(composing),
         }
     }
 }
@@ -148,7 +157,7 @@ impl GlobalTracks {
 }
 
 /// `bar.beat.sixteenth.pulses`, counted in the beat of the meter at `pulse`.
-fn position_text(map: &TempoMap, pulse: u64) -> String {
+pub(crate) fn position_text(map: &TempoMap, pulse: u64) -> String {
     let position = map.position(pulse);
     let step = map.meter_at(pulse).beat_pulses() / 4;
     let offset = u64::from(position.offset());
@@ -162,7 +171,7 @@ fn position_text(map: &TempoMap, pulse: u64) -> String {
 }
 
 /// The reverse of [`position_text`]. Trailing parts may be left out.
-fn parse_position(map: &TempoMap, text: &str) -> Option<u64> {
+pub(crate) fn parse_position(map: &TempoMap, text: &str) -> Option<u64> {
     let mut parts = [1, 1, 1, 0];
     let mut given = text.trim().split('.');
     for (part, text) in parts.iter_mut().zip(&mut given) {
@@ -186,6 +195,41 @@ fn parse_seconds(text: &str) -> Option<u64> {
     let seconds = text.trim().parse::<f64>().ok()?;
     let ticks = (seconds * TICKS_PER_SECOND as f64).round();
     (seconds >= 0. && ticks < u64::MAX as f64).then_some(ticks as u64)
+}
+
+/// The bar a fit entry names. The first bar has no tempo point before it to adjust.
+fn fit_bar(map: &TempoMap, text: &str) -> Option<(u64, u64)> {
+    let bar = text.trim().parse::<u64>().ok().filter(|&bar| bar > 1)?;
+    Some((bar, map.bar_start(bar).ok()?))
+}
+
+/// Seconds at which `bar` now starts, without trailing zeros.
+fn bar_seconds(map: &TempoMap, pulse: u64) -> String {
+    let Ok(time) = map.time_at_pulse(pulse) else {
+        return String::new();
+    };
+    let mut text = format!("{:.6}", time.seconds());
+    text.truncate(text.trim_end_matches('0').trim_end_matches('.').len());
+    text
+}
+
+fn bar_fit_outcome(map: &TempoMap, fields: &Fields, cx: &App) -> Result<Outcome, Problem> {
+    let Fields::BarFit { bar, time, anchor } = fields else {
+        unreachable!("bar fit entry")
+    };
+    let (bar, pulse) = fit_bar(map, &bar.text(cx)).ok_or(Problem::Bar)?;
+    let to = if time.unchanged(cx) {
+        map.time_at_pulse(pulse).map_err(|_| Problem::Bar)?
+    } else {
+        Time::from_ticks(parse_seconds(&time.text(cx)).ok_or(Problem::BarTime)?)
+    };
+    let map = map
+        .scale_bar(bar, to, *anchor)
+        .map_err(|error| match error {
+            TimeError::MapLimit => Problem::Edit(EditError::InvalidTiming(error)),
+            _ => Problem::BarTime,
+        })?;
+    Ok(Outcome::Timing(TimingChange::Map(map), None))
 }
 
 /// Two decimals, or three when the third carries a value.
@@ -329,7 +373,7 @@ fn tempo_outcome(map: &TempoMap, fields: &Fields, cx: &App) -> Result<Outcome, P
         old.is_none() && *from_previous,
     )
     .map_err(Problem::Edit)?;
-    Ok(Outcome::Timing(change, Key::Tempo(pulse)))
+    Ok(Outcome::Timing(change, Some(Key::Tempo(pulse))))
 }
 
 fn signature_outcome(map: &TempoMap, fields: &Fields, cx: &App) -> Result<Outcome, Problem> {
@@ -370,7 +414,10 @@ fn signature_outcome(map: &TempoMap, fields: &Fields, cx: &App) -> Result<Outcom
         TimeError::Overflow => Problem::Position,
         error => Problem::Edit(EditError::InvalidTiming(error)),
     })?;
-    Ok(Outcome::Timing(TimingChange::Map(map), Key::Signature(at)))
+    Ok(Outcome::Timing(
+        TimingChange::Map(map),
+        Some(Key::Signature(at)),
+    ))
 }
 
 fn marker_outcome(session: &Session, fields: &Fields, cx: &App) -> Result<Outcome, Problem> {
@@ -405,7 +452,7 @@ fn marker_outcome(session: &Session, fields: &Fields, cx: &App) -> Result<Outcom
     }
     let marker = Marker::new(*id, (*name.text(cx)).into(), at).map_err(Problem::Edit)?;
     let change = marker_change(session, old.then_some(*id), marker).map_err(Problem::Edit)?;
-    Ok(Outcome::Timing(change, Key::Marker(*id)))
+    Ok(Outcome::Timing(change, Some(Key::Marker(*id))))
 }
 
 fn outcome(session: &Session, fields: &Fields, cx: &App) -> Result<Outcome, Problem> {
@@ -413,6 +460,7 @@ fn outcome(session: &Session, fields: &Fields, cx: &App) -> Result<Outcome, Prob
         Fields::Tempo { .. } => tempo_outcome(session.tempo(), fields, cx),
         Fields::Signature { .. } => signature_outcome(session.tempo(), fields, cx),
         Fields::Marker { .. } => marker_outcome(session, fields, cx),
+        Fields::BarFit { .. } => bar_fit_outcome(session.tempo(), fields, cx),
         Fields::Range { min, max } => {
             let number = |field: &Field| field.text(cx).trim().parse::<u16>().ok();
             match (number(min), number(max)) {
@@ -424,6 +472,43 @@ fn outcome(session: &Session, fields: &Fields, cx: &App) -> Result<Outcome, Prob
 }
 
 impl FoilApp {
+    /// Numerical bar fit, starting at the bar line nearest the cursor.
+    pub(crate) fn open_bar_fit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let map = self.session.tempo();
+        let bar = match map.pulse_at(self.cursor_time()) {
+            Ok(pulse) => nearest_bar(map, pulse).max(2),
+            Err(error) => return self.global_error(EditError::InvalidTiming(error), cx),
+        };
+        self.open_global_form(GlobalDialog::BarFit { bar }, window, cx);
+    }
+
+    /// An untouched target time follows the bar being entered.
+    fn follow_fit_bar(
+        &mut self,
+        changed: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Form {
+            fields: Fields::BarFit { bar, time, .. },
+            ..
+        }) = &mut self.time.globals.form
+        else {
+            return;
+        };
+        if bar.input != *changed || !time.unchanged(cx) {
+            return;
+        }
+        let map = self.session.tempo();
+        let Some((_, pulse)) = fit_bar(map, &bar.text(cx)) else {
+            return;
+        };
+        time.initial = bar_seconds(map, pulse);
+        let text = time.initial.clone();
+        time.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+    }
+
     pub(crate) fn open_global_form(
         &mut self,
         dialog: GlobalDialog,
@@ -436,7 +521,7 @@ impl FoilApp {
         let mut subscriptions = Vec::new();
         let mut field = |initial: String, window: &mut Window, cx: &mut Context<Self>| {
             let input = cx.new(|cx| InputState::new(window, cx).default_value(initial.clone()));
-            subscriptions.push(cx.subscribe_in(&input, window, |app, _, event, w, cx| {
+            subscriptions.push(cx.subscribe_in(&input, window, |app, input, event, w, cx| {
                 match event {
                     InputEvent::PressEnter {
                         secondary: false,
@@ -446,6 +531,7 @@ impl FoilApp {
                         if let Some(form) = &mut app.time.globals.form {
                             form.problem = None;
                         }
+                        app.follow_fit_bar(input, w, cx);
                         // The tempo entry offers a transition only before another point.
                         cx.notify();
                     }
@@ -547,6 +633,19 @@ impl FoilApp {
                 };
                 (fields, focus)
             }
+            GlobalDialog::BarFit { bar } => {
+                let Ok(pulse) = map.bar_start(bar) else {
+                    return;
+                };
+                let time = field(bar_seconds(map, pulse), window, cx);
+                let focus = time.input.clone();
+                let fields = Fields::BarFit {
+                    bar: field(bar.to_string(), window, cx),
+                    time,
+                    anchor: true,
+                };
+                (fields, focus)
+            }
         };
         self.time.clear_drop_preview();
         self.time.globals.form = Some(Form {
@@ -596,9 +695,9 @@ impl FoilApp {
         };
         let result = result.and_then(|outcome| match outcome {
             Outcome::Timing(change, key) => {
-                self.commit_global(change, Some(key), window, cx)
+                self.commit_global(change, key, window, cx)
                     .map_err(Problem::Edit)?;
-                Ok(Some(key.lane()))
+                Ok(key.map(Key::lane))
             }
             Outcome::Range(min, max) => {
                 self.apply_tempo_range(min, max, window, cx)
@@ -695,6 +794,7 @@ impl FoilApp {
             Fields::Signature { old: None, .. } => g::SIGNATURE,
             Fields::Marker { .. } => g::MARKERS,
             Fields::Range { .. } => g::TEMPO_RANGE,
+            Fields::BarFit { .. } => g::FIT_BAR,
         };
         let card = import_card(p).w(unit(360.)).child(
             div()
@@ -847,8 +947,48 @@ impl FoilApp {
                             .on_click(cx.listener(|app, _, w, cx| app.fit_global_range(w, cx))),
                     ),
                 ),
+            Fields::BarFit { bar, time, anchor } => card
+                .child(input_row("global-form-bar", g::BAR, bar, false, cx))
+                .child(input_row(
+                    "global-form-time",
+                    g::TARGET_TIME,
+                    time,
+                    false,
+                    cx,
+                ))
+                .child(
+                    Checkbox::new("global-form-anchor")
+                        .checked(*anchor)
+                        .label(g::ADD_ANCHOR.text(cx))
+                        .on_click(cx.listener(|app, checked: &bool, _, cx| {
+                            if let Some(Form {
+                                fields: Fields::BarFit { anchor, .. },
+                                problem,
+                                ..
+                            }) = &mut app.time.globals.form
+                            {
+                                *anchor = *checked;
+                                *problem = None;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .when(self.bar_fit_reference_moves(), |d| {
+                    d.child(
+                        div()
+                            .id("global-form-reference")
+                            .test_support()
+                            .text_xs()
+                            .text_color(p.warn)
+                            .role(Role::Label)
+                            .aria_label(g::REFERENCE_FIXED.text(cx))
+                            .child(g::REFERENCE_FIXED.text(cx)),
+                    )
+                }),
         };
         let error = form.problem.as_ref().map(|problem| match problem {
+            Problem::Bar => g::INVALID_BAR.text(cx).to_string(),
+            Problem::BarTime => g::INVALID_BAR_TIME.text(cx).to_string(),
             Problem::Position => g::INVALID_POSITION.text(cx).to_string(),
             Problem::Tempo => g::INVALID_TEMPO.text(cx).to_string(),
             Problem::Signature => g::INVALID_SIGNATURE.text(cx).to_string(),

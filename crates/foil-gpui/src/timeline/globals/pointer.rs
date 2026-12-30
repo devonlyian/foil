@@ -33,6 +33,10 @@ enum Kind {
         pulse: u64,
     },
     Erase(Key),
+    /// A bar line dragged to a time: the tempo before it is rescaled.
+    BarFit {
+        bar: u64,
+    },
 }
 
 /// One press on a global lane. The song changes once, on release.
@@ -40,6 +44,8 @@ pub(crate) struct Drag {
     lane: Lane,
     kind: Kind,
     press: Point<Pixels>,
+    /// Latest pointer position, for a modifier change without movement.
+    pointer: Point<Pixels>,
     bounds: Bounds<Pixels>,
     viewport: Viewport,
     /// The axis at the press, kept until release.
@@ -50,7 +56,14 @@ pub(crate) struct Drag {
     identity: (u64, u64),
     dragged: bool,
     target: Option<(u64, u64)>,
-    candidate: Option<Result<(TimingChange, Key), EditError>>,
+    candidate: Option<Result<(TimingChange, Option<Key>), EditError>>,
+}
+
+/// What a bar-line drag would do: the bar, its target time, and the new tempo before it.
+pub(super) struct BarFitPreview {
+    pub(super) bar: u64,
+    pub(super) to: Time,
+    pub(super) bpm: Option<f64>,
 }
 
 impl Drag {
@@ -70,7 +83,7 @@ impl Drag {
 
     /// The key the selected item has in the preview.
     pub(crate) fn selection(&self) -> Option<Key> {
-        if let Some(Ok((_, key))) = &self.candidate {
+        if let Some(Ok((_, Some(key)))) = &self.candidate {
             return Some(*key);
         }
         match &self.kind {
@@ -79,7 +92,27 @@ impl Drag {
             Kind::Signature { origin, .. } => Some(Key::Signature(origin.bar())),
             Kind::Marker { origin, .. } => Some(Key::Marker(origin.id())),
             Kind::Erase(key) => Some(*key),
+            Kind::BarFit { .. } => None,
         }
+    }
+
+    /// The readout of a bar-line drag in `lane`, once the pointer has moved.
+    pub(super) fn bar_fit_preview(&self, lane: Lane, map: &TempoMap) -> Option<BarFitPreview> {
+        let Kind::BarFit { bar } = self.kind else {
+            return None;
+        };
+        let (ticks, _) = self.target.filter(|_| self.lane == lane)?;
+        // The point before the bar keeps its place and takes the new tempo.
+        let bpm = map.bar_start(bar).ok().and_then(|pulse| {
+            let before = map.points().partition_point(|point| point.pulse() < pulse);
+            let anchor = map.points().get(before.checked_sub(1)?)?.pulse();
+            Some(self.preview_map()?.bpm_at_pulse(anchor))
+        });
+        Some(BarFitPreview {
+            bar,
+            to: Time::from_ticks(ticks),
+            bpm,
+        })
     }
 
     fn still_current(&self, app: &mut FoilApp, window: &Window, cx: &mut Context<FoilApp>) -> bool {
@@ -103,7 +136,9 @@ impl Drag {
         snapped_pulse(&self.viewport, &self.axis, x, bypass, session.tempo())
     }
 
-    fn update(&mut self, session: &Session, position: Point<Pixels>, bypass: bool) -> bool {
+    fn update(&mut self, session: &Session, position: Point<Pixels>, modifiers: Modifiers) -> bool {
+        self.pointer = position;
+        let bypass = modifiers.shift;
         let threshold = unit(DRAG_THRESHOLD).to_pixels(self.rem);
         let (mut dx, mut dy) = (position.x - self.press.x, position.y - self.press.y);
         if dx.abs() < threshold {
@@ -162,6 +197,11 @@ impl Drag {
                 at.map(|at| (at, 0))
             }
             Kind::Erase(_) => None,
+            // Never snapped: the pointer names the time, on the axis of the press.
+            Kind::BarFit { .. } => (dx != Pixels::ZERO)
+                .then(|| time_under(&self.axis, map, f32::from(position.x - self.bounds.left())))
+                .flatten()
+                .map(|to| (to.ticks(), u64::from(!modifiers.alt))),
         };
         if target == self.target {
             return was_dragged != self.dragged;
@@ -175,7 +215,7 @@ impl Drag {
         &self,
         session: &Session,
         (at, value): (u64, u64),
-    ) -> Result<(TimingChange, Key), EditError> {
+    ) -> Result<(TimingChange, Option<Key>), EditError> {
         let map = session.tempo();
         match &self.kind {
             Kind::Tempo {
@@ -188,7 +228,7 @@ impl Drag {
                     TempoRate::from_bpm(value as f64 / 1e9).map_err(EditError::InvalidTiming)?;
                 let point = TempoPoint::new(at, rate, origin.transition());
                 let change = tempo_change(map, *old, point, *linear_from_previous)?;
-                Ok((change, Key::Tempo(at)))
+                Ok((change, Some(Key::Tempo(at))))
             }
             Kind::Bend { point, end, .. } => {
                 let transition = Transition::Ramp {
@@ -197,7 +237,7 @@ impl Drag {
                 };
                 let next = TempoPoint::new(point.pulse(), point.rate(), transition);
                 let change = tempo_change(map, Some(point.pulse()), next, false)?;
-                Ok((change, Key::Tempo(point.pulse())))
+                Ok((change, Some(Key::Tempo(point.pulse()))))
             }
             Kind::Signature { origin, .. } => {
                 let meter = MeterChange::new(at, origin.numerator(), origin.denominator())
@@ -205,20 +245,44 @@ impl Drag {
                 let map = map
                     .with_meter(Some(origin.bar()), meter)
                     .map_err(EditError::InvalidTiming)?;
-                Ok((TimingChange::Map(map), Key::Signature(at)))
+                Ok((TimingChange::Map(map), Some(Key::Signature(at))))
             }
             Kind::Marker { origin, .. } => {
                 let marker = Marker::new(origin.id(), origin.name().into(), at)?;
                 let change = marker_change(session, Some(origin.id()), marker)?;
-                Ok((change, Key::Marker(origin.id())))
+                Ok((change, Some(Key::Marker(origin.id()))))
             }
             Kind::Erase(_) => Err(EditError::StaleTiming),
+            Kind::BarFit { bar } => {
+                let map = map
+                    .scale_bar(*bar, Time::from_ticks(at), value != 0)
+                    .map_err(EditError::InvalidTiming)?;
+                Ok((TimingChange::Map(map), None))
+            }
         }
     }
 }
 
 fn pulse_under(axis: &TimeAxis, x: f32) -> u64 {
     (axis.beat_at(x).max(0.) * MIDI_PPQ as f64).round() as u64
+}
+
+/// The unquantized time under `x`, between the pulses around it.
+fn time_under(axis: &TimeAxis, map: &TempoMap, x: f32) -> Option<Time> {
+    let pulses = axis.beat_at(x).max(0.) * MIDI_PPQ as f64;
+    let below = pulses.floor() as u64;
+    let start = map.time_at_pulse(below).ok()?.ticks();
+    let end = map.time_at_pulse(below.checked_add(1)?).ok()?.ticks();
+    Some(Time::from_ticks(
+        start + ((end - start) as f64 * pulses.fract()).round() as u64,
+    ))
+}
+
+/// The bar whose line is under `x`, past the first one.
+fn bar_line_at(axis: &TimeAxis, map: &TempoMap, x: f32, radius: f32) -> Option<u64> {
+    let bar = nearest_bar(map, pulse_under(axis, x));
+    let line = axis.x(map.bar_start(bar).ok()? as f64 / MIDI_PPQ as f64);
+    (bar > 1 && (line - x).abs() <= radius).then_some(bar)
 }
 
 fn snapped_pulse(
@@ -239,7 +303,7 @@ fn marker_position(session: &Session, pulse: u64) -> Option<u64> {
     }
 }
 
-fn nearest_bar(map: &TempoMap, pulse: u64) -> u64 {
+pub(super) fn nearest_bar(map: &TempoMap, pulse: u64) -> u64 {
     let bar = map.position(pulse).bar();
     match (map.bar_start(bar), map.bar_start(bar + 1)) {
         (Ok(start), Ok(next)) if next - pulse < pulse - start => bar + 1,
@@ -324,13 +388,15 @@ impl FoilApp {
         }
         cx.stop_propagation();
         cx.notify();
+        // Cmd/Ctrl drags bar lines, even where an item sits on one.
+        let fitting = event.modifiers.secondary(cx) && !handle;
         match key {
-            Some(key) => self.select_global(key, window, cx),
-            None => self.time.globals.focus(lane).focus(window, cx),
+            Some(key) if !fitting => self.select_global(key, window, cx),
+            _ => self.time.globals.focus(lane).focus(window, cx),
         }
         let double = event.click_count == 2;
         let editing = matches!(tool, Tool::Pointer | Tool::Paint);
-        if let Some(key) = key.filter(|_| double && !handle && tool != Tool::Eraser) {
+        if let Some(key) = key.filter(|_| double && !fitting && !handle && tool != Tool::Eraser) {
             if let Some(dialog) = GlobalDialog::edit(key, &self.session) {
                 self.open_global_form(dialog, window, cx);
             }
@@ -343,6 +409,12 @@ impl FoilApp {
         let bypass = event.modifiers.shift;
         let rem = window.rem_size();
         let kind = match (key, tool) {
+            _ if fitting => {
+                let radius = unit(LINE_HIT_RADIUS).to_pixels(rem).into();
+                bar_line_at(&axis, map, x, radius)
+                    .filter(|_| editing)
+                    .map(|bar| Kind::BarFit { bar })
+            }
             (Some(key), Tool::Eraser) if !handle => Some(Kind::Erase(key)),
             (Some(Key::Tempo(pulse)), _) if editing && handle => bend_segment(map, pulse),
             (Some(Key::Tempo(pulse)), _) if editing => move_point(map, pulse),
@@ -461,6 +533,7 @@ impl FoilApp {
             lane,
             kind,
             press: event.position,
+            pointer: event.position,
             bounds,
             viewport,
             axis,
@@ -472,8 +545,17 @@ impl FoilApp {
             target: None,
             candidate: None,
         };
-        drag.update(&self.session, event.position, bypass);
+        drag.update(&self.session, event.position, event.modifiers);
         self.time.globals.drag = Some(drag);
+    }
+
+    /// Alt decides whether a bar-line drag adds an anchor, also while the pointer rests.
+    pub(super) fn global_modifiers(&mut self, modifiers: Modifiers, cx: &mut Context<Self>) {
+        if let Some(drag) = &mut self.time.globals.drag
+            && drag.update(&self.session, drag.pointer, modifiers)
+        {
+            cx.notify();
+        }
     }
 
     /// Call once per frame while painting: follows the drag outside the lane and drops a stale one.
@@ -530,7 +612,7 @@ impl FoilApp {
             cx.notify();
             return;
         }
-        if drag.update(&self.session, event.position, event.modifiers.shift) {
+        if drag.update(&self.session, event.position, event.modifiers) {
             cx.notify();
         }
         self.time.globals.drag = Some(drag);
@@ -550,7 +632,7 @@ impl FoilApp {
         if !drag.still_current(self, window, cx) {
             return;
         }
-        drag.update(&self.session, event.position, event.modifiers.shift);
+        drag.update(&self.session, event.position, event.modifiers);
         match drag.kind {
             Kind::Erase(key) => {
                 if !drag.dragged && drag.bounds.contains(&event.position) {
@@ -559,7 +641,7 @@ impl FoilApp {
             }
             _ => {
                 let result = match drag.candidate {
-                    Some(Ok((change, key))) => self.commit_global(change, Some(key), window, cx),
+                    Some(Ok((change, key))) => self.commit_global(change, key, window, cx),
                     Some(Err(error)) => Err(error),
                     None => return,
                 };

@@ -4307,17 +4307,24 @@ impl FoilApp {
             let axis = axis.clone();
             lane.context_menu(move |menu, window, cx| {
                 let menu = tool_menu(menu.action_context(focus.clone()), tool, cx);
-                if !instrument {
-                    return menu;
-                }
-                let app = app.clone();
                 let bounds = ruler.get();
                 let start = (!window.last_input_was_keyboard() && bounds.size.width > Pixels::ZERO)
                     .then(|| {
                         axis.for_bounds(bounds)
                             .beat_at((window.mouse_position().x - bounds.left()).into())
                     });
-                menu.separator().item(
+                let Some(view) = app.upgrade() else {
+                    return menu;
+                };
+                let tempo_items = |menu: PopupMenu, cx: &App| {
+                    view.read(cx)
+                        .lane_tempo_menu(menu.separator(), &app, id, start, cx)
+                };
+                if !instrument {
+                    return tempo_items(menu, cx);
+                }
+                let app = app.clone();
+                let menu = menu.separator().item(
                     PopupMenuItem::new(piano_copy::NEW_MIDI_CLIP.text(cx))
                         .disabled(!enabled)
                         .on_click(move |_, window, cx| {
@@ -4334,7 +4341,8 @@ impl FoilApp {
                                 .ok();
                             });
                         }),
-                )
+                );
+                tempo_items(menu, cx)
             })
             .into_any_element()
         } else {

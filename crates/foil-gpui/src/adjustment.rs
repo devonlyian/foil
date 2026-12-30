@@ -5,6 +5,7 @@ use crate::{
     messages::{Locale, adjustment as m, transport},
     theme::{MONO, palette, unit},
     timeline::globals::{GlobalDialog, tempo_change},
+    transport::{FOOTER_CAPTION_LINE, footer_caption},
 };
 use foil_project::{
     session::{
@@ -16,7 +17,7 @@ use foil_project::{
 use gpui_kit::{
     base::{ElementExt as _, FocusTrapElement as _, Slider, SliderTrack},
     component::{
-        Disableable, Sizable,
+        Disableable, IconName, Sizable,
         button::{Button, ButtonVariants as _},
         input::{Escape as InputEscape, InputEvent, InputState},
         slider::{SliderEvent, SliderState, ValueMapping},
@@ -25,7 +26,11 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, VecDeque},
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 const GAIN_MARKS: [(f32, f32); 6] = [
@@ -37,6 +42,10 @@ const GAIN_MARKS: [(f32, f32); 6] = [
     (6., 1.),
 ];
 const END_INSET: f32 = 6.;
+/// A longer pause starts a new tap tempo measurement.
+const TAP_TIMEOUT: Duration = Duration::from_secs(2);
+/// How many of the latest intervals a tapped tempo is the median of.
+const TAP_INTERVALS: usize = 8;
 
 actions!(foil_adjustment, [OpenValue, CancelValue]);
 
@@ -434,6 +443,48 @@ struct NumericEdit {
     invalid: bool,
     fade_error: Option<EditError>,
     fade_impact: Vec<ClipId>,
+    /// Present when the tempo entry is being measured by tapping.
+    taps: Option<Taps>,
+}
+
+/// Quarter-note taps of one tempo entry.
+struct Taps {
+    last: Instant,
+    intervals: VecDeque<Duration>,
+}
+
+impl Taps {
+    fn new(now: Instant) -> Self {
+        Self {
+            last: now,
+            intervals: VecDeque::with_capacity(TAP_INTERVALS),
+        }
+    }
+
+    /// Records a tap and returns the measured tempo once there is an interval.
+    fn tap(&mut self, now: Instant) -> Option<TempoRate> {
+        let interval = now.saturating_duration_since(self.last);
+        self.last = now;
+        if interval > TAP_TIMEOUT {
+            self.intervals.clear();
+            return None;
+        }
+        if self.intervals.len() == TAP_INTERVALS {
+            self.intervals.pop_front();
+        }
+        self.intervals.push_back(interval);
+        let mut sorted = [Duration::ZERO; TAP_INTERVALS];
+        let count = self.intervals.len();
+        for (slot, &interval) in sorted.iter_mut().zip(&self.intervals) {
+            *slot = interval;
+        }
+        let sorted = &mut sorted[..count];
+        sorted.sort_unstable();
+        let median = (sorted[(count - 1) / 2] + sorted[count / 2]) / 2;
+        // A draft has the precision that can be typed.
+        let bpm = (60_000. / median.as_secs_f64()).round() / 1000.;
+        TempoRate::from_bpm(bpm).ok()
+    }
 }
 
 pub(crate) struct Adjustments {
@@ -451,6 +502,9 @@ pub(crate) struct Adjustments {
     entry: Option<NumericEdit>,
     trap: FocusHandle,
     tempo_focus: FocusHandle,
+    /// Holds the tempo control and its caption; focus leaving it drops the entry.
+    tempo_scope: FocusHandle,
+    _tempo_scope_subscription: Subscription,
     meter_focus: FocusHandle,
 }
 
@@ -468,7 +522,9 @@ impl Adjustments {
                     shift: false,
                 } => app.confirm_numeric(w, cx),
                 InputEvent::Blur
-                    if !input.focus_handle(cx).is_focused(w) && app.adjustments.editing_tempo() =>
+                    if !input.focus_handle(cx).is_focused(w)
+                        && app.adjustments.editing_tempo()
+                        && !app.adjustments.tempo_scope.contains_focused(w, cx) =>
                 {
                     app.adjustments.entry = None;
                     cx.notify();
@@ -510,6 +566,14 @@ impl Adjustments {
 
     pub(crate) fn new(session: &Session, window: &mut Window, cx: &mut Context<FoilApp>) -> Self {
         let (input, subscription) = Self::numeric_field(window, cx);
+        let tempo_scope = cx.focus_handle();
+        // A keyboard tap leaves the field unfocused, so its blur cannot end the entry.
+        let scope_subscription = cx.on_focus_out(&tempo_scope, window, |app, _, _, cx| {
+            if app.adjustments.editing_tempo() {
+                app.adjustments.entry = None;
+                cx.notify();
+            }
+        });
         let mut adjustments = Self {
             controls: BTreeMap::new(),
             _input_subscription: subscription,
@@ -524,6 +588,8 @@ impl Adjustments {
             entry: None,
             trap: cx.focus_handle(),
             tempo_focus: cx.focus_handle().tab_stop(true),
+            tempo_scope,
+            _tempo_scope_subscription: scope_subscription,
             meter_focus: cx.focus_handle().tab_stop(true),
         };
         adjustments.reconcile(session, window, cx);
@@ -1647,11 +1713,89 @@ impl FoilApp {
         (!tempo.is_constant()).then(|| tempo.position(point.pulse()).bar())
     }
 
-    pub(crate) fn tempo_caption(&self, cx: &App) -> SharedString {
+    fn tempo_caption(&self, cx: &App) -> SharedString {
         match self.edited_tempo_bar(self.edited_tempo_point()) {
             Some(bar) => transport::tempo_bar_caption(Locale::get(cx), bar).into(),
             None => transport::TEMPO_CAPTION.text(cx).into(),
         }
+    }
+
+    /// The tempo control over its caption. Clicking the caption taps a tempo into the entry.
+    pub(crate) fn tempo_column(&self, cx: &mut Context<Self>) -> AnyElement {
+        let caption = footer_caption(self.tempo_caption(cx), palette(cx));
+        let group = column()
+            .items_center()
+            .justify_center()
+            .child(self.tempo_field(cx));
+        if self.session.is_demo() {
+            return group.child(caption).into_any_element();
+        }
+        let tapping = self
+            .adjustments
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.taps.is_some());
+        let label = transport::TAP_TEMPO.text(cx);
+        group
+            .id("tempo-group")
+            .track_focus(&self.adjustments.tempo_scope)
+            // Keyboard taps keep focus on the caption, outside the field's own context.
+            .when(tapping, |group| {
+                group.key_context("FoilAdjustmentEntry").on_action(
+                    cx.listener(|app, _: &CancelValue, w, cx| app.cancel_numeric_action(w, cx)),
+                )
+            })
+            .child(
+                Button::new("tap-tempo")
+                    .ghost()
+                    .xsmall()
+                    .h(unit(FOOTER_CAPTION_LINE))
+                    .px_1()
+                    .child(caption)
+                    .accessibility_label(label)
+                    .tooltip(label)
+                    .on_click(cx.listener(|app, event: &ClickEvent, w, cx| {
+                        app.tap_tempo(event.is_keyboard(), w, cx)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// One tap of the tempo. The entry stays pinned to the point of the first tap until it is
+    /// applied or cancelled. A keyboard tap leaves focus where the next tap comes from.
+    fn tap_tempo(&mut self, keyboard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if !self.adjustments.editing_tempo() {
+            let caption = window.focused(cx);
+            self.open_tempo(window, cx);
+            if keyboard
+                && self.adjustments.editing_tempo()
+                && let Some(caption) = caption
+            {
+                caption.focus(window, cx);
+            }
+        }
+        let Some(entry) = &mut self.adjustments.entry else {
+            return;
+        };
+        if !matches!(entry.target, NumericTarget::Tempo { .. }) {
+            return;
+        }
+        let rate = match &mut entry.taps {
+            Some(taps) => taps.tap(now),
+            None => {
+                entry.taps = Some(Taps::new(now));
+                None
+            }
+        };
+        if let Some(rate) = rate {
+            entry.invalid = false;
+            let value = transport::tempo_value(rate.bpm());
+            self.adjustments
+                .input
+                .update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        cx.notify();
     }
 
     pub(crate) fn meter_focus(&self) -> &FocusHandle {
@@ -1761,6 +1905,7 @@ impl FoilApp {
             invalid: false,
             fade_error: None,
             fade_impact: Vec::new(),
+            taps: None,
         });
         self.adjustments.input.update(cx, |input, cx| {
             input.set_value(value, window, cx);
@@ -1911,7 +2056,17 @@ impl FoilApp {
                         .xsmall()
                         .h_6()
                         .font_family(MONO)
-                        .suffix(
+                        .suffix(if entry.taps.is_some() && !entry.invalid {
+                            let apply = transport::APPLY_TEMPO.text(cx);
+                            Button::new("tempo-apply")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Check)
+                                .accessibility_label(apply)
+                                .tooltip(apply)
+                                .on_click(cx.listener(|app, _, w, cx| app.confirm_numeric(w, cx)))
+                                .into_any_element()
+                        } else {
                             div()
                                 .id("tempo-unit")
                                 .font_family(MONO)
@@ -1923,8 +2078,9 @@ impl FoilApp {
                                         .text_color(colors.danger)
                                         .tooltip(move |w, cx| Tooltip::new(error).build(w, cx))
                                 })
-                                .child(if entry.invalid { "BPM !" } else { "BPM" }),
-                        ),
+                                .child(if entry.invalid { "BPM !" } else { "BPM" })
+                                .into_any_element()
+                        }),
                 )
                 .into_any_element();
         }
@@ -2136,11 +2292,36 @@ impl RenderOnce for SliderFocus {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChannelId, ClipId, ControlId, Param, PointerDrag, Site, gain_at, keyboard_value,
+        ChannelId, ClipId, ControlId, Param, PointerDrag, Site, Taps, gain_at, keyboard_value,
         parse_value, ratio, readout_text,
     };
     use foil_project::session::effects::BuiltInEffect;
     use gpui_kit::{AppContext as _, Axis, Bounds, point, px, size};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn tempo_map_tap_is_the_median_of_the_latest_eight_intervals() {
+        let mut now = Instant::now();
+        let mut taps = Taps::new(now);
+        let mut after = |millis| {
+            now += Duration::from_millis(millis);
+            taps.tap(now).map(|rate| rate.bpm())
+        };
+        // Eight slow intervals, then fast ones push them out one by one.
+        for _ in 0..8 {
+            assert_eq!(after(1_000), Some(60.));
+        }
+        for _ in 0..3 {
+            assert_eq!(after(500), Some(60.));
+        }
+        // Four of each: the median is the mean of the middle two, 750 ms.
+        assert_eq!(after(500), Some(80.));
+        assert_eq!(after(500), Some(120.));
+        // Exactly two seconds still counts; anything longer starts over.
+        assert_eq!(after(2_000), Some(120.));
+        assert_eq!(after(2_001), None);
+        assert_eq!(after(400), Some(150.));
+    }
 
     fn eq(address: u64) -> Param {
         Param::Effect {

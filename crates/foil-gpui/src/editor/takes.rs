@@ -314,15 +314,9 @@ impl TakeAxis {
         let beats = self.beats(take.time_range());
         let visible = self.visible(&beats);
         let rate = session.media(take.media())?.fingerprint().rate_hz();
-        let ticks_per_frame = Time::from_frames(1, rate).ok()?.ticks();
-        let source = take.source_time_range();
-        let start = source.start.ticks();
-        let end = source.end.ticks();
-        let span = WaveSpan::from_frames(
-            take.media(),
-            start as f64 / ticks_per_frame as f64..end as f64 / ticks_per_frame as f64,
-            start / ticks_per_frame..end.div_ceil(ticks_per_frame),
-            take.time_range(),
+        let span = WaveSpan::for_take(
+            take,
+            rate,
             &self.time,
             visible.clone(),
             self.width_of(&visible),

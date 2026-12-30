@@ -160,6 +160,7 @@ impl Counters {
 pub(super) struct Song {
     pub(super) tempo: TempoMap,
     pub(super) markers: timing::MarkerTrack,
+    pub(super) stretch_new_tracks: bool,
     pub(super) end_time: Time,
     pub(super) counters: Counters,
     pub(super) channels: Arc<Vec<Channel>>,
@@ -188,6 +189,9 @@ impl SongSnapshot {
 
     pub fn tempo(&self) -> &TempoMap {
         &self.0.tempo
+    }
+    pub fn stretch_new_tracks(&self) -> bool {
+        self.0.stretch_new_tracks
     }
     pub fn markers(&self) -> &timing::MarkerTrack {
         &self.0.markers
@@ -281,6 +285,7 @@ impl SongSnapshot {
         }
         self.0.tempo == session.tempo
             && self.0.markers == session.markers
+            && self.0.stretch_new_tracks == session.stretch_new_tracks
             && same(&self.0.channels, &session.channels)
             && same(&self.0.mix, &session.mix)
             && same(&self.0.crossfades, &session.crossfades)
@@ -824,6 +829,7 @@ impl Session {
         SongSnapshot(Arc::new(Song {
             tempo: self.tempo.clone(),
             markers: self.markers.clone(),
+            stretch_new_tracks: self.stretch_new_tracks,
             end_time: self.end_time,
             counters: Counters::read(self),
             channels: self.channels.clone(),
@@ -844,6 +850,7 @@ impl Session {
         let song = &snapshot.0;
         self.tempo = song.tempo.clone();
         self.markers.clone_from(&song.markers);
+        self.stretch_new_tracks = song.stretch_new_tracks;
         self.end_time = song.end_time;
         self.channels.clone_from(&song.channels);
         self.clips.clone_from(&song.clips);

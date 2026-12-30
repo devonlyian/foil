@@ -2,6 +2,7 @@ use super::*;
 use crate::session::{
     editing::{ClipEdit, Edge, Operation, Selection},
     fixtures::{NEW_TRACK, add, at, media, recording_source, source},
+    timing::{AudioTempo, TimingChange, TimingEdit},
 };
 
 fn pass(session: &Session, range: Range<u64>, tracks: Vec<RecordedTrack>) -> RecordedPass {
@@ -46,6 +47,49 @@ fn clip_at(session: &Session, track: ChannelId, time: Time) -> &Arc<Clip> {
 
 fn edit(session: &mut Session, operation: Operation) -> Result<(), EditError> {
     session.execute(Command::EditClips(ClipEdit::new(session, operation)))
+}
+
+#[test]
+fn tempo_map_recorded_takes_follow_and_stretch_by_their_recording_clock() {
+    for (mode, comped_time, comped_source) in [
+        (AudioTempo::Stretch, 6..8, 1..2),
+        // Only the start follows: the take moves to 4s and keeps its 4s length.
+        (AudioTempo::Follow, 5..6, 1..2),
+    ] {
+        let mut session = Session::empty();
+        session.execute(Command::AddAudioTrack).unwrap();
+        let id = track(&session, 0);
+        let edit = TimingEdit::new(&session, TimingChange::TrackMode(id, mode)).unwrap();
+        session.execute(Command::Timing(Box::new(edit))).unwrap();
+        // Two passes over 2s..6s at 120 BPM; only the first one plays.
+        record(&mut session, id, "A.wav", 0, 4, true);
+        record(&mut session, id, "B.wav", 0, 4, false);
+        let inactive = session.takes().last().unwrap().id();
+        assert!(
+            clip_at(&session, id, at(3))
+                .audio_warp()
+                .unwrap()
+                .is_identity()
+        );
+
+        session.execute(Command::SetTempo(60)).unwrap();
+        let take = session.take(inactive).unwrap();
+        let end = if mode == AudioTempo::Stretch { 12 } else { 8 };
+        assert_eq!(take.time_range(), at(4)..at(end));
+        assert_eq!(take.source_time_range(), at(0)..at(4));
+
+        let range = at(comped_time.start)..at(comped_time.end);
+        let comp = CompSelection::new(&session, inactive, range.clone());
+        session.execute(Command::Comp(comp)).unwrap();
+        let clip = clip_at(&session, id, range.start);
+        assert_eq!(clip.time_range(), Some(range.clone()));
+        assert_eq!(
+            clip.source_time_range(),
+            Some(at(comped_source.start)..at(comped_source.end))
+        );
+        let take = session.take(inactive).unwrap();
+        assert_eq!(take.active_range(clip), Some(range));
+    }
 }
 
 #[test]

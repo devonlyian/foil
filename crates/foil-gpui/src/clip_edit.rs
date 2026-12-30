@@ -22,6 +22,7 @@ use crate::{
     timeline::{AxisScale, Grid, RulerUnit},
 };
 
+pub(crate) mod audio_timing;
 pub(crate) mod menu;
 mod replace;
 mod selection;
@@ -66,6 +67,7 @@ pub(crate) struct ClipEditing {
     pub(crate) primary: Option<ClipId>,
     pub(crate) range: Option<RangeEnds>,
     pub(crate) pending: Option<PendingReplace>,
+    pub(crate) timing: Option<audio_timing::TimingForm>,
     pub(crate) timeline_focus: FocusHandle,
     pub(crate) lane_slider: Entity<SliderState>,
     /// WAV edits replace the material they land on instead of layering over it.
@@ -109,6 +111,7 @@ impl ClipEditing {
             primary: None,
             range: None,
             pending: None,
+            timing: None,
             timeline_focus,
             lane_slider,
             no_overlap: false,
@@ -167,7 +170,9 @@ actions!(
         ExtendRangeDown,
         BounceTracks,
         BounceSelection,
-        MuteParts
+        MuteParts,
+        EditFileTempo,
+        EditClipSpeed
     ]
 );
 
@@ -372,6 +377,8 @@ impl FoilApp {
         .on_action(handle!(ExtendRangeDown, extend_range, Direction::Down))
         .on_action(cx.listener(|app, _: &BounceSelection, w, cx| app.bounce_selection(w, cx)))
         .on_action(cx.listener(|app, _: &MuteParts, w, cx| app.toggle_parts(w, cx)))
+        .on_action(cx.listener(|app, _: &EditFileTempo, w, cx| app.open_file_tempo(w, cx)))
+        .on_action(cx.listener(|app, _: &EditClipSpeed, w, cx| app.open_clip_speed(w, cx)))
         .on_action(cx.listener(|app, _: &BounceTracks, w, cx| {
             if app.clip_actions_allowed(w, cx) && !app.automation_focused(w, cx) {
                 app.open_print(PrintRequest::Bounce, app.selected, None, w, cx);

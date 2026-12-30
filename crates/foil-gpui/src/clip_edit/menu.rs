@@ -14,7 +14,7 @@ use crate::{
     app_assets::StudioIcon,
     arrange::{button, chrome_group, column, row, toolbar_button, toolbar_icon_button},
     layout::{Layout, TOOLBAR_GRID_MIN_WIDTH, TOOLBAR_SNAP_BUTTON_WIDTH},
-    messages::{Locale, globals as g, overlaps as o, transport::FOLLOW},
+    messages::{Locale, audio_timing as at, globals as g, overlaps as o, transport::FOLLOW},
     theme::{BODY_SIZE, CAPTION_SIZE, Palette, palette, unit},
     timeline::Viewport,
 };
@@ -77,6 +77,7 @@ impl FoilApp {
                 });
                 let trim = app.trim_target().is_some();
                 let parts = app.selected_parts();
+                let wav = app.timing_clip().is_some();
                 let overlapping = app.overlapping_clips();
                 let layered = app.audio_layers();
                 let view = menu_view.clone();
@@ -145,6 +146,12 @@ impl FoilApp {
                     print::BOUNCE_SELECTION.text(cx),
                     Box::new(BounceSelection),
                     matches!(selection, Some(Selection::Clips(_))),
+                )
+                .menu_with_enable(at::FILE_TEMPO_MENU.text(cx), Box::new(EditFileTempo), wav)
+                .menu_with_enable(
+                    at::SPEED_MENU.text(cx),
+                    Box::new(EditClipSpeed),
+                    wav,
                 );
                 let menu = overlap_menu(menu, overlapping, view, w, cx).separator();
                 let menu = if compact_menu {

@@ -184,7 +184,9 @@ fn touch(row: &MusicChange, changed: &mut HashSet<Key>) {
         Key::Cc(id, _) => {
             changed.insert(Key::Cc(id, CcProperty::Presence));
         }
-        Key::Tempo | Key::Meter | Key::Markers => return,
+        Key::Tempo | Key::Meter | Key::Markers | Key::StretchNewTracks | Key::FileTiming(_) => {
+            return;
+        }
         Key::Crossfade(..) => {}
     }
     for side in sides(row) {
@@ -272,8 +274,18 @@ fn units(
                     .for_each(join);
             }
             Key::Crossfade(left, right) => [left, right].map(presence).into_iter().for_each(join),
-            Key::Clip(id, ClipProperty::Position) => join(Key::Clip(id, ClipProperty::Source)),
-            Key::Take(id, TakeProperty::Position) => join(Key::Take(id, TakeProperty::Source)),
+            Key::Clip(id, ClipProperty::Position) => {
+                [ClipProperty::Source, ClipProperty::Placement]
+                    .map(|property| Key::Clip(id, property))
+                    .into_iter()
+                    .for_each(join);
+            }
+            Key::Take(id, TakeProperty::Position) => {
+                [TakeProperty::Source, TakeProperty::Placement]
+                    .map(|property| Key::Take(id, property))
+                    .into_iter()
+                    .for_each(join);
+            }
             Key::Channel(id, C::Inserts | C::InsertOrder(_)) => {
                 groups.join(ix, *chains.entry(id).or_insert(ix));
             }
@@ -836,6 +848,7 @@ fn copy_track(
     };
     channel.name = name;
     channel.play_overlaps = old.play_overlaps;
+    channel.tempo_mode = old.tempo_mode;
     channel.inserts = old.inserts.iter().copied().map(&mut copy_unit).collect();
     channel.instrument = old.instrument.clone().map(|instrument| match instrument {
         Instrument::Plugin { id, name } => match copy_unit(DeviceId::Plugin(id)) {

@@ -541,6 +541,7 @@ impl FoilApp {
 
     fn clear_song_gestures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_global_form(window, cx);
+        self.cancel_timing_form(window, cx);
         self.cancel_global_drag(cx);
         self.stop_piano_preview(cx);
         self.cancel_clip_gesture(cx);
@@ -752,6 +753,7 @@ impl FoilApp {
     pub(crate) fn music_pointer_allowed(&self, cx: &App) -> bool {
         self.clip_edit.is_some()
             && !self.time.globals.busy()
+            && !self.timing_form_open()
             && !self.version_pending()
             && !self.version_dialog_open()
             && !self.parameter_picker_open()
@@ -1247,6 +1249,7 @@ impl FoilApp {
     pub(crate) fn typing(&self, w: &Window, cx: &App) -> bool {
         self.adjustments.editing()
             || self.time.globals.modal()
+            || self.timing_form_open()
             || self.mixer.filter_typing(w, cx)
             || self.mixer.name_typing(w, cx)
             || self.change_filter_typing(w, cx)
@@ -1263,6 +1266,7 @@ impl FoilApp {
     pub(crate) fn composing(&self, cx: &App) -> bool {
         self.adjustments.composing(cx)
             || self.time.globals.composing(cx)
+            || self.timing_composing(cx)
             || self.mixer.filter_composing(cx)
             || self.mixer.name_composing(cx)
             || self.change_filter_composing(cx)
@@ -1907,6 +1911,7 @@ impl FoilApp {
                 _,
                 property @ (ChannelProperty::Value(_)
                 | ChannelProperty::PlayOverlaps
+                | ChannelProperty::TempoMode
                 | ChannelProperty::Output
                 | ChannelProperty::Sidechain(_)
                 | ChannelProperty::Inserts
@@ -2483,6 +2488,7 @@ impl Render for FoilApp {
                     || self.adjustments.editing()
                     || self.import.modal()
                     || self.time.globals.modal()
+                    || self.timing_form_open()
                     || self.audio_modal()
                     || self.document.modal()
                     || self.takes.link_open()
@@ -2568,6 +2574,7 @@ impl Render for FoilApp {
                 }
                 if !a.dismiss_preferences(w, cx)
                     && !a.cancel_global_form(w, cx)
+                    && !a.cancel_timing_form(w, cx)
                     && !a.cancel_global_drag(cx)
                     && !a.dismiss_version_dialog(w, cx)
                     && !a.dismiss_parameter_picker(w, cx)
@@ -2783,6 +2790,7 @@ impl Render for FoilApp {
             .children(self.fade_events(cx))
             .children(self.numeric_overlay(window, cx))
             .children(self.global_form_overlay(window, cx))
+            .children(self.timing_overlay(window, cx))
             .children(self.piano_overlay(cx))
             .children(self.import_overlay(cx))
             .children(self.recording_overlay(cx))

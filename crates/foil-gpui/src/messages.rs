@@ -1,6 +1,7 @@
 pub(crate) mod adjustment;
 pub(crate) mod analysis;
 pub(crate) mod assistant;
+pub(crate) mod audio_timing;
 pub(crate) mod browser;
 pub(crate) mod clip_edit;
 pub(crate) mod comparison;
@@ -386,6 +387,7 @@ pub(crate) fn translatable() -> impl Iterator<Item = Message> {
         adjustment::CATALOG,
         analysis::CATALOG,
         assistant::CATALOG,
+        audio_timing::CATALOG,
         browser::CATALOG,
         clip_edit::CATALOG,
         comparison::CATALOG,

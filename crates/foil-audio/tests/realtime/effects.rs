@@ -17,9 +17,9 @@ use foil_project::{
         automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
         effects::{BuiltInEffect, EffectParameter},
         routing::{RoutingEdit, RoutingOp},
-        timing::{TimingChange, TimingEdit},
+        timing::{AudioTempo, FileTiming, TimingChange, TimingEdit},
     },
-    time::Time,
+    time::{TempoMap, TempoPoint, TempoRate, Time, Transition},
 };
 
 use super::round_trip::export;
@@ -1823,4 +1823,80 @@ fn tempo_map_layered_playback_toggles_and_undoes_without_allocating() {
     check(&session, summed, "overlaps on");
     session.execute(Command::Undo).unwrap();
     check(&session, covering, "undone");
+}
+
+fn tone_440(frame: usize) -> f32 {
+    0.2 * (TAU * ((frame * 440) % RATE as usize) as f32 / RATE as f32).sin()
+}
+
+fn timing(session: &mut Session, change: TimingChange) {
+    let edit = TimingEdit::new(session, change).unwrap();
+    session.execute(Command::Timing(Box::new(edit))).unwrap();
+}
+
+fn step_tempo(session: &mut Session, first: f64, second: f64) {
+    let point =
+        |pulse, bpm| TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), Transition::Hold);
+    let map = TempoMap::new(
+        vec![point(0, first), point(960, second)],
+        session.tempo().meters().to_vec(),
+    )
+    .unwrap();
+    timing(session, TimingChange::Map(map));
+}
+
+#[test]
+fn tempo_map_stretched_overlaps_play_and_change_tempo_without_allocating() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tone.wav");
+    let mut session = Session::empty();
+    import(&mut session, &path, 96_000, tone_440);
+    let track = session.clips()[0].channel();
+    let batch = ImportBatch::new(
+        session.origin(),
+        session.revision(),
+        vec![probe_wav(&path).unwrap()],
+        time(24_000),
+        Placement::Sequence {
+            target: Some(track),
+        },
+    )
+    .with_layers(true);
+    session.execute(Command::Import(batch)).unwrap();
+    let media = session.media_sources()[0].id();
+    let file = FileTiming::Constant(TempoRate::from_bpm(120.).unwrap());
+    timing(
+        &mut session,
+        TimingChange::TrackMode(track, AudioTempo::Stretch),
+    );
+    timing(&mut session, TimingChange::File(media, Some(file)));
+    timing(&mut session, TimingChange::PlayOverlaps(track, true));
+    step_tempo(&mut session, 150., 90.);
+
+    let (mut engine, mut device) = looped(&session);
+    let before = engine.poll();
+    let mut out = vec![0.; 4097 * 2];
+    let mut play = |device: &mut ManualOutput| {
+        let mut peak = 0_f32;
+        for _ in 0..4 {
+            for block in [1, 63, 128, 257, 4097] {
+                let out = &mut out[..block * 2];
+                callback(device, out, 2);
+                pump(device);
+                peak = out.iter().fold(peak, |peak, sample| peak.max(sample.abs()));
+            }
+        }
+        assert!((0.1..1.).contains(&peak), "peak {peak}");
+    };
+    play(&mut device);
+    step_tempo(&mut session, 100., 140.);
+    engine
+        .apply_arrangement(&session, Some(Time::ZERO..time(48_000)))
+        .unwrap();
+    // The callbacks cross the swap to the newly mapped pages.
+    play(&mut device);
+    let after = engine.poll();
+    assert_eq!(after.dropouts, before.dropouts);
+    assert!(after.last_error.is_none(), "{:?}", after.last_error);
+    assert_eq!(device.output_starts(), 1);
 }

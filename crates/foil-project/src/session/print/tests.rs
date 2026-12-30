@@ -8,7 +8,7 @@ use crate::session::{
     fixtures::{NEW_TRACK, add, at, recording_source, source},
     midi::{CcInput, MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, MidiRecordedPass, NoteInput},
     routing::{PluginKey, RoutingOp},
-    timing::{TimingChange, TimingEdit},
+    timing::{AudioTempo, FileTiming, TimingChange, TimingEdit},
 };
 
 use crate::time::{TempoPoint, TempoRate, Transition};
@@ -431,13 +431,20 @@ fn print_padding_covers_the_ticks_that_rounding_loses() {
             "{start}..{end}"
         );
     }
+    // Absolute time extends beyond the Q32.32 range of a Follow track.
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    let fixed =
+        TimingEdit::new(&session, TimingChange::TrackMode(track, AudioTempo::Fixed)).unwrap();
+    session.execute(Command::Timing(Box::new(fixed))).unwrap();
     add(
         &mut session,
         vec![source("late.wav", RATE, 48_000)],
         Time::from_ticks(u64::MAX - TICKS_PER_SECOND),
-        NEW_TRACK,
+        Placement::Sequence {
+            target: Some(track),
+        },
     );
-    let track = session.clips()[0].channel();
     assert_eq!(plan(&session, &[track]).unwrap_err(), EditError::ClipBounds);
     assert!(PrintPlan::tracks(&session, PrintKind::Freeze, &[track], RATE, Tail::Off).is_ok());
 }
@@ -520,6 +527,105 @@ fn tempo_map_freeze_keeps_layers_and_overlap_playback_and_refuses_hidden_clips()
     assert!(session.channel(track).unwrap().play_overlaps());
     assert_eq!(session.clips()[1].layer(), 1);
     assert_same(&before, &session);
+}
+
+fn time_edit(session: &mut Session, change: TimingChange) {
+    let edit = TimingEdit::new(session, change).unwrap();
+    session.execute(Command::Timing(Box::new(edit))).unwrap();
+}
+
+#[test]
+fn tempo_map_prints_stay_fixed_and_the_original_keeps_its_mode() {
+    let (mut session, ids) = tracks(2);
+    let [frozen, bounced] = [ids[0], ids[1]];
+    for track in [frozen, bounced] {
+        time_edit(
+            &mut session,
+            TimingChange::TrackMode(track, AudioTempo::Stretch),
+        );
+    }
+    freeze(&mut session, &[frozen]);
+    let command = print(&session, PrintKind::BounceTracks, &[bounced]).unwrap();
+    session.execute(command).unwrap();
+    let copy = session
+        .channels()
+        .iter()
+        .map(Channel::id)
+        .find(|id| ![frozen, bounced, ChannelId::Master].contains(id))
+        .unwrap();
+    for track in [frozen, copy] {
+        assert_eq!(
+            session.channel(track).unwrap().tempo_mode(),
+            AudioTempo::Fixed
+        );
+        let clip = session.clip(on(&session, track)[0]).unwrap();
+        let Material::Wav(media) = clip.material() else {
+            panic!("printed audio");
+        };
+        let start = clip.time_range().unwrap().start;
+        assert_eq!(
+            session.media(*media).unwrap().file_timing(),
+            Some(&FileTiming::Recorded {
+                map: session.tempo().clone(),
+                song_start: start,
+                source_start: Time::ZERO,
+            })
+        );
+    }
+    unfreeze(&mut session, &[frozen]).unwrap();
+    assert_eq!(
+        session.channel(frozen).unwrap().tempo_mode(),
+        AudioTempo::Stretch
+    );
+}
+
+#[test]
+fn tempo_map_a_tempo_change_moves_the_hidden_original_without_editing_it() {
+    let (mut session, ids) = tracks(1);
+    let track = ids[0];
+    time_edit(
+        &mut session,
+        TimingChange::TrackMode(track, AudioTempo::Follow),
+    );
+    freeze(&mut session, &[track]);
+    let before = session.song_snapshot();
+    let print = session.clip(on(&session, track)[0]).unwrap().time_range();
+    session.execute(Command::SetTempo(60)).unwrap();
+    let after = session.song_snapshot();
+    let (old, new) = (&before.frozen()[&track], &after.frozen()[&track]);
+    assert_ne!(
+        old.content.clips[0].time_range(),
+        new.content.clips[0].time_range()
+    );
+    assert!(old.same_original(new, before.tempo()));
+    assert!(!session.keeps_frozen_edits(track));
+    assert_eq!(
+        session.clip(on(&session, track)[0]).unwrap().time_range(),
+        print
+    );
+    let hidden = new.content.clips[0].time_range();
+    let id = new.content.clips[0].id();
+    unfreeze(&mut session, &[track]).unwrap();
+    assert_eq!(session.clip(id).unwrap().time_range(), hidden);
+}
+
+#[test]
+fn tempo_map_a_faster_print_is_an_edit_that_unfreezing_keeps() {
+    let (mut session, ids) = tracks(1);
+    let track = ids[0];
+    freeze(&mut session, &[track]);
+    let print = on(&session, track)[0];
+    time_edit(&mut session, TimingChange::Speed(print, 2_000_000));
+    assert!(session.keeps_frozen_edits(track));
+    let played = session.clip(print).unwrap().time_range();
+    unfreeze(&mut session, &[track]).unwrap();
+    let kept = session.clip(print).unwrap();
+    assert_ne!(kept.channel(), track);
+    assert_eq!(kept.time_range(), played);
+    assert_eq!(
+        session.channel(kept.channel()).unwrap().tempo_mode(),
+        AudioTempo::Fixed
+    );
 }
 
 #[test]

@@ -20,6 +20,7 @@ use super::midi::{MidiCc, MidiNote, MidiTake, MidiTakeClip};
 use super::print::{FirstPrint, FrozenSource};
 use super::references::{MAX_REFERENCES, Reference, ReferenceId};
 use super::routing::{AuKey, PluginKey, Vst3Class};
+use super::timing::AudioAnchor;
 use super::versions::{Counters, SongSnapshot, VersionBook};
 use super::*;
 use crate::time::SUPPORTED_SAMPLE_RATES_HZ;
@@ -28,7 +29,7 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 26;
+const FORMAT_VERSION: u32 = 27;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
@@ -39,7 +40,10 @@ mod timing;
 mod versions;
 pub use fx::ChannelRef;
 use fx::{EncodedState, FxWire};
-use timing::{TempoViewEntry, TimingEntry, initial_bpm};
+use timing::{
+    FileTimingEntry, LoadedMaps, MapEntry, PlacementEntry, SourceMaps, TempoModeEntry,
+    TempoViewEntry, TimingEntry, initial_bpm,
+};
 use versions::{CapturedVersions, VersionWire};
 
 /// A cheap in-memory capture, or a decoded project file awaiting media resolution.
@@ -258,6 +262,19 @@ struct ProjectWire {
         skip_serializing_if = "Option::is_none"
     )]
     tempo_view: Option<TempoViewEntry>,
+    /// Maps that the audio timing of this song refers to.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    source_maps: Option<Vec<MapEntry>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    stretch_new_tracks: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -320,6 +337,12 @@ struct MediaEntry {
     // Left out when false, so that the digests of older media stay valid.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     rendered: bool,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    file_timing: Option<FileTimingEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,6 +399,13 @@ struct TrackEntry {
         skip_serializing_if = "Option::is_none"
     )]
     play_overlaps: Option<bool>,
+    /// How the audio follows the song tempo. Left out when fixed.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    tempo_mode: Option<TempoModeEntry>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -974,6 +1004,12 @@ struct ClipEntry {
     start_ticks: u64,
     end_ticks: u64,
     source_start_ticks: u64,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    placement: Option<PlacementEntry>,
     gain_db: f32,
     /// Which clip is in front where clips overlap. Zero is left out.
     #[serde(
@@ -1020,6 +1056,12 @@ struct TakeEntry {
     start_ticks: u64,
     end_ticks: u64,
     source_start_ticks: u64,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    placement: Option<PlacementEntry>,
     gain_db: f32,
     kind: TakeKindEntry,
 }
@@ -1136,14 +1178,16 @@ impl Session {
 
 impl SongSnapshot {
     fn wire(&self) -> Result<ProjectWire, StorageError> {
+        // Media takes its map indices first, as `media_layout` relies on.
+        let mut maps = SourceMaps::default();
         let media = self
             .media_in_use()
-            .map(MediaEntry::capture)
+            .map(|media| MediaEntry::capture(media, &mut maps))
             .collect::<Result<_, _>>()?;
         if self.frozen().is_empty() {
-            self.wire_with(media, &BTreeMap::new())
+            self.wire_with(media, maps, &BTreeMap::new())
         } else {
-            self.with_archives().wire_with(media, self.frozen())
+            self.with_archives().wire_with(media, maps, self.frozen())
         }
     }
 
@@ -1165,6 +1209,7 @@ impl SongSnapshot {
     fn wire_with(
         &self,
         media: Vec<MediaEntry>,
+        mut maps: SourceMaps,
         frozen: &BTreeMap<ChannelId, Arc<FrozenSource>>,
     ) -> Result<ProjectWire, StorageError> {
         let value = |param| self.value(param).expect("stored mixer parameter");
@@ -1179,7 +1224,7 @@ impl SongSnapshot {
                     Material::Wav(media),
                     ClipSpan::Wav {
                         time,
-                        source_start,
+                        placement,
                         fade_in_ticks,
                         fade_out_ticks,
                         layer,
@@ -1192,7 +1237,8 @@ impl SongSnapshot {
                     name: clip.name().to_owned(),
                     start_ticks: time.start.ticks(),
                     end_ticks: time.end.ticks(),
-                    source_start_ticks: source_start.ticks(),
+                    source_start_ticks: placement.source().start.ticks(),
+                    placement: PlacementEntry::capture(placement, time, &mut maps),
                     gain_db: value(clip.param()),
                     layer: (*layer != 0).then_some(*layer),
                     take_id: Some(clip.take_id().map(TakeId::get)),
@@ -1243,6 +1289,9 @@ impl SongSnapshot {
                     solo_safe: self.solo_safe(channel.id()),
                     play_overlaps: (channel.play_overlaps() || overlapping.contains(&id))
                         .then(|| channel.play_overlaps()),
+                    tempo_mode: (!channel.is_instrument())
+                        .then(|| TempoModeEntry::capture(channel.tempo_mode()))
+                        .flatten(),
                     instrument: Some(InstrumentEntry::capture(self, channel)),
                     gain_automation: self.envelope(gain).map(EnvelopeEntry::capture),
                     pan_automation: self.envelope(pan).map(EnvelopeEntry::capture),
@@ -1268,7 +1317,8 @@ impl SongSnapshot {
                     media: take.media().get(),
                     start_ticks: time.start.ticks(),
                     end_ticks: time.end.ticks(),
-                    source_start_ticks: take.source_start().ticks(),
+                    source_start_ticks: take.placement().source().start.ticks(),
+                    placement: PlacementEntry::capture(take.placement(), &time, &mut maps),
                     gain_db: take.gain_db(),
                     kind: take.kind().into(),
                 }
@@ -1331,6 +1381,8 @@ impl SongSnapshot {
             versions: None,
             timing: TimingEntry::capture(self.tempo(), self.markers()),
             tempo_view: None,
+            source_maps: maps.finish(),
+            stretch_new_tracks: self.stretch_new_tracks().then_some(true),
         })
     }
 }
@@ -1436,6 +1488,7 @@ impl ProjectWire {
                 take.start_ticks,
                 take.end_ticks,
                 take.source_start_ticks,
+                take.placement.as_ref(),
                 source,
             ) {
                 return Err(StorageError::Invalid("take exceeds its source"));
@@ -1448,8 +1501,19 @@ impl ProjectWire {
                     .ok()
                     .map(|ix| &takes[ix])
                     .ok_or(StorageError::Invalid("clip refers to a missing take"))?;
-                let clip_end = clip.source_start_ticks + (clip.end_ticks - clip.start_ticks);
-                let take_end = take.source_start_ticks + (take.end_ticks - take.start_ticks);
+                // Both fit their source, checked above.
+                let clip_end = PlacementEntry::source_end(
+                    clip.placement.as_ref(),
+                    clip.start_ticks,
+                    clip.end_ticks,
+                    clip.source_start_ticks,
+                );
+                let take_end = PlacementEntry::source_end(
+                    take.placement.as_ref(),
+                    take.start_ticks,
+                    take.end_ticks,
+                    take.source_start_ticks,
+                );
                 if clip.media != take.media
                     || clip.source_start_ticks < take.source_start_ticks
                     || clip_end > take_end
@@ -1464,6 +1528,13 @@ impl ProjectWire {
             .any(|track| track.play_overlaps.is_some() && !is_audio_track(track.id))
         {
             return Err(StorageError::Invalid("invalid audio overlap setting"));
+        }
+        if file
+            .tracks
+            .iter()
+            .any(|track| track.tempo_mode.is_some() && !is_audio_track(track.id))
+        {
+            return Err(StorageError::Invalid("invalid audio tempo mode"));
         }
         if file.clips.iter().any(|clip| clip.layer == Some(0)) {
             return Err(StorageError::Invalid("invalid clip layer"));
@@ -1529,24 +1600,77 @@ impl ProjectWire {
         let mut session = Session::empty();
         session.tempo = tempo.clone();
         session.markers = markers;
+        session.stretch_new_tracks = file.stretch_new_tracks.unwrap_or(false);
         session.next_channel = file.next_track_id;
         session.next_clip = file.next_clip_id;
         session.next_media = file.next_media_id;
         session.next_take = next_take;
         session.next_event = next_event;
+        // Warps start at the cached positions, which is all that audio without stored timing
+        // needs. `restore_audio_clocks` replaces them once the whole song is loaded.
+        let mut timed = false;
+        let mut maps = LoadedMaps::open(file.source_maps.take())?;
+        let mut file_timings = HashMap::new();
+        for entry in &file.media {
+            if let Some(timing) = &entry.file_timing {
+                let timing = timing.clone().open(&mut maps)?;
+                let inside = match &timing {
+                    FileTiming::Grid(anchors) => {
+                        Time::from_frames(entry.frames, entry.sample_rate_hz).is_ok_and(|end| {
+                            anchors.last().is_some_and(|anchor| anchor.source() <= end)
+                        })
+                    }
+                    _ => true,
+                };
+                if !inside {
+                    return Err(StorageError::Invalid("invalid audio timing"));
+                }
+                file_timings.insert(entry.id, timing);
+            }
+        }
+        let modes: HashMap<_, _> = file
+            .tracks
+            .iter()
+            .map(|track| (track.id, track.tempo_mode.map(AudioTempo::from)))
+            .collect();
+        let mut place = |entry: Option<PlacementEntry>,
+                         track: u64,
+                         (start, end, source_start): (u64, u64, u64)| {
+            let mode = modes[&track].unwrap_or_default();
+            timed |= entry.is_some() || mode != AudioTempo::Fixed;
+            let placement = PlacementEntry::open(entry, start, end, source_start, &mut maps)?;
+            let cached = AudioPlacement::new(
+                placement.source(),
+                AudioAnchor::Time(Time::from_ticks(start)),
+                None,
+                1_000_000,
+            );
+            let warp = cached
+                .and_then(|cached| AudioWarp::new(&cached, AudioTempo::Fixed, None, &tempo))
+                .map_err(|_| StorageError::Invalid("invalid audio timing"))?;
+            Ok::<_, StorageError>((placement, warp))
+        };
         session.takes = Arc::new(
             takes
                 .into_iter()
-                .map(|take| Take {
-                    id: TakeId(take.id),
-                    track: ChannelId::Track(take.track),
-                    media: MediaId(take.media),
-                    time: Time::from_ticks(take.start_ticks)..Time::from_ticks(take.end_ticks),
-                    source_start: Time::from_ticks(take.source_start_ticks),
-                    gain_db: take.gain_db,
-                    kind: take.kind.into(),
+                .map(|take| {
+                    let (placement, warp) = place(
+                        take.placement,
+                        take.track,
+                        (take.start_ticks, take.end_ticks, take.source_start_ticks),
+                    )?;
+                    Ok(Take {
+                        id: TakeId(take.id),
+                        track: ChannelId::Track(take.track),
+                        media: MediaId(take.media),
+                        time: Time::from_ticks(take.start_ticks)..Time::from_ticks(take.end_ticks),
+                        placement,
+                        warp,
+                        gain_db: take.gain_db,
+                        kind: take.kind.into(),
+                    })
                 })
-                .collect(),
+                .collect::<Result<_, StorageError>>()?,
         );
         session.midi_takes = Arc::new(
             midi_takes
@@ -1563,6 +1687,7 @@ impl ProjectWire {
             let id = ChannelId::Track(track.id);
             let mut channel = Channel::plain(id, Arc::from(track.name));
             channel.play_overlaps = track.play_overlaps.unwrap_or(false);
+            channel.tempo_mode = track.tempo_mode.map(AudioTempo::from).unwrap_or_default();
             if let Some(instrument) = track.instrument.flatten() {
                 channel.instrument = Some(instrument.restore(mix, &mut device_ids)?);
             }
@@ -1605,13 +1730,19 @@ impl ProjectWire {
             let id = ClipId::Project(clip.id);
             let start = Time::from_ticks(clip.start_ticks);
             let end = Time::from_ticks(clip.end_ticks);
+            let (placement, warp) = place(
+                clip.placement,
+                clip.track,
+                (clip.start_ticks, clip.end_ticks, clip.source_start_ticks),
+            )?;
             clips.push(Arc::new(Clip {
                 id,
                 channel: ChannelId::Track(clip.track),
                 name: Arc::from(clip.name),
                 span: ClipSpan::Wav {
                     time: start..end,
-                    source_start: Time::from_ticks(clip.source_start_ticks),
+                    placement,
+                    warp,
                     rate_hz: media[&clip.media].sample_rate_hz,
                     take: clip.take_id.flatten().map(TakeId),
                     fade_in_ticks: clip.fade_in_ticks.unwrap_or(0),
@@ -1625,6 +1756,7 @@ impl ProjectWire {
             session.end_time = session.end_time.max(end);
             mix.values.insert(Param::ClipGain(id), clip.gain_db);
         }
+        maps.finish()?;
         for clip in midi_clips {
             let span = midi::span(&tempo, clip.start_pulse, clip.length_pulses)
                 .map_err(|_| StorageError::Invalid("invalid MIDI clip bounds"))?;
@@ -1660,13 +1792,15 @@ impl ProjectWire {
                 });
                 let offline = source.is_none();
                 let rendered = entry.rendered;
+                let id = entry.id;
                 MediaSource {
-                    id: MediaId(entry.id),
+                    id: MediaId(id),
                     fingerprint: Arc::new(
                         source.unwrap_or_else(|| entry.offline_source(project_dir)),
                     ),
                     offline,
                     rendered,
+                    file_timing: file_timings.remove(&id),
                 }
             })
             .collect();
@@ -1700,6 +1834,9 @@ impl ProjectWire {
         }
         session.set_originals_aside(frozen)?;
         session.check_voices(session.clips.iter().map(Arc::as_ref))?;
+        if timed {
+            session.restore_audio_clocks()?;
+        }
         session.saved = session.mix.clone();
         Ok(session)
     }
@@ -1733,6 +1870,32 @@ impl ProjectWire {
 const INVALID_FROZEN: StorageError = StorageError::Invalid("invalid frozen track");
 
 impl Session {
+    /// The stored song positions are a cache. Projects every warp from the timing, frozen and
+    /// crossfaded audio included, and requires exactly those positions.
+    fn restore_audio_clocks(&mut self) -> Result<(), StorageError> {
+        const INVALID: StorageError = StorageError::Invalid("invalid audio timing");
+        let cached = self.audio_times();
+        self.reproject_audio().map_err(|_| INVALID)?;
+        if self.audio_times() == cached {
+            Ok(())
+        } else {
+            Err(INVALID)
+        }
+    }
+
+    fn audio_times(&self) -> Vec<Range<Time>> {
+        let frozen = self.mix.frozen.values().map(|frozen| &frozen.content);
+        std::iter::once((&self.clips[..], &self.takes[..]))
+            .chain(frozen.map(|content| (&content.clips[..], &content.takes[..])))
+            .flat_map(|(clips, takes)| {
+                clips
+                    .iter()
+                    .filter_map(|clip| clip.time_range())
+                    .chain(takes.iter().map(Take::time_range))
+            })
+            .collect()
+    }
+
     fn check_voices<'a>(&self, clips: impl Iterator<Item = &'a Clip>) -> Result<(), StorageError> {
         check_layers(&self.channels, clips, &self.crossfades)
             .map_err(|_| StorageError::Invalid("too many overlapping clips"))
@@ -1831,6 +1994,7 @@ impl ClipEntry {
             self.start_ticks,
             self.end_ticks,
             self.source_start_ticks,
+            self.placement.as_ref(),
             media,
         )
     }
@@ -1855,16 +2019,15 @@ fn fits_source(
     start_ticks: u64,
     end_ticks: u64,
     source_start_ticks: u64,
+    placement: Option<&PlacementEntry>,
     media: &MediaEntry,
 ) -> bool {
-    end_ticks
-        .checked_sub(start_ticks)
-        .filter(|&len| len > 0)
-        .and_then(|len| source_start_ticks.checked_add(len))
-        .is_some_and(|end| {
+    PlacementEntry::source_end(placement, start_ticks, end_ticks, source_start_ticks).is_some_and(
+        |end| {
             Time::from_frames(media.frames, media.sample_rate_hz)
                 .is_ok_and(|duration| end <= duration.ticks())
-        })
+        },
+    )
 }
 
 impl ProjectWire {
@@ -2063,6 +2226,26 @@ impl ProjectWire {
                 "legacy project contains overlapping audio",
             ));
         }
+        if self.format_version < 27
+            && (self.source_maps.is_some()
+                || self.stretch_new_tracks.is_some()
+                || self.tracks.iter().any(|track| track.tempo_mode.is_some())
+                || self.media.iter().any(|media| media.file_timing.is_some())
+                || self.clips.iter().any(|clip| clip.placement.is_some())
+                || self
+                    .takes
+                    .iter()
+                    .flatten()
+                    .any(|take| take.placement.is_some())
+                || self
+                    .versions
+                    .as_ref()
+                    .is_some_and(VersionWire::has_audio_timing))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains audio timing",
+            ));
+        }
         if self.format_version == 1 {
             if self.takes.is_some()
                 || self.next_take_id.is_some()
@@ -2159,7 +2342,7 @@ impl ProjectWire {
 }
 
 impl MediaEntry {
-    fn capture(media: &MediaSource) -> Result<Self, StorageError> {
+    fn capture(media: &MediaSource, maps: &mut SourceMaps) -> Result<Self, StorageError> {
         let source = media.fingerprint();
         let path = source.path();
         Ok(Self {
@@ -2176,6 +2359,9 @@ impl MediaEntry {
             frames: source.total_frames(),
             sample_format: source.format().into(),
             rendered: media.is_rendered(),
+            file_timing: media
+                .file_timing()
+                .map(|timing| FileTimingEntry::capture(timing, maps)),
         })
     }
 

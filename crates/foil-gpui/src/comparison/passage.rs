@@ -27,6 +27,7 @@ pub(super) struct PassageForm {
     /// First bar, last bar and destination. An empty destination keeps the first bar.
     fields: [Entity<InputState>; 3],
     automation: bool,
+    fit_audio: bool,
     _events: [Subscription; 3],
 }
 
@@ -81,7 +82,8 @@ impl PassageForm {
             start(source, first)?..start(source, end)?,
             start(session.tempo(), at)?,
         )
-        .with_automation(self.automation);
+        .with_automation(self.automation)
+        .with_fit_audio(self.fit_audio);
         let placement = passage
             .placement(self.song.tempo(), session.tempo())
             .map_err(|error| h::version_error(error.into()))?;
@@ -185,6 +187,7 @@ impl FoilApp {
             tracks,
             fields,
             automation: false,
+            fit_audio: false,
             _events: events,
         })
     }
@@ -226,6 +229,8 @@ impl FoilApp {
                 );
                 if none {
                     lines.push(copy::NO_TRACKS.text(cx).into());
+                } else if audio && form.fit_audio {
+                    lines.push(copy::audio_fits(locale, self.session.tempo(), &placement));
                 } else if audio {
                     lines.extend(copy::audio_end(locale, self.session.tempo(), &placement));
                 }
@@ -285,6 +290,18 @@ impl FoilApp {
                     .overflow_y_scrollbar()
                     .children(tracks)
                     .into_any_element()
+            })
+            .when(audio, |dialog| {
+                dialog.child(
+                    Checkbox::new("passage-fit-audio")
+                        .label(copy::FIT_AUDIO.text(cx))
+                        .checked(form.fit_audio)
+                        .disabled(pending)
+                        .on_click(cx.listener(|app, checked: &bool, _, cx| {
+                            let checked = *checked;
+                            app.change_passage(cx, |form| form.fit_audio = checked);
+                        })),
+                )
             })
             .child(
                 Checkbox::new("passage-automation")

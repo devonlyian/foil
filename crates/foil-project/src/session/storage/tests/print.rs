@@ -99,6 +99,7 @@ fn a_frozen_song_reopens_with_its_originals_and_checkpoints() {
 #[test]
 fn a_v22_song_keeps_its_exact_records_and_cannot_contain_rendered_audio() {
     let (mut session, tracks) = band();
+    fix_audio(&mut session);
     checkpoint(&mut session);
     let mut legacy = document(&session);
     legacy["format_version"] = 22.into();
@@ -364,6 +365,7 @@ fn a_missing_render_stops_a_save_and_a_located_one_has_to_be_float() {
 #[test]
 fn muted_parts_reopen_and_older_formats_cannot_contain_them() {
     let (mut session, [_, keys]) = band();
+    fix_audio(&mut session);
     let part = |session: &Session| {
         let clips = session.clips().iter();
         clips

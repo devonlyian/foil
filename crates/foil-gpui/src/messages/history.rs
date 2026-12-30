@@ -158,6 +158,10 @@ catalog! { "history":
     const METER_EDIT = "Edit time signature", "박자 편집";
     const MARKER_EDIT = "Edit markers", "마커 편집";
     const OVERLAPS_EDIT = "Change overlap playback", "겹친 오디오 재생 변경";
+    const TRACK_TEMPO = "Change track tempo mode", "트랙 템포 추종 변경";
+    const FILE_TEMPO = "Change file tempo", "파일 템포 변경";
+    const CLIP_SPEED = "Change clip speed", "클립 재생 속도 변경";
+    const STRETCH_NEW = "Change tempo matching for new tracks", "새 트랙의 템포 맞추기 변경";
     const IMPORT_TIMING = "Import MIDI with file timing", "파일 템포·박자로 MIDI 가져오기";
     const ADD_INSTRUMENT_TRACK = "Add instrument track · {track}", "악기 트랙 추가 · {track}";
     const EDIT_MIDI_CLIP = "Edit MIDI · {clip}", "MIDI 편집 · {clip}";
@@ -641,7 +645,19 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
             }
         }
         Edit::Markers(_) => MARKER_EDIT.in_locale(locale).into(),
-        Edit::AudioTiming(_) => OVERLAPS_EDIT.in_locale(locale).into(),
+        Edit::AudioTiming(delta) => match delta.action() {
+            TimingAction::TrackMode => TRACK_TEMPO,
+            TimingAction::File => FILE_TEMPO,
+            TimingAction::Speed => CLIP_SPEED,
+            TimingAction::StretchNewTracks => STRETCH_NEW,
+            TimingAction::PlayOverlaps => OVERLAPS_EDIT,
+            TimingAction::Tempo
+            | TimingAction::Meter
+            | TimingAction::Markers
+            | TimingAction::Import => unreachable!("song timing edit"),
+        }
+        .in_locale(locale)
+        .into(),
         Edit::Midi(delta) => {
             if let Some(track) = delta.recording_track() {
                 return format!(

@@ -234,8 +234,6 @@ struct Core {
     /// Quarters in Q32.32.
     shift: i128,
     speed: u32,
-    song: Curve,
-    file: Curve,
     /// Added to source seconds to read `file`.
     file_seconds: f64,
     /// Subtracted from `file` quarters.
@@ -263,26 +261,25 @@ impl Core {
         map: &TempoMap,
         timing: &FileTiming,
         source_start: Time,
-        anchor: impl FnOnce(&Curve) -> f64,
+        anchor: impl FnOnce(Curve<'_>) -> f64,
         speed: u32,
     ) -> Result<Stretched, TimeError> {
         let song = Curve::of_map(map);
-        let (file, file_seconds, file_quarter) = match timing {
-            FileTiming::Constant(rate) => (Curve::constant(*rate), 0., 0.),
-            FileTiming::Grid(anchors) => (Curve::grid(anchors), 0., 0.),
+        let file = Curve::of_file(timing);
+        let (file_seconds, file_quarter) = match timing {
+            FileTiming::Constant(_) | FileTiming::Grid(_) => (0., 0.),
             FileTiming::Recorded {
-                map,
                 song_start,
                 source_start,
-            } => {
-                let clock = Curve::of_map(map);
-                let origin = clock.quarter(song_start.seconds());
-                (clock, song_start.seconds() - source_start.seconds(), origin)
-            }
+                ..
+            } => (
+                song_start.seconds() - source_start.seconds(),
+                file.quarter(song_start.seconds()),
+            ),
         };
         let v = ratio_of(speed);
         let file_start = file.quarter(source_start.seconds() + file_seconds) - file_quarter;
-        let shift = ((anchor(&song) - file_start / v) * Q32).round();
+        let shift = ((anchor(song) - file_start / v) * Q32).round();
         if !shift.is_finite() {
             return Err(TimeError::Overflow);
         }
@@ -290,12 +287,11 @@ impl Core {
         let c = shift as f64 / Q32;
 
         if speed == UNIT_SPEED {
-            let tempo = song.pieces()[0].bpm;
+            let tempo = map.initial_rate().bpm();
             // Matching constant tempos leave only a translation.
             if map.is_constant()
                 && file
                     .pieces()
-                    .iter()
                     .all(|p| (p.bpm - tempo).abs() < 1e-9 && p.bpm_at(p.q + 1.) == p.bpm)
             {
                 let at_zero = file.quarter(file_seconds) - file_quarter;
@@ -322,11 +318,17 @@ impl Core {
             timing: timing.clone(),
             shift,
             speed,
-            song,
-            file,
             file_seconds,
             file_quarter,
         }))
+    }
+
+    fn song(&self) -> Curve<'_> {
+        Curve::of_map(&self.map)
+    }
+
+    fn file(&self) -> Curve<'_> {
+        Curve::of_file(&self.timing)
     }
 
     fn shift_quarters(&self) -> f64 {
@@ -335,7 +337,7 @@ impl Core {
 
     /// Song quarter at which `source` seconds sound.
     fn quarter(&self, source: f64) -> f64 {
-        let file = self.file.quarter(source + self.file_seconds) - self.file_quarter;
+        let file = self.file().quarter(source + self.file_seconds) - self.file_quarter;
         self.shift_quarters() + file / ratio_of(self.speed)
     }
 
@@ -349,43 +351,51 @@ impl Core {
     }
 
     fn seconds(&self, source: f64) -> f64 {
-        self.song.seconds(self.quarter(source))
+        self.song().seconds(self.quarter(source))
     }
 
     fn source(&self, seconds: f64) -> f64 {
-        let file = self.file_quarter_at(self.song.quarter(seconds));
-        self.file.seconds(file) - self.file_seconds
+        let file = self.file_quarter_at(self.song().quarter(seconds));
+        self.file().seconds(file) - self.file_seconds
     }
 
     /// Output over input length is monotonic between the boundaries of either clock, so checking
     /// both ends of every such stretch of `source` bounds it everywhere.
     fn check_ratio(&self, source: Range<f64>, outer: f64) -> Result<(), TimeError> {
-        let (song, file) = (self.song.pieces(), self.file.pieces());
+        let (song, file) = (self.song(), self.file());
         let speed = ratio_of(self.speed) * outer;
         let mut low = self.quarter(source.start);
         let high = self.quarter(source.end);
-        let mut i = self.file.index_at_quarter(self.file_quarter_at(low));
-        let mut j = self.song.index_at_quarter(low);
-        loop {
+        let mut i = file.index_at_quarter(self.file_quarter_at(low));
+        let mut j = song.index_at_quarter(low);
+        let (mut file_piece, mut song_piece) = (file.get(i), song.get(j));
+        while let (Some(file_at), Some(song_at)) = (file_piece, song_piece) {
             let file_next = file
                 .get(i + 1)
                 .map_or(f64::INFINITY, |p| self.quarter_of_file(p.q));
             let song_next = song.get(j + 1).map_or(f64::INFINITY, |p| p.q);
             let next = high.min(file_next).min(song_next);
             for quarter in [low, next] {
-                let ratio = file[i].bpm_at(self.file_quarter_at(quarter))
-                    / (speed * song[j].bpm_at(quarter));
+                let ratio = file_at.bpm_at(self.file_quarter_at(quarter))
+                    / (speed * song_at.bpm_at(quarter));
                 if !(0.125 - 1e-9..=8. + 1e-9).contains(&ratio) {
                     return Err(TimeError::InvalidTempo);
                 }
             }
             if next >= high {
-                return Ok(());
+                break;
             }
-            i += usize::from(file_next <= next);
-            j += usize::from(song_next <= next);
+            if file_next <= next {
+                i += 1;
+                file_piece = file.get(i);
+            }
+            if song_next <= next {
+                j += 1;
+                song_piece = song.get(j);
+            }
             low = next;
         }
+        Ok(())
     }
 }
 
@@ -442,7 +452,7 @@ impl AudioWarp {
                 match timing {
                     Some(timing) => {
                         timing.validate()?;
-                        let quarters = |song: &Curve| match anchor {
+                        let quarters = |song: Curve<'_>| match anchor {
                             AudioAnchor::Quarter(quarter) => *quarter as f64 / Q32,
                             AudioAnchor::Time(time) => song.quarter(time.seconds()),
                             AudioAnchor::Pinned { .. } => unreachable!("matched above"),
@@ -506,11 +516,20 @@ impl AudioWarp {
 
     /// Fails with [`TimeError::Overflow`] before the song start or past the time range.
     pub fn song_at(&self, source: Time) -> Result<Time, TimeError> {
+        time(self.song_ticks(source)?)
+    }
+
+    /// Signed for the part of a trimmed source before the song's origin.
+    pub fn song_ticks(&self, source: Time) -> Result<i128, TimeError> {
         let inner = &*self.0;
-        match inner.core {
-            None => time(inner.offset + divide(i128::from(source.ticks()), inner.rate)),
-            Some(_) => time(signed_ticks(self.song_seconds(source.seconds()))?),
+        if inner.core.is_some() {
+            return signed_ticks(self.song_seconds(source.seconds()));
         }
+        let ticks = inner.offset + divide(i128::from(source.ticks()), inner.rate);
+        if ticks.abs() > i128::from(u64::MAX) {
+            return Err(TimeError::Overflow);
+        }
+        Ok(ticks)
     }
 
     /// Fails with [`TimeError::Overflow`] before the source start or past the time range.
@@ -541,18 +560,15 @@ impl AudioWarp {
         let core = self.0.core.as_ref()?;
         let offset = self.0.offset as f64 / TICKS_PER_SECOND as f64;
         let speed = self.outer_speed();
-        let outer = |quarter: f64| offset + core.song.seconds(quarter) / speed;
-        let next = |curve: &Curve, map: &dyn Fn(f64) -> f64| {
-            let pieces = curve.pieces();
+        let outer = |quarter: f64| offset + core.song().seconds(quarter) / speed;
+        let next = |curve: Curve<'_>, map: &dyn Fn(f64) -> f64| {
             // The first piece also covers everything before it unless its tempo ramps.
-            let first = usize::from(pieces[0].bpm_at(pieces[0].q + 1.) == pieces[0].bpm);
-            let pieces = &pieces[first..];
-            pieces
-                .get(pieces.partition_point(|p| outer(map(p.q)) <= song))
-                .map(|p| outer(map(p.q)))
+            let first = curve.get(0).is_some_and(|p| p.bpm_at(p.q + 1.) == p.bpm);
+            let index = curve.partition_point(usize::from(first), |p| outer(map(p.q)) <= song);
+            curve.get(index).map(|p| outer(map(p.q)))
         };
-        let tempo = next(&core.song, &|quarter| quarter);
-        let file = next(&core.file, &|quarter| core.quarter_of_file(quarter));
+        let tempo = next(core.song(), &|quarter| quarter);
+        let file = next(core.file(), &|quarter| core.quarter_of_file(quarter));
         match (tempo, file) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -565,12 +581,13 @@ impl AudioWarp {
         if source.start >= source.end {
             return Err(TimeError::Overflow);
         }
-        let range = source.start.seconds()..source.end.seconds();
-        for edge in [range.start, range.end] {
-            signed_ticks(self.song_seconds(edge))?;
-        }
+        self.song_ticks(source.start)?;
+        self.song_ticks(source.end)?;
         match &self.0.core {
-            Some(core) => core.check_ratio(range, self.outer_speed()),
+            Some(core) => core.check_ratio(
+                source.start.seconds()..source.end.seconds(),
+                self.outer_speed(),
+            ),
             None if (MIN_RATE..=MAX_RATE).contains(&self.0.rate) => Ok(()),
             None => Err(TimeError::InvalidTempo),
         }

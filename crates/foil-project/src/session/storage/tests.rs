@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::timing::{TimingChange, TimingEdit};
 use crate::session::{
     editing::{ClipEdit, Operation, Selection},
     fixtures::{NEW_TRACK, add, at, media, recording_source, source},
@@ -7,6 +8,7 @@ use crate::session::{
     routing::{AuKey, MAX_PLUGIN_STATE_BYTES, PluginKey, RoutingEdit, RoutingOp},
     versions::{BranchId, CheckpointId, VersionFrom, VersionOp, VersionReason},
 };
+use crate::time::TempoRate;
 use tempfile::tempdir;
 
 fn apply_route(session: &mut Session, operation: RoutingOp) {
@@ -28,6 +30,37 @@ fn invalid_reason(doc: &serde_json::Value) -> &'static str {
         Err(StorageError::Invalid(reason)) => reason,
         Err(error) => panic!("{error}"),
         Ok(_) => panic!("a damaged project opened"),
+    }
+}
+
+/// Opts the audio into fixed timing, which formats before 27 assume.
+fn fix_audio(session: &mut Session) {
+    let tempo = session.tempo.clone();
+    for channel in Arc::make_mut(&mut session.channels) {
+        channel.tempo_mode = AudioTempo::Fixed;
+    }
+    let fixed = |source, start| {
+        let placement =
+            AudioPlacement::new(source, AudioAnchor::Time(start), None, 1_000_000).unwrap();
+        let warp = AudioWarp::new(&placement, AudioTempo::Fixed, None, &tempo).unwrap();
+        (placement, warp)
+    };
+    for clip in Arc::make_mut(&mut session.clips) {
+        if let ClipSpan::Wav {
+            time,
+            placement,
+            warp,
+            ..
+        } = &mut Arc::make_mut(clip).span
+        {
+            (*placement, *warp) = fixed(placement.source(), time.start);
+        }
+    }
+    for take in Arc::make_mut(&mut session.takes) {
+        (take.placement, take.warp) = fixed(take.placement.source(), take.time.start);
+    }
+    for media in Arc::make_mut(&mut session.media) {
+        media.file_timing = None;
     }
 }
 
@@ -93,6 +126,7 @@ fn restore_fx_song() -> (Session, ChannelId, ChannelId, DeviceId) {
             pan_locked: false,
         },
     );
+    fix_audio(&mut session);
     (session, track, fx, first)
 }
 
@@ -205,6 +239,7 @@ fn automation_legacy_backup_and_branch_recovery() {
     let recovery = folder.path().join("recovery.foil");
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();
+    fix_audio(&mut session);
     let gain = Param::Gain(session.channels()[0].id());
     let pan = Param::Pan(instrument(&mut session, 60).0);
     session.execute(Command::Set(gain, -3.)).unwrap();
@@ -295,6 +330,7 @@ fn automation_invalid_wire_and_legacy_history_are_rejected() {
     let path = folder.path().join("song.foil");
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();
+    fix_audio(&mut session);
     checkpoint(&mut session, "Base");
     let mut wire = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
     let point = json!({"pulse":10,"value":0.0,"interpolation":"linear"});
@@ -804,6 +840,7 @@ fn song() -> Session {
         Time::ZERO,
         Placement::SeparateTracks,
     );
+    fix_audio(&mut session);
     session
 }
 
@@ -1293,6 +1330,7 @@ fn recorded_project() -> (Session, [SourceInfo; 2]) {
         .with_activation(ix == 0);
         session.execute(Command::RecordPass(pass)).unwrap();
     }
+    fix_audio(&mut session);
     (session, sources)
 }
 
@@ -2345,6 +2383,7 @@ fn merges_round_trip_in_projects_and_recovery() {
 fn a_v6_project_upgrades_with_a_backup_and_cannot_contain_merges() {
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();
+    fix_audio(&mut session);
     checkpoint(&mut session, "Original");
     let mut legacy = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
     legacy["format_version"] = 6.into();
@@ -2434,6 +2473,7 @@ fn a_v19_project_opens_and_cannot_contain_mix_approvals() {
     };
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();
+    fix_audio(&mut session);
     let mut old = serde_json::to_value(session.to_project_file().unwrap()).unwrap();
     old["format_version"] = 19.into();
     assert!(session.song_snapshot().matches(&load(&old).unwrap()));
@@ -2568,4 +2608,163 @@ fn a_v20_project_opens_and_cannot_contain_references() {
     let entry = crowded["references"][0].clone();
     crowded["references"] = vec![entry; MAX_REFERENCES + 1].into();
     assert_eq!(invalid_reason(&crowded), "invalid references");
+}
+
+fn retime(session: &mut Session, change: TimingChange) {
+    let edit = TimingEdit::new(session, change).unwrap();
+    session.execute(Command::Timing(Box::new(edit))).unwrap();
+}
+
+#[test]
+fn tempo_map_fixed_audio_keeps_the_older_wire_and_refuses_new_keys_before_27() {
+    let mut session = song();
+    checkpoint(&mut session, "Fixed");
+    let mut old = document(&session);
+    let text = old.to_string();
+    for key in [
+        "tempo_mode",
+        "file_timing",
+        "placement",
+        "source_maps",
+        "stretch_new_tracks",
+    ] {
+        assert!(!text.contains(key), "{key}");
+    }
+    old["format_version"] = 26.into();
+    let opened = open(&old).unwrap();
+    assert!(
+        opened
+            .channels()
+            .iter()
+            .all(|channel| channel.tempo_mode() == AudioTempo::Fixed)
+    );
+    assert!(!opened.stretch_new_tracks());
+
+    let songs = old["versions"]["songs"].as_object().unwrap();
+    let song_key = songs.keys().next().unwrap().clone();
+    let object = |kind: &str| {
+        let objects = old["versions"]["objects"].as_object().unwrap();
+        objects
+            .iter()
+            .find(|(_, object)| object["kind"] == kind)
+            .unwrap()
+            .0
+            .clone()
+    };
+    let placement = serde_json::json!({
+        "source_end_ticks": 1, "anchor": {"time_ticks": 0}, "speed_ppm": 1_000_000
+    });
+    let file_timing = serde_json::json!({"constant": 120_000_000_000_u64});
+    let cases = [
+        ("/tracks/0".to_owned(), "tempo_mode", "fixed".into()),
+        ("/clips/0".to_owned(), "placement", placement.clone()),
+        ("/media/0".to_owned(), "file_timing", file_timing.clone()),
+        (String::new(), "source_maps", serde_json::json!([])),
+        (String::new(), "stretch_new_tracks", false.into()),
+        (
+            format!("/versions/songs/{song_key}"),
+            "source_maps",
+            serde_json::json!([]),
+        ),
+        (
+            format!("/versions/songs/{song_key}"),
+            "stretch_new_tracks",
+            true.into(),
+        ),
+        (
+            format!("/versions/objects/{}/record", object("track")),
+            "tempo_mode",
+            "follow".into(),
+        ),
+        (
+            format!("/versions/objects/{}/record", object("clip")),
+            "placement",
+            placement,
+        ),
+        (
+            format!("/versions/objects/{}/record", object("media")),
+            "file_timing",
+            file_timing,
+        ),
+    ];
+    for (parent, key, value) in cases {
+        let mut damaged = old.clone();
+        damaged.pointer_mut(&parent).unwrap()[key] = value;
+        assert_eq!(
+            invalid_reason(&damaged),
+            "legacy project contains audio timing",
+            "{parent}/{key}"
+        );
+    }
+}
+
+#[test]
+fn tempo_map_audio_timing_round_trips_and_rejects_damage() {
+    let mut session = Session::empty();
+    add(
+        &mut session,
+        song_sources().into(),
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let track = session.clips()[0].channel();
+    let media = session.media_sources()[0].id();
+    retime(
+        &mut session,
+        TimingChange::File(
+            media,
+            Some(FileTiming::Constant(TempoRate::from_bpm(100.).unwrap())),
+        ),
+    );
+    retime(
+        &mut session,
+        TimingChange::TrackMode(track, AudioTempo::Stretch),
+    );
+    retime(&mut session, TimingChange::Map(TempoMap::with_bpm(90)));
+    retime(&mut session, TimingChange::StretchNewTracks(true));
+    checkpoint(&mut session, "Timed");
+
+    let wire = document(&session);
+    let opened = open(&wire).unwrap();
+    assert_eq!(document(&opened), wire);
+    assert!(opened.stretch_new_tracks());
+    assert_eq!(
+        opened.channel(track).unwrap().tempo_mode(),
+        AudioTempo::Stretch
+    );
+    for (before, after) in session.clips().iter().zip(opened.clips()) {
+        assert_eq!(before.time_range(), after.time_range());
+        assert_eq!(before.placement(), after.placement());
+    }
+
+    let damaged = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut damaged = wire.clone();
+        edit(&mut damaged);
+        damaged
+    };
+    for case in [
+        // The cached position has to be exactly what the timing projects to.
+        damaged(&|doc| {
+            let end = doc["clips"][0]["end_ticks"].as_u64().unwrap();
+            doc["clips"][0]["end_ticks"] = (end - 1).into();
+        }),
+        damaged(&|doc| doc["clips"][0]["placement"]["speed_ppm"] = 0.into()),
+        damaged(&|doc| {
+            doc["source_maps"] = serde_json::json!([{
+                "tempos": [{"pulse": 0, "nano_bpm": 90_000_000_000_u64, "transition": "hold"}],
+                "meters": [{"bar": 1, "numerator": 4, "denominator": 4}]
+            }]);
+        }),
+        damaged(&|doc| {
+            doc["media"][0]["file_timing"] = serde_json::json!({
+                "recorded": {"map": 0, "song_start": 0, "source_start": 0}
+            });
+        }),
+    ] {
+        assert_eq!(invalid_reason(&case), "invalid audio timing");
+    }
+    for key in ["source_maps", "stretch_new_tracks"] {
+        let case = damaged(&|doc| doc[key] = serde_json::Value::Null);
+        assert!(matches!(open(&case), Err(StorageError::Syntax(_))), "{key}");
+    }
 }

@@ -809,6 +809,12 @@ fn keeping_both_copies_audio_with_its_crossfade_and_takes_its_time() {
     );
     let left = session.clips()[0].id();
     let track = session.channels()[0].id();
+    // The expected times below are those of audio that does not follow the tempo.
+    let fixed = TimingChange::TrackMode(track, crate::session::timing::AudioTempo::Fixed);
+    let edit_mode = crate::session::timing::TimingEdit::new(&session, fixed).unwrap();
+    session
+        .execute(Command::Timing(Box::new(edit_mode)))
+        .unwrap();
     let clips = vec![left];
     clip_edit(&mut session, Operation::Split { clips, at: at(4) });
     let right = session.clips()[1].id();

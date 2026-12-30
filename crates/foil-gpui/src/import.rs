@@ -9,7 +9,7 @@ use std::{
 
 use foil_project::{
     session::{ChannelId, Command, ImportBatch, Placement, SourceInfo},
-    time::Time,
+    time::{TempoRate, Time},
 };
 use gpui_kit::{
     base::FocusTrapElement as _,
@@ -29,7 +29,9 @@ use crate::{
 };
 
 mod midi_file;
+mod tempo;
 use midi_file::MidiPlacement;
+pub(crate) use tempo::{TempoCandidate, tempo_candidates};
 
 actions!(
     foil_import,
@@ -107,6 +109,52 @@ struct Request {
 struct CheckedFile {
     name: String,
     source: SourceInfo,
+    /// Read from the file's own metadata.
+    tempo: Option<TempoRate>,
+    /// Offered when neither the file nor the project knows the tempo.
+    suggestion: Option<Suggestion>,
+}
+
+impl CheckedFile {
+    /// The file tempo this import supplies; an unapproved guess supplies none.
+    fn approved_tempo(&self) -> Option<TempoRate> {
+        self.tempo.or_else(|| {
+            self.suggestion
+                .as_ref()
+                .filter(|suggestion| suggestion.approved)
+                .map(|suggestion| suggestion.rate)
+        })
+    }
+}
+
+struct Suggestion {
+    candidates: Vec<TempoCandidate>,
+    index: usize,
+    /// The shown candidate after any halving or doubling.
+    rate: TempoRate,
+    approved: bool,
+}
+
+impl Suggestion {
+    fn new(candidates: Vec<TempoCandidate>) -> Option<Self> {
+        let rate = candidates.first()?.rate;
+        Some(Self {
+            candidates,
+            index: 0,
+            rate,
+            approved: false,
+        })
+    }
+
+    fn scaled(&self, factor: f64) -> Option<TempoRate> {
+        TempoRate::from_bpm(self.rate.bpm() * factor).ok()
+    }
+
+    fn next(&mut self) {
+        self.index = (self.index + 1) % self.candidates.len();
+        self.rate = self.candidates[self.index].rate;
+        self.approved = false;
+    }
 }
 
 struct PlacementDialog {
@@ -244,11 +292,13 @@ fn check_files(
         }
         let checked = check_drop_path(&path, local_root)
             .map_err(anyhow::Error::from)
-            .and_then(|()| check_file(&path));
+            .and_then(|()| foil_audio::probe_wav_timing(&path).map_err(anyhow::Error::from_boxed));
         match checked {
-            Ok(source) => files.push(CheckedFile {
+            Ok((source, tempo)) => files.push(CheckedFile {
                 name: m::file_name(&path),
                 source,
+                tempo,
+                suggestion: None,
             }),
             Err(error) => errors.push(
                 notice!(m::probe_error, captured_path = path => ref, error = error => detail),
@@ -471,7 +521,33 @@ impl FoilApp {
             return;
         };
         match result {
-            Ok(files) => {
+            Ok(mut files) => {
+                let map = self.session.tempo();
+                let pulse = map
+                    .time_at(request.target.beat)
+                    .and_then(|at| map.pulse_at(at))
+                    .unwrap_or(0); // An unreachable position is reported on submit.
+                for file in &mut files {
+                    let known = self.session.media_sources().iter().any(|media| {
+                        !media.is_offline()
+                            && media.file_timing().is_some()
+                            && *media.fingerprint() == file.source
+                    });
+                    if known {
+                        // The tempo already set for this media applies to every use of it.
+                        file.tempo = None;
+                    } else if file.tempo.is_none()
+                        && let Ok(length) =
+                            Time::from_frames(file.source.total_frames(), file.source.rate_hz())
+                    {
+                        file.suggestion = Suggestion::new(tempo_candidates(
+                            &file.name,
+                            length.seconds(),
+                            map,
+                            pulse,
+                        ));
+                    }
+                }
                 let multiple = files.len() > 1;
                 *stage = ImportStage::Placing(PlacementDialog {
                     files,
@@ -510,12 +586,34 @@ impl FoilApp {
             self.cancel_import_for_edit(window, cx);
             return;
         }
-        let Some((request, ImportStage::Placing(dialog))) = self.import.pending.take() else {
+        let Some((mut request, ImportStage::Placing(dialog))) = self.import.pending.take() else {
             return;
         };
-        if request.restore.is_some() {
-            RequestFocus(request.restore).restore(&self.focus, window, cx);
+        if let Some(focus) = request.restore.take() {
+            RequestFocus(Some(focus)).restore(&self.focus, window, cx);
         }
+        match self.import_batch(&request, &dialog) {
+            Ok(batch) => {
+                self.execute(Command::Import(batch), window, cx);
+            }
+            Err(notice) => {
+                self.import.status.push(notice);
+                cx.notify();
+            }
+        }
+    }
+
+    /// The batch both the placement preview and the submit use.
+    fn import_batch(
+        &self,
+        request: &Request,
+        dialog: &PlacementDialog,
+    ) -> Result<ImportBatch, Notice> {
+        let at = self
+            .session
+            .tempo()
+            .time_at(request.target.beat)
+            .map_err(|error| notice!(m::position_error, error = error => detail))?;
         let placement = if dialog.separate {
             Placement::SeparateTracks
         } else {
@@ -523,26 +621,100 @@ impl FoilApp {
                 target: request.target.channel,
             }
         };
-        match self.session.tempo().time_at(request.target.beat) {
-            Ok(at) => {
-                let sources = dialog.files.into_iter().map(|file| file.source).collect();
-                let batch = ImportBatch::new(
-                    request.id.origin,
-                    request.id.revision,
-                    sources,
-                    at,
-                    placement,
-                )
-                .with_layers(self.audio_layers());
-                self.execute(Command::Import(batch), window, cx);
-            }
-            Err(error) => {
-                self.import
-                    .status
-                    .push(notice!(m::position_error, error = error => detail));
-                cx.notify();
-            }
+        let sources = dialog
+            .files
+            .iter()
+            .map(|file| file.source.clone())
+            .collect();
+        let tempos = dialog
+            .files
+            .iter()
+            .map(CheckedFile::approved_tempo)
+            .collect();
+        ImportBatch::new(
+            request.id.origin,
+            request.id.revision,
+            sources,
+            at,
+            placement,
+        )
+        .with_layers(self.audio_layers())
+        .with_tempos(tempos)
+        .map_err(
+            |error| notice!(crate::messages::clip_edit::edit_error, captured_error = error => ref),
+        )
+    }
+
+    fn edit_suggestion(
+        &mut self,
+        ix: usize,
+        edit: impl FnOnce(&mut Suggestion),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, ImportStage::Placing(dialog))) = &mut self.import.pending
+            && let Some(suggestion) = dialog
+                .files
+                .get_mut(ix)
+                .and_then(|file| file.suggestion.as_mut())
+        {
+            edit(suggestion);
+            cx.notify();
         }
+    }
+
+    fn file_tempo_row(&self, ix: usize, file: &CheckedFile, cx: &mut Context<Self>) -> Div {
+        let locale = crate::messages::Locale::get(cx);
+        let secondary = palette(cx).secondary;
+        if let Some(rate) = file.tempo {
+            return row().child(
+                div()
+                    .text_color(secondary)
+                    .child(m::metadata_tempo(locale, rate.bpm())),
+            );
+        }
+        let Some(suggestion) = &file.suggestion else {
+            return row();
+        };
+        let bars = suggestion.candidates[suggestion.index].bars;
+        let scale = |id: &'static str, label: &'static str, factor: f64| {
+            let scaled = suggestion.scaled(factor);
+            button((id, ix), label)
+                .disabled(scaled.is_none())
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if let Some(rate) = scaled {
+                        app.edit_suggestion(ix, |s| s.rate = rate, cx);
+                    }
+                }))
+        };
+        let halve = scale("import-tempo-half", "½×", 0.5);
+        let double = scale("import-tempo-double", "2×", 2.);
+        row()
+            .flex_wrap()
+            .gap_1()
+            .child(
+                button(
+                    ("import-tempo-use", ix),
+                    m::use_tempo(locale, suggestion.rate.bpm(), bars),
+                )
+                .selected(suggestion.approved)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.edit_suggestion(ix, |s| s.approved = !s.approved, cx);
+                })),
+            )
+            .child(halve)
+            .child(double)
+            .when(suggestion.candidates.len() > 1, |d| {
+                d.child(
+                    button(("import-tempo-next", ix), m::NEXT_TEMPO.text(cx)).on_click(
+                        cx.listener(move |app, _, _, cx| {
+                            app.edit_suggestion(ix, Suggestion::next, cx);
+                        }),
+                    ),
+                )
+            })
+            .when(!suggestion.approved, |d| {
+                d.child(div().text_color(secondary).child(m::UNKNOWN_TEMPO.text(cx)))
+            })
     }
 
     pub(crate) fn cancel_import(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -683,8 +855,6 @@ impl FoilApp {
             return None;
         };
         request.restore.as_ref()?;
-        let tempo = self.session.tempo();
-        let at = tempo.time_at(request.target.beat).ok()?;
         let tracks = self
             .session
             .channels()
@@ -701,36 +871,48 @@ impl FoilApp {
         } else {
             request.target.caption(&self.session, cx)
         };
-        let mut start = at;
-        let files = dialog.files.iter().enumerate().map(|(ix, file)| {
-            let duration = Time::from_frames(file.source.total_frames(), file.source.rate_hz());
-            let end = duration.and_then(|duration| start.checked_add(duration));
-            let label = end.map_or_else(
-                |_| file.name.clone(),
-                |end| {
-                    m::placement_file(
-                        crate::messages::Locale::get(cx),
-                        ix,
-                        &file.name,
-                        start.seconds(),
-                        end.seconds(),
-                    )
-                },
-            );
-            if !dialog.separate
-                && let Ok(end) = end
-            {
-                start = end;
-            }
-            div()
-                .id(("import-file-placement", ix))
-                .test_support()
-                .role(Role::Label)
-                .aria_label(label.clone())
-                .child(label)
+        let locale = crate::messages::Locale::get(cx);
+        let preview = self.import_batch(request, dialog).and_then(|batch| {
+            self.session.import_ranges(&batch).map_err(|error| {
+                notice!(crate::messages::clip_edit::edit_error, captured_error = error => ref)
+            })
         });
+        let (ranges, problem) = match preview {
+            Ok(ranges) => (ranges, None),
+            Err(problem) => (Vec::new(), Some(problem.render(cx))),
+        };
+        let files = dialog
+            .files
+            .iter()
+            .enumerate()
+            .map(|(ix, file)| {
+                let label = ranges.get(ix).map_or_else(
+                    || file.name.clone(),
+                    |range| {
+                        m::placement_file(
+                            locale,
+                            ix,
+                            &file.name,
+                            range.start.seconds(),
+                            range.end.seconds(),
+                        )
+                    },
+                );
+                column()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id(("import-file-placement", ix))
+                            .test_support()
+                            .role(Role::Label)
+                            .aria_label(label.clone())
+                            .child(label),
+                    )
+                    .child(self.file_tempo_row(ix, file, cx))
+            })
+            .collect::<Vec<_>>();
         let summary = m::placement(
-            crate::messages::Locale::get(cx),
+            locale,
             self.session.tempo(),
             target,
             request.target.beat,
@@ -799,6 +981,16 @@ impl FoilApp {
                                 .overflow_y_scrollbar()
                                 .id("import-files"),
                         )
+                        .when_some(problem, |d, problem| {
+                            d.child(
+                                div()
+                                    .id("import-placement-error")
+                                    .test_support()
+                                    .role(Role::Alert)
+                                    .aria_label(problem.clone())
+                                    .child(problem),
+                            )
+                        })
                         .child(
                             row()
                                 .justify_end()
@@ -819,5 +1011,22 @@ impl FoilApp {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use foil_project::time::TempoMap;
+
+    use super::{Suggestion, tempo_candidates};
+
+    #[test]
+    fn tempo_map_guessed_tempo_needs_approval_again_after_changing_the_guess() {
+        let mut suggestion =
+            Suggestion::new(tempo_candidates("Bed.wav", 8., &TempoMap::audio(), 0)).unwrap();
+        assert!(!suggestion.approved);
+        suggestion.approved = true;
+        suggestion.next();
+        assert!(!suggestion.approved);
     }
 }

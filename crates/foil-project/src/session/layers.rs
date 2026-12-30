@@ -145,6 +145,15 @@ mod tests {
         track
     }
     fn clip(track: u64, id: u64, start: u64, end: u64) -> Clip {
+        use crate::session::{AudioPlacement, AudioTempo, AudioWarp, TempoMap};
+        let map = TempoMap::audio();
+        let placement = AudioPlacement::at(
+            Time::ZERO..Time::from_ticks(end - start),
+            Time::from_ticks(start),
+            AudioTempo::Fixed,
+            &map,
+        )
+        .unwrap();
         Clip {
             id: ClipId::Project(id),
             channel: ChannelId::Track(track),
@@ -154,7 +163,8 @@ mod tests {
             muted: false,
             span: ClipSpan::Wav {
                 time: Time::from_ticks(start)..Time::from_ticks(end),
-                source_start: Time::ZERO,
+                warp: AudioWarp::new(&placement, AudioTempo::Fixed, None, &map).unwrap(),
+                placement,
                 layer: id,
                 rate_hz: 48_000,
                 take: None,

@@ -16,7 +16,7 @@ use crate::{
     demo,
     history::{DecisionEdit, Edit, History, Switch},
     review::{self, Block, Decision, Proposal, Status},
-    time::{MIDI_PPQ, TICKS_PER_SECOND, TempoMap, Time},
+    time::{MIDI_PPQ, TICKS_PER_SECOND, TempoMap, TempoRate, Time},
 };
 
 pub mod automation;
@@ -38,6 +38,7 @@ pub mod storage;
 mod takes;
 pub mod timing;
 pub mod versions;
+use timing::{AudioPlacement, AudioTempo, AudioWarp, FileTiming};
 
 use editing::ClipEdit;
 use effects::{BuiltInEffect, EffectParameter};
@@ -177,6 +178,7 @@ pub struct Channel {
     pub(crate) peak_dbfs: Option<f32>,
     pub(crate) instrument: Option<Instrument>,
     pub(crate) play_overlaps: bool,
+    pub(crate) tempo_mode: AudioTempo,
     pub(crate) overview: Vec<(f64, f64)>,
 }
 impl Channel {
@@ -192,6 +194,7 @@ impl Channel {
             peak_dbfs: None,
             instrument: None,
             play_overlaps: false,
+            tempo_mode: AudioTempo::Fixed,
             overview: Vec::new(),
         }
     }
@@ -222,6 +225,10 @@ impl Channel {
 
     pub const fn peak_dbfs(&self) -> Option<f32> {
         self.peak_dbfs
+    }
+
+    pub const fn tempo_mode(&self) -> AudioTempo {
+        self.tempo_mode
     }
 
     pub const fn play_overlaps(&self) -> bool {
@@ -331,7 +338,8 @@ pub(crate) enum ClipSpan {
     Demo(Range<f64>),
     Wav {
         time: Range<Time>,
-        source_start: Time,
+        placement: AudioPlacement,
+        warp: AudioWarp,
         layer: u64,
         rate_hz: u32,
         take: Option<TakeId>,
@@ -458,17 +466,22 @@ impl Clip {
         }
     }
 
+    pub fn placement(&self) -> Option<&AudioPlacement> {
+        match &self.span {
+            ClipSpan::Wav { placement, .. } => Some(placement),
+            _ => None,
+        }
+    }
+    pub fn audio_warp(&self) -> Option<&AudioWarp> {
+        match &self.span {
+            ClipSpan::Wav { warp, .. } => Some(warp),
+            _ => None,
+        }
+    }
+
     /// The exact half-open source span, in source-relative ticks.
     pub fn source_time_range(&self) -> Option<Range<Time>> {
-        let ClipSpan::Wav {
-            time, source_start, ..
-        } = &self.span
-        else {
-            return None;
-        };
-        let duration = time.end.ticks().checked_sub(time.start.ticks())?;
-        let end = source_start.checked_add(Time::from_ticks(duration)).ok()?;
-        Some(*source_start..end)
+        self.placement().map(AudioPlacement::source)
     }
 
     /// The half-open range of native frames intersecting the exact source span.
@@ -674,6 +687,7 @@ pub struct Session {
     tempo: TempoMap,
     markers: timing::MarkerTrack,
     tempo_view: Option<(u16, u16)>,
+    stretch_new_tracks: bool,
     end_time: Time,
     saved: Arc<Mix>,
     mix: Arc<Mix>,
@@ -740,6 +754,7 @@ impl Session {
             tempo,
             markers: timing::MarkerTrack::default(),
             tempo_view: None,
+            stretch_new_tracks: false,
             end_time,
             mix: Arc::clone(&saved),
             origin,
@@ -765,6 +780,18 @@ impl Session {
 
     pub const fn tempo(&self) -> &TempoMap {
         &self.tempo
+    }
+
+    pub fn stretch_new_tracks(&self) -> bool {
+        self.stretch_new_tracks
+    }
+
+    fn new_audio_tempo(&self) -> AudioTempo {
+        if self.stretch_new_tracks {
+            AudioTempo::Stretch
+        } else {
+            AudioTempo::Follow
+        }
     }
 
     pub fn markers(&self) -> &timing::MarkerTrack {
@@ -1074,6 +1101,7 @@ impl SourceInfo {
 #[non_exhaustive]
 pub struct MediaSource {
     id: MediaId,
+    file_timing: Option<FileTiming>,
     fingerprint: Arc<SourceInfo>,
     offline: bool,
     /// Foil wrote it for a freeze or bounce, so the project has to keep a copy.
@@ -1099,6 +1127,10 @@ impl RecordingRebases<'_> {
 }
 
 impl MediaSource {
+    pub fn file_timing(&self) -> Option<&FileTiming> {
+        self.file_timing.as_ref()
+    }
+
     pub const fn id(&self) -> MediaId {
         self.id
     }
@@ -1127,6 +1159,7 @@ pub enum Placement {
 #[non_exhaustive]
 pub struct ImportBatch {
     origin: u64,
+    tempos: Vec<Option<TempoRate>>,
     layers: bool,
     base_revision: u64,
     sources: Vec<SourceInfo>,
@@ -1135,6 +1168,14 @@ pub struct ImportBatch {
 }
 
 impl ImportBatch {
+    pub fn with_tempos(mut self, values: Vec<Option<TempoRate>>) -> Result<Self, EditError> {
+        if values.len() != self.sources.len() {
+            return Err(EditError::Invalid);
+        }
+        self.tempos = values;
+        Ok(self)
+    }
+
     pub fn with_layers(mut self, enabled: bool) -> Self {
         self.layers = enabled;
         self
@@ -1154,6 +1195,7 @@ impl ImportBatch {
             at,
             placement,
             layers: false,
+            tempos: Vec::new(),
         }
     }
 }
@@ -1285,6 +1327,10 @@ pub enum EditError {
     TooManyLayers(ChannelId),
     #[error("Clip {0:?} cannot stretch this far. Choose a closer tempo or Follow.")]
     StretchRange(ClipId),
+    #[error(
+        "The fade between {0:?} and {1:?} no longer fits. Shorten it before changing the timing."
+    )]
+    TimingFade(ClipId, ClipId),
     #[error("The limiter at the end of mastering cannot be moved, removed or bypassed.")]
     MasteringLimiter,
     #[error("The project changed. Edit the automation again.")]
@@ -2053,6 +2099,11 @@ impl Session {
                 }
             }
             Edit::Markers(delta) => self.markers.clone_from(delta.song(forward).markers()),
+            Edit::AudioTiming(delta)
+                if delta.action() == timing::TimingAction::StretchNewTracks =>
+            {
+                self.stretch_new_tracks = delta.song(forward).stretch_new_tracks();
+            }
             Edit::Tempo(delta) | Edit::AudioTiming(delta) => {
                 self.install_song(delta.song(forward));
                 self.structure_revision += 1;
@@ -2141,6 +2192,14 @@ mod tests {
             let half_frame = Time::from_ticks(frame_ticks / 2);
             let one_frame = Time::from_ticks(frame_ticks);
             let one_and_a_half_frames = Time::from_ticks(frame_ticks * 3 / 2);
+            let map = TempoMap::audio();
+            let placement = AudioPlacement::at(
+                half_frame..one_and_a_half_frames,
+                Time::ZERO,
+                AudioTempo::Fixed,
+                &map,
+            )
+            .unwrap();
             let mut clip = Clip {
                 id: ClipId::Project(1),
                 channel: ChannelId::Track(1),
@@ -2148,7 +2207,8 @@ mod tests {
                 span: ClipSpan::Wav {
                     time: Time::ZERO..one_frame,
                     layer: 0,
-                    source_start: half_frame,
+                    warp: AudioWarp::new(&placement, AudioTempo::Fixed, None, &map).unwrap(),
+                    placement,
                     rate_hz,
                     take: None,
                     fade_in_ticks: 0,
@@ -2165,10 +2225,18 @@ mod tests {
             assert_eq!(clip.source_frame_bounds(), Some(0.5..1.5));
             assert_eq!(clip.source_frames(), Some(0..2));
 
+            let placement = AudioPlacement::at(
+                half_frame..one_frame,
+                Time::from_ticks(319),
+                AudioTempo::Fixed,
+                &map,
+            )
+            .unwrap();
             clip.span = ClipSpan::Wav {
                 time: Time::from_ticks(319)..Time::from_ticks(319 + frame_ticks / 2),
                 layer: 0,
-                source_start: half_frame,
+                warp: AudioWarp::new(&placement, AudioTempo::Fixed, None, &map).unwrap(),
+                placement,
                 rate_hz,
                 take: None,
                 fade_in_ticks: 0,

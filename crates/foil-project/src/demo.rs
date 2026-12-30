@@ -104,6 +104,7 @@ fn channel(
     Channel {
         id,
         play_overlaps: false,
+        tempo_mode: crate::session::timing::AudioTempo::Fixed,
         name: match id {
             ChannelId::Vocal => "Vocal",
             ChannelId::Piano => "Piano",

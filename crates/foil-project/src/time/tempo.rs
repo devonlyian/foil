@@ -66,12 +66,13 @@ impl TempoPoint {
 }
 
 #[derive(Debug)]
-pub(super) struct Segment {
-    pub(super) beat: f64,
-    pub(super) time: Time,
-    seconds: f64,
-    pub(super) bpm: f64,
-    pub(super) slope: f64,
+pub(crate) struct Segment {
+    pub(crate) beat: f64,
+    /// `seconds` rounded to a tick.
+    pub(crate) time: Time,
+    pub(crate) seconds: f64,
+    pub(crate) bpm: f64,
+    pub(crate) slope: f64,
 }
 
 pub(super) fn ticks(value: f64) -> Result<Time, TimeError> {

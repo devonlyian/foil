@@ -12,9 +12,12 @@ use crate::{
             NoteInput, PIANO_NAME,
         },
         routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
-        timing::{Marker, MarkerBase, MarkerTrack, TimingChange, TimingEdit},
+        timing::{
+            AudioTempo, FileTiming, Marker, MarkerBase, MarkerTrack, TimingChange, TimingEdit,
+        },
+        versions::SongSnapshot,
     },
-    time::{MeterChange, TICKS_PER_SECOND},
+    time::{MeterChange, TICKS_PER_SECOND, TempoRate},
 };
 
 fn seconds(value: u64) -> Time {
@@ -925,6 +928,73 @@ fn music_output_and_sidechain_changes_are_rows_apart_from_insert_state() {
     let changes = compare(&before, &session.song_snapshot());
     let row = changes.iter().find(|change| change.key() == key).unwrap();
     assert_eq!(row.after().unwrap().value, sidechain(Some(group), None));
+}
+
+#[test]
+fn tempo_map_audio_compares_anchors_and_placement_not_derived_seconds() {
+    let mut session = Session::empty();
+    session
+        .execute(Command::Import(ImportBatch::new(
+            session.origin(),
+            session.revision(),
+            vec![wav("take.wav", SystemTime::UNIX_EPOCH)],
+            seconds(2),
+            Placement::SeparateTracks,
+        )))
+        .unwrap();
+    let clip = session.clips()[0].id();
+    let track = session.clips()[0].channel();
+    let media = session.media_sources()[0].id();
+    let timing = |session: &mut Session, change| {
+        let edit = TimingEdit::new(session, change).unwrap();
+        session.execute(Command::Timing(Box::new(edit))).unwrap();
+    };
+    let keys = |session: &Session, before: &SongSnapshot| -> Vec<MusicChangeKey> {
+        compare(before, &session.song_snapshot())
+            .iter()
+            .map(MusicChange::key)
+            .collect()
+    };
+
+    // The audio follows: its seconds change with the tempo, its anchor does not.
+    let before = session.song_snapshot();
+    session.execute(Command::SetTempo(96)).unwrap();
+    assert_eq!(keys(&session, &before), [MusicChangeKey::Tempo]);
+
+    // Another mode anchors the same start in other terms, which is not a move.
+    let before = session.song_snapshot();
+    timing(
+        &mut session,
+        TimingChange::TrackMode(track, AudioTempo::Fixed),
+    );
+    assert_eq!(
+        keys(&session, &before),
+        [MusicChangeKey::Channel(track, ChannelProperty::TempoMode)]
+    );
+
+    let before = session.song_snapshot();
+    timing(&mut session, TimingChange::Speed(clip, 2_000_000));
+    assert_eq!(
+        keys(&session, &before),
+        [MusicChangeKey::Clip(clip, ClipProperty::Placement)]
+    );
+
+    let before = session.song_snapshot();
+    let constant = FileTiming::Constant(TempoRate::from_bpm(120.).unwrap());
+    timing(
+        &mut session,
+        TimingChange::File(media, Some(constant.clone())),
+    );
+    let changes = compare(&before, &session.song_snapshot());
+    let [row] = changes.as_slice() else {
+        panic!("one file tempo: {changes:?}")
+    };
+    assert_eq!(row.key(), MusicChangeKey::FileTiming(media));
+    assert_eq!(
+        row.after().unwrap().value,
+        MusicValue::FileTiming(Some(constant))
+    );
+    assert!(row.affected_tracks().eq([track]));
 }
 
 #[test]

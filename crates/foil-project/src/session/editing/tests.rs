@@ -13,8 +13,9 @@ use crate::{
 use super::{ClipAction, ClipDelta, ClipEdit, Edge, Operation, Selection};
 use crate::session::{
     MAX_WAV_VOICES_PER_TRACK,
-    timing::{TimingChange, TimingEdit},
+    timing::{AudioTempo, FileTiming, TimingChange, TimingEdit},
 };
+use crate::time::{MeterChange, TempoMap, TempoPoint, TempoRate, Transition};
 
 fn layered(session: &mut Session, operation: Operation) -> Result<(), EditError> {
     let edit = ClipEdit::new(session, operation).with_layers(true);
@@ -189,6 +190,168 @@ fn tempo_map_sounding_overlaps_stop_at_the_voice_limit() {
         Err(EditError::TooManyLayers(track))
     );
     assert_eq!(atomic_state(&session), unchanged);
+}
+
+fn timing(session: &mut Session, change: TimingChange) {
+    let edit = TimingEdit::new(session, change).unwrap();
+    session.execute(Command::Timing(Box::new(edit))).unwrap();
+}
+
+/// 120 BPM for the first eight quarters (4 s), then 60 BPM.
+fn slowing() -> TempoMap {
+    let point =
+        |pulse, bpm| TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), Transition::Hold);
+    TempoMap::new(
+        vec![point(0, 120.), point(7_680, 60.)],
+        vec![MeterChange::new(1, 4, 4).unwrap()],
+    )
+    .unwrap()
+}
+
+fn set_mode(session: &mut Session, track: ChannelId, mode: AudioTempo) {
+    timing(session, TimingChange::TrackMode(track, mode));
+    if mode == AudioTempo::Stretch {
+        let id = media(&session.clips()[0]);
+        let rate = TempoRate::from_bpm(120.).unwrap();
+        timing(
+            session,
+            TimingChange::File(id, Some(FileTiming::Constant(rate))),
+        );
+    }
+}
+
+#[test]
+fn tempo_map_split_and_trim_keep_one_warp_through_a_tempo_change() {
+    let (mut session, a, track) = audio(8);
+    set_mode(&mut session, track, AudioTempo::Stretch);
+    timing(&mut session, TimingChange::Map(slowing()));
+    // Eight quarters take the first 4 s, the other eight take 8 s.
+    assert_clip(&session, a, 0..12, 0..8, 0.);
+    let warp = session.clip(a).unwrap().audio_warp().unwrap().clone();
+
+    commit(&mut session, split(&[a], 6), ClipAction::Split);
+    let b = session.clips()[1].id();
+    assert_clip(&session, a, 0..6, 0..5, 0.);
+    assert_clip(&session, b, 6..12, 5..8, 0.);
+    for id in [a, b] {
+        assert_eq!(session.clip(id).unwrap().audio_warp(), Some(&warp));
+    }
+
+    commit(&mut session, trim(b, Edge::Start, 8), ClipAction::Trim);
+    assert_clip(&session, b, 8..12, 6..8, 0.);
+    assert_eq!(session.clip(b).unwrap().audio_warp(), Some(&warp));
+    commit(&mut session, trim(b, Edge::Start, 6), ClipAction::Trim);
+    assert_clip(&session, b, 6..12, 5..8, 0.);
+}
+
+#[test]
+fn tempo_map_moving_a_group_keeps_seconds_or_quarters_by_track_mode() {
+    // Two 2 s clips moved from 0 s to quarter eight, where the tempo halves.
+    for (mode, spans) in [
+        (AudioTempo::Fixed, [4..6, 6..8]),
+        (AudioTempo::Follow, [4..6, 8..10]),
+        (AudioTempo::Stretch, [4..8, 8..12]),
+    ] {
+        let (mut session, a, track) = audio(2);
+        set_mode(&mut session, track, mode);
+        commit(
+            &mut session,
+            Operation::Duplicate(whole(&[a])),
+            ClipAction::Duplicate,
+        );
+        let b = session.clips()[1].id();
+        timing(&mut session, TimingChange::Map(slowing()));
+        commit(
+            &mut session,
+            move_to(whole(&[a, b]), track, 4),
+            ClipAction::Move,
+        );
+        let [first, second] = spans;
+        assert_clip(&session, a, first, 0..2, 0.);
+        assert_clip(&session, b, second, 0..2, 0.);
+    }
+}
+
+#[test]
+fn tempo_map_unlinking_anchors_the_held_clip_where_it_sounds() {
+    let (mut session, a, track) = audio(10);
+    set_mode(&mut session, track, AudioTempo::Follow);
+    commit(&mut session, split(&[a], 2), ClipAction::Split);
+    let b = session.clips()[1].id();
+    commit(
+        &mut session,
+        Operation::SetCrossfade {
+            left: a,
+            right: b,
+            duration: at(1),
+        },
+        ClipAction::Crossfade,
+    );
+    // Following alone, the right clip would start at quarter four, not after its partner.
+    timing(
+        &mut session,
+        TimingChange::Map(
+            TempoMap::new(
+                vec![TempoPoint::new(
+                    0,
+                    TempoRate::from_bpm(60.).unwrap(),
+                    Transition::Hold,
+                )],
+                vec![MeterChange::new(1, 4, 4).unwrap()],
+            )
+            .unwrap(),
+        ),
+    );
+    assert_clip(&session, b, 2..10, 2..10, 0.);
+
+    commit(
+        &mut session,
+        Operation::Delete(whole(&[a])),
+        ClipAction::Delete,
+    );
+    assert_clip(&session, b, 2..10, 2..10, 0.);
+    timing(&mut session, TimingChange::Map(slowing()));
+    // Quarter two is at 1 s under the new map.
+    assert_clip(&session, b, 1..9, 2..10, 0.);
+}
+
+#[test]
+fn tempo_map_moved_and_pasted_crossfades_stay_joined_across_a_tempo_change() {
+    for mode in [AudioTempo::Follow, AudioTempo::Stretch] {
+        let (mut session, a, track) = audio(10);
+        set_mode(&mut session, track, mode);
+        commit(&mut session, split(&[a], 2), ClipAction::Split);
+        let b = session.clips()[1].id();
+        commit(
+            &mut session,
+            Operation::SetCrossfade {
+                left: a,
+                right: b,
+                duration: at(1),
+            },
+            ClipAction::Crossfade,
+        );
+        timing(&mut session, TimingChange::Map(slowing()));
+        let pair = whole(&[a, b]);
+        let content = Arc::new(session.copy_clips(&pair).unwrap());
+
+        commit(&mut session, move_to(pair, track, 3), ClipAction::Move);
+        assert_eq!(session.crossfades().len(), 1);
+        commit(
+            &mut session,
+            Operation::Paste {
+                content,
+                at: at(30),
+                track,
+            },
+            ClipAction::Paste,
+        );
+        assert_eq!(session.crossfades().len(), 2);
+        for fade in session.crossfades() {
+            let end = |id| session.clip(id).unwrap().time_range().unwrap();
+            assert_eq!(end(fade.left).end, end(fade.right).start, "{mode:?}");
+        }
+    }
 }
 
 fn wav(path: &str, seconds: u64) -> SourceInfo {

@@ -709,7 +709,8 @@ fn each_checkpoint_and_branch_keeps_its_own_mastering() {
 
 #[test]
 fn a_song_without_mastering_writes_no_mastering_and_opens_from_v21() {
-    let (session, ..) = song();
+    let (mut session, ..) = song();
+    fix_audio(&mut session);
     let mut doc = document(&session);
     assert_eq!(doc["fx"].get("mastering"), None);
     doc["format_version"] = 21.into();
@@ -720,6 +721,7 @@ fn a_song_without_mastering_writes_no_mastering_and_opens_from_v21() {
 fn a_v21_limiter_keeps_its_four_settings_and_gets_no_input_cut() {
     let mut session = Session::empty();
     session.execute(Command::AddAudioTrack).unwrap();
+    fix_audio(&mut session);
     let track = session.channels()[0].id();
     apply_route(
         &mut session,

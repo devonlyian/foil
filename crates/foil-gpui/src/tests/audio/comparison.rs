@@ -807,6 +807,15 @@ async fn history_plays_the_checked_changes_before_restoring_them(cx: &mut TestAp
 async fn history_brings_bars_from_another_tempo_after_showing_where_they_land(
     cx: &mut TestAppContext,
 ) {
+    bring_bars(cx, false).await;
+}
+
+#[gpui_kit::test]
+async fn tempo_map_history_fits_brought_audio_to_the_beats(cx: &mut TestAppContext) {
+    bring_bars(cx, true).await;
+}
+
+async fn bring_bars(cx: &mut TestAppContext, fit: bool) {
     const OPEN: &str = "history-bring-bars";
     const CONFIRM: &str = "history-dialog-confirm";
     let dir = tempfile::tempdir().unwrap();
@@ -893,6 +902,15 @@ async fn history_brings_bars_from_another_tempo_after_showing_where_they_land(
             )
         );
         assert_eq!(clips(view.read(cx)), original);
+        w.click("passage-fit-audio", cx);
+        assert_eq!(
+            w.find("passage-placement").label(),
+            Some(
+                "From: bars 1–2 · 00:00.000–00:05.000 · 96 BPM\n\
+                 To: bars 9–10 · 00:20.869–00:26.086 · 92 BPM\n\
+                 Audio fits the bars: it ends at 011.01.01."
+            )
+        );
         w.press("escape", cx);
         assert!(w.try_find("history-dialog").is_none());
         assert_eq!(w.find(OPEN).focused(), Some(true));
@@ -907,6 +925,11 @@ async fn history_brings_bars_from_another_tempo_after_showing_where_they_land(
             w.press("tab", cx);
         }
         w.press("space", cx);
+        // A reopened dialog keeps the audio's length until asked otherwise.
+        assert_eq!(w.find("passage-fit-audio").checked(), Some(false));
+        if fit {
+            w.click("passage-fit-audio", cx);
+        }
         tab_to(w, cx, CONFIRM);
         w.click("passage-at", cx);
         w.press("enter", cx);
@@ -921,8 +944,12 @@ async fn history_brings_bars_from_another_tempo_after_showing_where_they_land(
             .collect();
         assert_eq!(brought.len(), 2);
         for (audio, seconds) in brought {
-            // Audio keeps 5 s; the one-bar phrase takes four beats at 92 BPM.
-            let expected = if audio { 5. } else { 4. * 60. / 92. };
+            // Audio keeps 5 s or fills two bars; the one-bar phrase takes four beats at 92 BPM.
+            let expected = match (audio, fit) {
+                (true, false) => 5.,
+                (true, true) => 8. * 60. / 92.,
+                (false, _) => 4. * 60. / 92.,
+            };
             assert!((seconds - expected).abs() < 1e-3, "{audio}: {seconds}");
         }
         assert_eq!(

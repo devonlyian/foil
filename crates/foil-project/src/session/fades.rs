@@ -34,10 +34,12 @@ pub(super) struct WavEdge {
     pub start: u64,
     pub end: u64,
     pub media: MediaId,
+    /// Source positions, in source ticks.
     pub source_start: u64,
     pub source_end: u64,
     pub fade_in: u64,
     pub fade_out: u64,
+    /// Song ticks of unused source on either side.
     pub slack_before: u64,
     pub slack_after: u64,
 }
@@ -59,6 +61,13 @@ impl WavEdge {
             None => Time::ZERO..duration,
         };
         let (fade_in, fade_out) = clip.fades()?;
+        // Transitions are measured in song time, so the unused source is too.
+        let warp = clip.audio_warp()?;
+        let first = warp.song_at(source.start).ok()?;
+        let last = warp.song_at(source.end).ok()?;
+        // Source that would sound before the song starts is limited by the start itself.
+        let lead = warp.song_at(bounds.start).map_or(0, Time::ticks);
+        let tail = warp.song_at(bounds.end.min(duration)).ok()?;
         Some(Self {
             id: clip.id(),
             track: clip.channel(),
@@ -69,8 +78,8 @@ impl WavEdge {
             source_end: source.end.ticks(),
             fade_in: fade_in.ticks(),
             fade_out: fade_out.ticks(),
-            slack_before: source.start.ticks() - bounds.start.ticks(),
-            slack_after: bounds.end.min(duration).ticks() - source.end.ticks(),
+            slack_before: first.ticks().saturating_sub(lead),
+            slack_after: tail.ticks().saturating_sub(last.ticks()),
         })
     }
 

@@ -197,6 +197,7 @@ impl Session {
                 fingerprint: Arc::new(source),
                 offline: false,
                 rendered: before.rendered,
+                file_timing: before.file_timing.clone(),
             };
             changes.push((before.clone(), after));
         }
@@ -254,6 +255,31 @@ mod tests {
         session.execute(Command::Redo).unwrap();
         assert_eq!(session.media(id).unwrap().fingerprint(), &located);
         assert_eq!(session.structure_revision(), revision + 5);
+    }
+
+    #[test]
+    fn tempo_map_relink_keeps_the_file_tempo() {
+        let mut session = Session::empty();
+        let original = source("original.wav", 48_000, 48_000);
+        let batch = ImportBatch::new(
+            session.origin(),
+            session.revision(),
+            vec![original],
+            Time::ZERO,
+            NEW_TRACK,
+        )
+        .with_tempos(vec![Some(crate::time::TempoRate::from_bpm(92.5).unwrap())])
+        .unwrap();
+        session.execute(Command::Import(batch)).unwrap();
+        let id = media(&session.clips()[0]);
+        let timing = session.media(id).unwrap().file_timing().cloned();
+        assert!(timing.is_some());
+        let located = source("located.wav", 48_000, 48_000);
+        let relink = MediaRelink::new(&session, RelinkAction::Locate, vec![(id, located)]);
+        session.execute(Command::RelinkMedia(relink)).unwrap();
+        assert_eq!(session.media(id).unwrap().file_timing(), timing.as_ref());
+        session.execute(Command::Undo).unwrap();
+        assert_eq!(session.media(id).unwrap().file_timing(), timing.as_ref());
     }
 
     #[test]

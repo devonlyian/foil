@@ -134,6 +134,9 @@ pub struct WavInfo {
     pub container: WavContainer,
     pub data_offset_bytes: u64,
     pub file_len_bytes: u64,
+    /// The tempo of the file's `acid` chunk, in billionths of a beat per minute. `None` when
+    /// the chunk is absent, short, repeated or names a tempo outside 1 to 65535 BPM.
+    pub acid_nano_bpm: Option<u64>,
 }
 
 pub struct WavReader<R = File> {
@@ -308,6 +311,7 @@ fn header(source: &mut (impl Read + Seek)) -> Result<WavInfo, WavError> {
     }
     let mut fmt = None;
     let mut data = None;
+    let mut acid = None;
     while cursor_bytes < riff_end_bytes {
         if riff_end_bytes - cursor_bytes < 8 {
             return Err(WavError::Invalid(
@@ -340,6 +344,9 @@ fn header(source: &mut (impl Read + Seek)) -> Result<WavInfo, WavError> {
             b"data" if fmt.is_none() => return Err(WavError::Invalid("data precedes fmt")),
             b"data" if data.is_none() => data = Some((body_bytes, size_bytes)),
             b"data" => return Err(WavError::Invalid("multiple data chunks")),
+            // Repeated chunks may disagree, so neither is trusted.
+            b"acid" if acid.is_some() => acid = Some(None),
+            b"acid" => acid = Some(read_acid(source, size_bytes)?),
             b"ds64" if rf64.is_some() => {
                 return Err(WavError::Invalid("multiple RF64 ds64 chunks"));
             }
@@ -372,7 +379,20 @@ fn header(source: &mut (impl Read + Seek)) -> Result<WavInfo, WavError> {
         container,
         data_offset_bytes,
         file_len_bytes,
+        acid_nano_bpm: acid.flatten(),
     })
+}
+
+/// The tempo follows 20 bytes of loop flags, root note, beat count and meter.
+fn read_acid(source: &mut (impl Read + Seek), size_bytes: u64) -> io::Result<Option<u64>> {
+    if size_bytes < 24 {
+        return Ok(None);
+    }
+    source.seek(SeekFrom::Current(20))?;
+    let bpm = f64::from(f32::from_le_bytes(read(source)?));
+    Ok((1.0..=65_535.0)
+        .contains(&bpm)
+        .then(|| (bpm * 1e9).round() as u64))
 }
 
 fn padded_end(body_bytes: u64, size_bytes: u64) -> Result<u64, WavError> {

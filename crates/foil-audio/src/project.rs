@@ -18,7 +18,7 @@ use foil_project::{
         print::{PrintPart, PrintPoint},
         timing::AudioWarp,
     },
-    time::{TICKS_PER_SECOND, Time},
+    time::{TempoRate, Time},
 };
 
 use crate::{
@@ -180,7 +180,9 @@ impl SessionMix {
                         .source_time_range()
                         .filter(|range| range.start < range.end && range.end <= duration)
                         .ok_or(AudioError::Plan(INVALID_SOURCE_RANGE))?;
-                    let warp = session.audio_warp(clip)?;
+                    let warp = clip
+                        .audio_warp()
+                        .ok_or(AudioError::Plan(INVALID_SOURCE_RANGE))?;
                     let mut key = media;
                     let mut offset = range.start.ticks();
                     let mut length = duration.ticks();
@@ -198,7 +200,7 @@ impl SessionMix {
                             .ok_or(AudioError::Plan(INVALID_SOURCE_RANGE))?
                             .start;
                         (key, offset, length) =
-                            sources.register_warp(media, warp, source, start)?;
+                            sources.register_warp(media, warp.clone(), source, start)?;
                     }
                     ClipSource::Wav {
                         media: key,
@@ -594,14 +596,7 @@ struct VirtualPcm {
 }
 
 fn virtual_bounds(warp: &AudioWarp, source: &Range<Time>) -> Result<Range<i128>, AudioError> {
-    let ticks = |at: Time| {
-        let value = (warp.song_seconds(at.seconds()) * TICKS_PER_SECOND as f64).round();
-        if !(-(u64::MAX as f64)..u64::MAX as f64).contains(&value) {
-            return Err(AudioError::Plan(INVALID_SOURCE_RANGE));
-        }
-        Ok(value as i128)
-    };
-    let bounds = ticks(source.start)?..ticks(source.end)?;
+    let bounds = warp.song_ticks(source.start)?..warp.song_ticks(source.end)?;
     if bounds.is_empty() {
         return Err(AudioError::Plan(INVALID_SOURCE_RANGE));
     }
@@ -693,6 +688,13 @@ impl WavSources {
 }
 
 pub fn probe_wav(path: &std::path::Path) -> Result<SourceInfo, SourceError> {
+    probe_wav_timing(path).map(|(fingerprint, _)| fingerprint)
+}
+
+/// `probe_wav` with the tempo the file's header declares, when it declares one reliably.
+pub fn probe_wav_timing(
+    path: &std::path::Path,
+) -> Result<(SourceInfo, Option<TempoRate>), SourceError> {
     let path = path.canonicalize()?;
     let before = path.metadata()?;
     if !before.is_file() {
@@ -715,7 +717,11 @@ pub fn probe_wav(path: &std::path::Path) -> Result<SourceInfo, SourceError> {
     verify_wav_metadata(&fingerprint, &before)?;
     verify_wav_metadata(&fingerprint, &opened)?;
     verify_wav_metadata(&fingerprint, &fingerprint.path().metadata()?)?;
-    Ok(fingerprint)
+    let tempo = info
+        .acid_nano_bpm
+        .map(|nano| TempoRate::from_bpm(nano as f64 / 1e9))
+        .transpose()?;
+    Ok((fingerprint, tempo))
 }
 
 pub fn pcm_format(info: WavInfo) -> PcmFormat {

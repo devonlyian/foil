@@ -10,9 +10,9 @@ use foil_project::{
         midi::{CcInput, MidiClipInput, MidiEdit, MidiOp, NoteInput},
         print::PrintKind,
         routing::{RoutingEdit, RoutingOp},
-        timing::TimingChange,
+        timing::{AudioTempo, FileTiming, TimingChange},
     },
-    time::{TICKS_PER_SECOND, Time},
+    time::{TICKS_PER_SECOND, TempoRate, Time},
 };
 
 use super::*;
@@ -1079,4 +1079,45 @@ fn tempo_map_overlap_covers_both_sides_of_a_crossfade() {
         &play_from(&session, 3_200, 1_600, None),
         &summed[3_200..4_800],
     );
+}
+
+#[test]
+fn tempo_map_freeze_holds_its_audio_across_a_tempo_change_and_unfreeze_retimes() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = write_float(&dir.path().join("tone.wav"), 48_000, false, 96_000, |at| {
+        let phase = at as f64 * 440. * std::f64::consts::TAU / 48_000.;
+        [(phase.sin() * 0.4) as f32; 2]
+    });
+    let mut session = session_with(vec![audio]);
+    let track = session.clips()[0].channel();
+    let media = session.media_sources()[0].id();
+    let file = FileTiming::Constant(TempoRate::from_bpm(120.).unwrap());
+    edit_timing(
+        &mut session,
+        TimingChange::TrackMode(track, AudioTempo::Stretch),
+    );
+    edit_timing(&mut session, TimingChange::File(media, Some(file)));
+    set_tempo_points(&mut session, &[(0, 150.)]);
+    let stretched = mix(&session, dir.path(), 48_000, time(76_800));
+    assert!(stretched.iter().any(|frame| frame[0].abs() > 0.2));
+    // The same song at the later tempo, never frozen.
+    let mut reference = session.song_snapshot().open();
+    set_tempo_points(&mut reference, &[(0, 60.)]);
+    let slowed = mix(&reference, dir.path(), 48_000, time(192_000));
+
+    let plan = plan(&session, &[track], 48_000, Tail::Off);
+    let printed = print(plan, &dir.path().join("renders")).unwrap();
+    apply(&mut session, printed);
+    assert_audio(&mix(&session, dir.path(), 48_000, time(76_800)), &stretched);
+
+    set_tempo_points(&mut session, &[(0, 60.)]);
+    assert_audio(&mix(&session, dir.path(), 48_000, time(76_800)), &stretched);
+
+    let thaw = PrintEdit::unfreeze(&session, &[track]).unwrap();
+    session.execute(Command::Print(Box::new(thaw))).unwrap();
+    assert_eq!(
+        session.clips()[0].time_range(),
+        Some(Time::ZERO..time(192_000))
+    );
+    assert_audio(&mix(&session, dir.path(), 48_000, time(192_000)), &slowed);
 }

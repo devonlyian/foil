@@ -148,6 +148,108 @@ fn bars_from_a_faster_version_keep_beats_for_notes_and_duration_for_audio() {
     assert!(before.matches(&session));
 }
 
+/// Brings bars 49–56 of a 96 BPM version into its 92 BPM continuation.
+fn bring_guitar(fit: bool) -> (Session, ChannelId, PassagePlacement) {
+    let (mut session, _, guitar) = song();
+    let source = fork(&mut session);
+    session.execute(Command::SetTempo(92)).unwrap();
+    let passage =
+        Passage::new(&session, source, vec![guitar], BARS, BARS.start).with_fit_audio(fit);
+    let tempo = [96, 92].map(TempoMap::with_bpm);
+    let placement = passage.placement(&tempo[0], &tempo[1]).unwrap();
+    apply(&mut session, VersionOp::BringPassage(passage));
+    (session, guitar, placement)
+}
+
+/// Time and source ticks of the audio clips that play the brought source range, in song order.
+fn brought(session: &Session, source: &Range<Time>) -> Vec<[u64; 4]> {
+    let mut pieces: Vec<_> = session
+        .clips()
+        .iter()
+        .filter_map(|clip| {
+            let (time, heard) = (clip.time_range()?, clip.source_time_range()?);
+            (heard.start >= source.start && heard.end <= source.end)
+                .then(|| [time.start, time.end, heard.start, heard.end].map(Time::ticks))
+        })
+        .collect();
+    pieces.sort_unstable();
+    pieces
+}
+
+/// Deletes the song range `cut`, counted in ticks from the start of the brought audio.
+fn cut_out(session: &mut Session, track: ChannelId, cut: Range<u64>) {
+    let time = Time::from_ticks(cut.start)..Time::from_ticks(cut.end);
+    let edit = ClipEdit::new(
+        session,
+        Operation::Delete(Selection::Range {
+            tracks: vec![track],
+            time,
+        }),
+    );
+    session.execute(Command::EditClips(edit)).unwrap();
+}
+
+fn assert_close(actual: &[[u64; 4]], expected: &[[u64; 4]]) {
+    assert_eq!(actual.len(), expected.len(), "{actual:?}");
+    for (actual, expected) in actual.iter().zip(expected) {
+        for (a, b) in actual.iter().zip(expected) {
+            assert!(a.abs_diff(*b) <= 100, "{actual:?} instead of {expected:?}");
+        }
+    }
+}
+
+#[test]
+fn tempo_map_brought_audio_keeps_its_sound_through_tempo_changes_and_splits() {
+    let (mut session, guitar, placement) = bring_guitar(false);
+    let [from, to] = [placement.source.start, placement.source.end].map(Time::ticks);
+    let start = placement.target.start.ticks();
+    let second = at(1).ticks();
+    assert_close(
+        &brought(&session, &placement.source),
+        &[[start, start + 20 * second, from, to]],
+    );
+
+    session.execute(Command::SetTempo(60)).unwrap();
+    let [[start, end, ..]] = brought(&session, &placement.source)[..] else {
+        panic!("one clip");
+    };
+    assert!((end - start).abs_diff(20 * second) <= 100);
+    cut_out(&mut session, guitar, start + 5 * second..start + 6 * second);
+    assert_close(
+        &brought(&session, &placement.source),
+        &[
+            [start, start + 5 * second, from, from + 5 * second],
+            [start + 6 * second, end, from + 6 * second, to],
+        ],
+    );
+    reopen(&session);
+}
+
+#[test]
+fn tempo_map_fitted_audio_ends_with_the_bars_and_splits_without_drifting() {
+    let (mut session, guitar, placement) = bring_guitar(true);
+    assert_eq!(placement.audio_end, placement.target.end);
+    let [from, to] = [placement.source.start, placement.source.end].map(Time::ticks);
+    let [start, end] = [placement.target.start, placement.target.end].map(Time::ticks);
+    assert_close(
+        &brought(&session, &placement.source),
+        &[[start, end, from, to]],
+    );
+
+    let second = at(1).ticks();
+    cut_out(&mut session, guitar, start + 5 * second..start + 6 * second);
+    // At 92 BPM each second of the song plays 92/96 s of the 96 BPM file.
+    let heard = |seconds: u64| from + seconds * second * 92 / 96;
+    assert_close(
+        &brought(&session, &placement.source),
+        &[
+            [start, start + 5 * second, from, heard(5)],
+            [start + 6 * second, end, heard(6), to],
+        ],
+    );
+    reopen(&session);
+}
+
 fn automate(session: &mut Session, param: Param, points: &[(u64, f32, Interpolation)]) {
     for &(pulse, value, shape) in points {
         let op = AutomationOp::Insert(AutomationPoint::new(pulse, value, shape));

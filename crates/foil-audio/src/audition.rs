@@ -18,7 +18,7 @@ use crate::{
     project::{SessionMix, WavSources},
     range_render::{RangeError, RangeRender},
     routing::Node,
-    streaming::{PAGE_FRAMES, Page},
+    streaming::{PAGE_FRAMES, Page, audible_spans},
 };
 
 pub(crate) const FRAME_BYTES: usize = 2 * size_of::<f32>();
@@ -363,21 +363,25 @@ impl SidePlan {
         }
         let needs_history = plan.mix.routing.has_active_devices();
         let mut relevant_media = HashSet::new();
+        // Only what sounds is opened: covered clips stay closed unless they surface.
         for track in &plan.tracks {
-            let mut incoming = 0;
-            for clip in &track.clips {
-                let [before, after] = clip.fades.crossfade.unwrap_or_default();
-                if let ClipSource::Wav { media, .. } = clip.source
-                    && (overlaps(
-                        clip.range_ticks.start - incoming,
-                        clip.range_ticks.end + after,
-                    ) || needs_history
-                        && frame_at(clip.range_ticks.start - incoming, rate_hz) < frames.end)
-                {
-                    relevant_media.insert(media);
-                }
-                incoming = before;
-            }
+            audible_spans(
+                track,
+                |ticks| frame_at(ticks, rate_hz),
+                |range, voices| {
+                    if range.start >= frames.end || !needs_history && range.end <= frames.start {
+                        return;
+                    }
+                    for voice in voices {
+                        let peer = voice.blend.map(|blend| blend.peer);
+                        for clip in std::iter::once(voice.clip).chain(peer) {
+                            if let ClipSource::Wav { media, .. } = track.clips[clip].source {
+                                relevant_media.insert(media);
+                            }
+                        }
+                    }
+                },
+            );
         }
         Ok((
             Self {

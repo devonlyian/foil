@@ -428,7 +428,7 @@ impl Gesture {
         };
         let (edit, caption, invalid) = match (operation, &target) {
             (Some(operation), _) => {
-                let request = ClipEdit::new(&app.session, operation);
+                let request = app.clip_request(operation);
                 match self
                     .basis
                     .get_or_insert_with(|| app.session.edit_basis())
@@ -838,7 +838,7 @@ impl FoilApp {
         if let Kind::Erase { clips, .. } = gesture.kind {
             if !clips.is_empty() {
                 let operation = Operation::Delete(Selection::Clips(clips.into_iter().collect()));
-                self.request_clip_edit(ClipEdit::new(&self.session, operation), window, cx);
+                self.request_clip_edit(self.clip_request(operation), window, cx);
             }
             return;
         }

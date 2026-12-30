@@ -17,6 +17,7 @@ use foil_project::{
         automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
         effects::{BuiltInEffect, EffectParameter},
         routing::{RoutingEdit, RoutingOp},
+        timing::{TimingChange, TimingEdit},
     },
     time::Time,
 };
@@ -1761,4 +1762,65 @@ fn a_de_esser_plays_like_its_export() {
         .map(|(address, value)| (BuiltInEffect::DeEsser.parameter(address).unwrap(), value))
         .collect::<Vec<_>>();
     assert_edits_do_not_interrupt(&mut session, track, de_esser, &values);
+}
+
+#[test]
+fn tempo_map_layered_playback_toggles_and_undoes_without_allocating() {
+    const FRAMES: usize = 12_000;
+    let directory = tempfile::tempdir().unwrap();
+    let file = |name: &str, frames: usize, signal: fn(usize) -> f32| {
+        let path = directory.path().join(name);
+        import(&mut Session::empty(), &path, frames, signal);
+        probe_wav(&path).unwrap()
+    };
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        &directory.path().join("bottom.wav"),
+        FRAMES,
+        |_| 0.1,
+    );
+    let track = session.clips()[0].channel();
+    for (source, at) in [
+        (file("middle.wav", 6_000, |_| 0.2), 1_000),
+        (file("top.wav", 2_000, |_| 0.4), 3_000),
+    ] {
+        let batch = ImportBatch::new(
+            session.origin(),
+            session.revision(),
+            vec![source],
+            time(at),
+            Placement::Sequence {
+                target: Some(track),
+            },
+        )
+        .with_layers(true);
+        session.execute(Command::Import(batch)).unwrap();
+    }
+
+    let (mut engine, mut device) = AudioEngine::with_manual_output(RATE).unwrap();
+    let mut check = |session: &Session, expected: [f32; 5], step: &str| {
+        engine.set_project(session).unwrap();
+        engine.seek(Time::ZERO);
+        engine.play().unwrap();
+        pump(&mut device);
+        let played = render(&mut device, FRAMES, 63);
+        // Sample inside each span, clear of any declick after the restart.
+        for (frame, level) in [500, 2_047, 4_096, 6_000, 11_000].into_iter().zip(expected) {
+            assert!(
+                (played[frame] - level).abs() <= 1e-5,
+                "{step}: frame {frame} is {}, expected {level}",
+                played[frame]
+            );
+        }
+        pump(&mut device);
+    };
+    let covering = [0.1, 0.2, 0.4, 0.2, 0.1];
+    let summed = [0.1, 0.3, 0.7, 0.3, 0.1];
+    check(&session, covering, "covering");
+    let edit = TimingEdit::new(&session, TimingChange::PlayOverlaps(track, true)).unwrap();
+    session.execute(Command::Timing(Box::new(edit))).unwrap();
+    check(&session, summed, "overlaps on");
+    session.execute(Command::Undo).unwrap();
+    check(&session, covering, "undone");
 }

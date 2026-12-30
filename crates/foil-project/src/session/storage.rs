@@ -28,7 +28,7 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 25;
+const FORMAT_VERSION: u32 = 26;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
@@ -369,6 +369,13 @@ struct TrackEntry {
     open_in_muted_group: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     solo_safe: bool,
+    /// Kept for an audio track that plays overlaps or holds any, on or off.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    play_overlaps: Option<bool>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -968,6 +975,13 @@ struct ClipEntry {
     end_ticks: u64,
     source_start_ticks: u64,
     gain_db: f32,
+    /// Which clip is in front where clips overlap. Zero is left out.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    layer: Option<u64>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -1154,35 +1168,6 @@ impl SongSnapshot {
         frozen: &BTreeMap<ChannelId, Arc<FrozenSource>>,
     ) -> Result<ProjectWire, StorageError> {
         let value = |param| self.value(param).expect("stored mixer parameter");
-        let tracks = self
-            .channels()
-            .iter()
-            .filter_map(|channel| {
-                let ChannelId::Track(id) = channel.id() else {
-                    return None;
-                };
-                let gain = Param::Gain(channel.id());
-                let pan = Param::Pan(channel.id());
-                Some(TrackEntry {
-                    id,
-                    name: channel.name().to_owned(),
-                    gain_db: value(gain),
-                    pan: value(pan),
-                    muted: self.muted(channel.id()),
-                    solo: self.solo(channel.id()),
-                    open_in_muted_group: self.opened_by_hand(channel.id()),
-                    solo_safe: self.solo_safe(channel.id()),
-                    instrument: Some(InstrumentEntry::capture(self, channel)),
-                    gain_automation: self.envelope(gain).map(EnvelopeEntry::capture),
-                    pan_automation: self.envelope(pan).map(EnvelopeEntry::capture),
-                    device_automation: DeviceEnvelopeEntry::capture(self, channel),
-                    output: stored_output(channel),
-                    frozen: frozen
-                        .get(&channel.id())
-                        .map(|frozen| FrozenEntry::capture(frozen)),
-                })
-            })
-            .collect();
         let mut clips = Vec::new();
         let mut midi_clips = Vec::new();
         for clip in self.clips() {
@@ -1197,6 +1182,7 @@ impl SongSnapshot {
                         source_start,
                         fade_in_ticks,
                         fade_out_ticks,
+                        layer,
                         ..
                     },
                 ) => clips.push(ClipEntry {
@@ -1208,6 +1194,7 @@ impl SongSnapshot {
                     end_ticks: time.end.ticks(),
                     source_start_ticks: source_start.ticks(),
                     gain_db: value(clip.param()),
+                    layer: (*layer != 0).then_some(*layer),
                     take_id: Some(clip.take_id().map(TakeId::get)),
                     fade_in_ticks: (*fade_in_ticks != 0).then_some(*fade_in_ticks),
                     fade_out_ticks: (*fade_out_ticks != 0).then_some(*fade_out_ticks),
@@ -1235,6 +1222,38 @@ impl SongSnapshot {
                 _ => unreachable!("project clip material matches its span"),
             }
         }
+        let overlapping = overlapping_tracks(&clips);
+        let tracks = self
+            .channels()
+            .iter()
+            .filter_map(|channel| {
+                let ChannelId::Track(id) = channel.id() else {
+                    return None;
+                };
+                let gain = Param::Gain(channel.id());
+                let pan = Param::Pan(channel.id());
+                Some(TrackEntry {
+                    id,
+                    name: channel.name().to_owned(),
+                    gain_db: value(gain),
+                    pan: value(pan),
+                    muted: self.muted(channel.id()),
+                    solo: self.solo(channel.id()),
+                    open_in_muted_group: self.opened_by_hand(channel.id()),
+                    solo_safe: self.solo_safe(channel.id()),
+                    play_overlaps: (channel.play_overlaps() || overlapping.contains(&id))
+                        .then(|| channel.play_overlaps()),
+                    instrument: Some(InstrumentEntry::capture(self, channel)),
+                    gain_automation: self.envelope(gain).map(EnvelopeEntry::capture),
+                    pan_automation: self.envelope(pan).map(EnvelopeEntry::capture),
+                    device_automation: DeviceEnvelopeEntry::capture(self, channel),
+                    output: stored_output(channel),
+                    frozen: frozen
+                        .get(&channel.id())
+                        .map(|frozen| FrozenEntry::capture(frozen)),
+                })
+            })
+            .collect();
         let takes = self
             .takes()
             .iter()
@@ -1439,11 +1458,21 @@ impl ProjectWire {
                 }
             }
         }
-        let mut by_time: Vec<_> = file.clips.iter().collect();
-        by_time.sort_unstable_by_key(|clip| (clip.track, clip.start_ticks));
-        if by_time
-            .windows(2)
-            .any(|pair| pair[0].track == pair[1].track && pair[0].end_ticks > pair[1].start_ticks)
+        if file
+            .tracks
+            .iter()
+            .any(|track| track.play_overlaps.is_some() && !is_audio_track(track.id))
+        {
+            return Err(StorageError::Invalid("invalid audio overlap setting"));
+        }
+        if file.clips.iter().any(|clip| clip.layer == Some(0)) {
+            return Err(StorageError::Invalid("invalid clip layer"));
+        }
+        let overlapping = overlapping_tracks(&file.clips);
+        if file
+            .tracks
+            .iter()
+            .any(|track| track.play_overlaps.is_none() && overlapping.contains(&track.id))
         {
             return Err(StorageError::Invalid("clips overlap on a track"));
         }
@@ -1533,6 +1562,7 @@ impl ProjectWire {
         for (ix, track) in file.tracks.into_iter().enumerate() {
             let id = ChannelId::Track(track.id);
             let mut channel = Channel::plain(id, Arc::from(track.name));
+            channel.play_overlaps = track.play_overlaps.unwrap_or(false);
             if let Some(instrument) = track.instrument.flatten() {
                 channel.instrument = Some(instrument.restore(mix, &mut device_ids)?);
             }
@@ -1586,6 +1616,7 @@ impl ProjectWire {
                     take: clip.take_id.flatten().map(TakeId),
                     fade_in_ticks: clip.fade_in_ticks.unwrap_or(0),
                     fade_out_ticks: clip.fade_out_ticks.unwrap_or(0),
+                    layer: clip.layer.unwrap_or(0),
                 },
                 material: Material::Wav(MediaId(clip.media)),
                 volume: Vec::new(),
@@ -1660,7 +1691,15 @@ impl ProjectWire {
         let approvals = file.approvals.unwrap_or_default();
         super::proposal::validate_approval_records(&approvals, Counters::read(&session))?;
         session.approvals = Arc::new(approvals.into_iter().map(Arc::new).collect());
+        // Originals play again after unfreezing, so each has to fit on its own. They are silent
+        // until then and do not count toward the voices of the whole song.
+        for (_, entry) in &frozen {
+            let archive = ChannelId::Track(entry.source);
+            let original = session.clips.iter().map(Arc::as_ref);
+            session.check_voices(original.filter(|clip| clip.channel() == archive))?;
+        }
         session.set_originals_aside(frozen)?;
+        session.check_voices(session.clips.iter().map(Arc::as_ref))?;
         session.saved = session.mix.clone();
         Ok(session)
     }
@@ -1694,6 +1733,11 @@ impl ProjectWire {
 const INVALID_FROZEN: StorageError = StorageError::Invalid("invalid frozen track");
 
 impl Session {
+    fn check_voices<'a>(&self, clips: impl Iterator<Item = &'a Clip>) -> Result<(), StorageError> {
+        check_layers(&self.channels, clips, &self.crossfades)
+            .map_err(|_| StorageError::Invalid("too many overlapping clips"))
+    }
+
     /// The reverse of [`SongSnapshot::with_archives`].
     fn set_originals_aside(
         &mut self,
@@ -1790,6 +1834,21 @@ impl ClipEntry {
             media,
         )
     }
+}
+
+/// The tracks on which two WAV clips sound at the same time.
+fn overlapping_tracks(clips: &[ClipEntry]) -> HashSet<u64> {
+    let mut by_time: Vec<_> = clips
+        .iter()
+        .map(|clip| (clip.track, clip.start_ticks, clip.end_ticks))
+        .collect();
+    by_time.sort_unstable();
+    // Sorted by start, any overlap on a track also shows between two neighbors.
+    by_time
+        .windows(2)
+        .filter(|pair| pair[0].0 == pair[1].0 && pair[0].2 > pair[1].1)
+        .map(|pair| pair[0].0)
+        .collect()
 }
 
 fn fits_source(
@@ -1990,6 +2049,18 @@ impl ProjectWire {
         {
             return Err(StorageError::Invalid(
                 "legacy project contains tempo map data",
+            ));
+        }
+        if self.format_version < 26
+            && (self
+                .tracks
+                .iter()
+                .any(|track| track.play_overlaps.is_some())
+                || self.clips.iter().any(|clip| clip.layer.is_some())
+                || self.versions.as_ref().is_some_and(VersionWire::has_layers))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains overlapping audio",
             ));
         }
         if self.format_version == 1 {

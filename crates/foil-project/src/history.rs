@@ -64,6 +64,7 @@ pub enum Edit {
     },
     Tempo(Arc<TimingDelta>),
     Markers(Arc<TimingDelta>),
+    AudioTiming(Arc<TimingDelta>),
     Midi(Arc<MidiDelta>),
     Approved(Arc<crate::session::proposal::ApprovedDelta>),
     Import(Arc<ImportDelta>),
@@ -138,7 +139,7 @@ impl History {
                 Edit::Relink(delta) => RelinkDelta::rebase_recordings(delta, changes),
                 Edit::Restore(delta) => RestoreDelta::rebase_recordings(delta, changes),
                 Edit::Print(delta) => PrintDelta::rebase_recordings(delta, changes),
-                Edit::Tempo(delta) | Edit::Markers(delta) => {
+                Edit::Tempo(delta) | Edit::Markers(delta) | Edit::AudioTiming(delta) => {
                     TimingDelta::rebase_recordings(delta, changes)
                 }
                 _ => {}

@@ -241,6 +241,9 @@ catalog! { "changes":
     pub(super) const CLIPS_OVERLAP =
         "“{first}” and “{second}” would overlap.",
         "‘{first}’ 클립과 ‘{second}’ 클립이 겹칩니다.";
+    pub(super) const TOO_MANY_LAYERS =
+        "Too much overlapping audio would play at once on “{track}”. Turn off Play overlaps.",
+        "‘{track}’에서 동시에 재생할 겹친 오디오가 너무 많습니다. 겹친 오디오 함께 재생을 끄세요.";
     pub(super) const OUTSIDE_SOURCE =
         "“{clip}” would extend beyond its audio file.",
         "‘{clip}’ 클립이 오디오 파일 범위를 벗어납니다.";
@@ -314,6 +317,8 @@ catalog! { "changes":
     pub(super) const AUTOMATION_CHANGE_MANY =
         "{read} · {points} points · Pulse {pulse}: {value} · {shape}",
         "{read} · 점 {points}개 · {pulse}펄스: {value} · {shape}";
+    pub(super) const PLAY_OVERLAPS = "Play overlaps", "겹친 오디오 함께 재생";
+    pub(super) const LAYER = "Layer", "겹침 순서";
     pub(super) const TOGGLED_ON = "On", "켜짐";
     pub(super) const TOGGLED_OFF = "Off", "꺼짐";
 }
@@ -679,6 +684,10 @@ pub(super) fn overlap(locale: Locale, first: &str, second: &str) -> String {
     sentence!(locale, CLIPS_OVERLAP, first, second)
 }
 
+pub(super) fn too_many_layers(locale: Locale, track: &str) -> String {
+    sentence!(locale, TOO_MANY_LAYERS, track)
+}
+
 pub(super) fn outside_source(locale: Locale, clip: &str) -> String {
     sentence!(locale, OUTSIDE_SOURCE, clip)
 }
@@ -783,6 +792,7 @@ pub(super) fn property(key: MusicChangeKey) -> Message {
             ChannelProperty::SoloSafe => messages::timeline::SOLO_SAFE,
             ChannelProperty::Active => messages::mastering::APPLY,
             ChannelProperty::Frozen => FREEZE,
+            ChannelProperty::PlayOverlaps => PLAY_OVERLAPS,
         },
         MusicChangeKey::Clip(_, property) => match property {
             ClipProperty::Presence => CLIP,
@@ -793,6 +803,7 @@ pub(super) fn property(key: MusicChangeKey) -> Message {
             ClipProperty::Mute => messages::timeline::MUTE,
             ClipProperty::FadeIn => messages::adjustment::FADE_IN,
             ClipProperty::FadeOut => messages::adjustment::FADE_OUT,
+            ClipProperty::Layer => LAYER,
         },
         MusicChangeKey::Crossfade(..) => messages::adjustment::CROSSFADE,
         MusicChangeKey::Take(_, property) => match property {
@@ -1074,6 +1085,7 @@ pub(super) fn value(
         ),
         MusicValue::ClipSource(source) => source_label(*source),
         MusicValue::Fade(time) => format!("{:.2} ms", time.seconds() * 1000.),
+        MusicValue::Layer(layer) => layer.to_string(),
         MusicValue::Crossfade(fade) => format!(
             "{:.2} ms",
             Time::from_ticks(fade.before_ticks + fade.after_ticks).seconds() * 1000.

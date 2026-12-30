@@ -180,6 +180,8 @@ impl PrintEdit {
         if !draft.valid_fades() || draft.clips_overlap() {
             return Err(EditError::Invalid);
         }
+        let clips = draft.clips.iter().map(Arc::as_ref);
+        check_layers(&draft.channels, clips, &draft.crossfades)?;
         Ok(Self {
             delta: Arc::new(PrintDelta {
                 before: base.song.clone(),
@@ -278,10 +280,12 @@ impl Session {
         Ok(edit.delta)
     }
 
+    /// Audio may be layered; MIDI parts of one track may not share time.
     fn clips_overlap(&self) -> bool {
         let mut spans: Vec<_> = self
             .clips
             .iter()
+            .filter(|clip| clip.is_midi())
             .filter_map(|clip| Some((clip.channel, clip.time_range()?)))
             .collect();
         spans.sort_unstable_by_key(|(track, time)| (*track, time.start));
@@ -306,6 +310,7 @@ impl Session {
             take: None,
             fade_in_ticks: 0,
             fade_out_ticks: 0,
+            layer: 0,
         };
         Arc::make_mut(&mut self.media).push(MediaSource {
             id: media,
@@ -379,6 +384,14 @@ impl Session {
         }
         if edited {
             let copy = self.add_track_below(track, "Freeze")?;
+            // The edits have to sound as they did on the frozen track.
+            let play_overlaps = self.channel(track).is_some_and(Channel::play_overlaps);
+            if let Some(row) = Arc::make_mut(&mut self.channels)
+                .iter_mut()
+                .find(|row| row.id == copy)
+            {
+                row.play_overlaps = play_overlaps;
+            }
             self.move_clips(track, copy);
             self.silence(copy);
         } else {

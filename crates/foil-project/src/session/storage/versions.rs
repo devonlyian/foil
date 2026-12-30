@@ -696,6 +696,14 @@ impl VersionWire {
         self.songs.values().any(|song| song.timing.is_some())
     }
 
+    pub(super) fn has_layers(&self) -> bool {
+        self.objects.values().any(|object| match object {
+            Object::Track(track) => track.play_overlaps.is_some(),
+            Object::Clip(clip) => clip.layer.is_some(),
+            _ => false,
+        })
+    }
+
     pub(super) fn has_fx(&self) -> bool {
         self.songs.values().any(|song| song.fx.is_some())
             || self

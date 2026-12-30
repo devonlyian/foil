@@ -11,6 +11,185 @@ use crate::{
 };
 
 use super::{ClipAction, ClipDelta, ClipEdit, Edge, Operation, Selection};
+use crate::session::{
+    MAX_WAV_VOICES_PER_TRACK,
+    timing::{TimingChange, TimingEdit},
+};
+
+fn layered(session: &mut Session, operation: Operation) -> Result<(), EditError> {
+    let edit = ClipEdit::new(session, operation).with_layers(true);
+    session.execute(Command::EditClips(edit))
+}
+
+fn paste(session: &Session, ids: &[ClipId], track: ChannelId, second: u64) -> Operation {
+    Operation::Paste {
+        content: Arc::new(session.copy_clips(&whole(ids)).unwrap()),
+        at: at(second),
+        track,
+    }
+}
+
+/// Each clip of the track as `(start, end, layer)` in whole seconds.
+fn stack(session: &Session, track: ChannelId) -> Vec<(u64, u64, u64)> {
+    let second = at(1).ticks();
+    let mut clips: Vec<_> = session
+        .clips()
+        .iter()
+        .filter(|clip| clip.channel() == track)
+        .map(|clip| {
+            let time = clip.time_range().unwrap();
+            (
+                time.start.ticks() / second,
+                time.end.ticks() / second,
+                clip.layer(),
+            )
+        })
+        .collect();
+    clips.sort_unstable();
+    clips
+}
+
+#[test]
+fn tempo_map_layered_move_keeps_the_destination_and_default_move_cuts_every_layer() {
+    let (mut session, a, track) = audio(10);
+    add(&mut session, vec![wav("B.wav", 4)], at(20), NEW_TRACK);
+    let b = session.clips()[1].id();
+    let operation = move_to(whole(&[b]), track, 2);
+
+    let edit = ClipEdit::new(&session, operation.clone()).with_layers(true);
+    let preview = session.preview_clips(&edit).unwrap();
+    assert!(preview.replaced().is_empty());
+    assert_eq!(preview.replacement_count(), 0);
+    session.execute(Command::EditClips(edit)).unwrap();
+    assert_eq!(stack(&session, track), [(0, 10, 0), (2, 6, 1)]);
+    assert_clip(&session, a, 0..10, 0..10, 0.);
+
+    // Replacing across the stack trims both layers where they are covered.
+    add(&mut session, vec![wav("C.wav", 2)], at(30), NEW_TRACK);
+    let c = session.clips().last().unwrap().id();
+    commit(
+        &mut session,
+        move_to(whole(&[c]), track, 3),
+        ClipAction::Move,
+    );
+    assert_eq!(
+        stack(&session, track),
+        [(0, 3, 0), (2, 3, 1), (3, 5, 0), (5, 6, 1), (5, 10, 0)]
+    );
+}
+
+#[test]
+fn tempo_map_range_delete_reaches_a_long_clip_past_shorter_ones_above_it() {
+    let (mut session, _, track) = audio(10);
+    let second = Arc::new(session.copy_clips(&range(&[track], 0, 1)).unwrap());
+    for start in [1, 5] {
+        layered(
+            &mut session,
+            Operation::Paste {
+                content: Arc::clone(&second),
+                at: at(start),
+                track,
+            },
+        )
+        .unwrap();
+    }
+    commit(
+        &mut session,
+        Operation::Delete(range(&[track], 7, 8)),
+        ClipAction::Delete,
+    );
+    assert_eq!(
+        stack(&session, track),
+        [(0, 7, 0), (1, 2, 1), (5, 6, 1), (8, 10, 0)]
+    );
+}
+
+#[test]
+fn tempo_map_layered_group_keeps_its_order_above_the_destination() {
+    let (mut session, a, track) = audio(4);
+    let top = paste(&session, &[a], track, 2);
+    layered(&mut session, top).unwrap();
+    let b = session.clips()[1].id();
+    // Duplicating 0..6 lands at 6..12, where only an unrelated clip waits.
+    add(
+        &mut session,
+        vec![wav("C.wav", 4)],
+        at(7),
+        Placement::Sequence {
+            target: Some(track),
+        },
+    );
+    layered(&mut session, Operation::Duplicate(whole(&[a, b]))).unwrap();
+    assert_eq!(
+        stack(&session, track),
+        [(0, 4, 0), (2, 6, 1), (6, 10, 1), (7, 11, 0), (8, 12, 2)]
+    );
+}
+
+#[test]
+fn tempo_map_layered_trim_rises_only_over_audio_that_would_hide_it() {
+    let (mut session, a, track) = audio(10);
+    commit(&mut session, trim(a, Edge::End, 4), ClipAction::Trim);
+    add(
+        &mut session,
+        vec![wav("B.wav", 4)],
+        at(6),
+        Placement::Sequence {
+            target: Some(track),
+        },
+    );
+    let b = session.clips()[1].id();
+    layered(&mut session, trim(a, Edge::End, 8)).unwrap();
+    assert_eq!(stack(&session, track), [(0, 8, 1), (6, 10, 0)]);
+    layered(&mut session, trim(b, Edge::End, 9)).unwrap();
+    assert_eq!(stack(&session, track), [(0, 8, 1), (6, 9, 0)]);
+}
+
+#[test]
+fn tempo_map_a_stacked_clip_does_not_break_the_crossfade_beneath_it() {
+    let (mut session, a, track) = audio(10);
+    commit(&mut session, split(&[a], 4), ClipAction::Split);
+    let b = session.clips()[1].id();
+    session
+        .execute(command(
+            &session,
+            Operation::SetCrossfade {
+                left: a,
+                right: b,
+                duration: at(1),
+            },
+        ))
+        .unwrap();
+    let before = session.crossfades().to_vec();
+    let cover = paste(&session, &[a], track, 0);
+    layered(&mut session, cover).unwrap();
+    assert_eq!(session.crossfades(), before);
+}
+
+#[test]
+fn tempo_map_sounding_overlaps_stop_at_the_voice_limit() {
+    let (mut session, a, track) = audio(2);
+    let overlaps = TimingEdit::new(&session, TimingChange::PlayOverlaps(track, true)).unwrap();
+    session
+        .execute(Command::Timing(Box::new(overlaps)))
+        .unwrap();
+    for _ in 1..MAX_WAV_VOICES_PER_TRACK {
+        let operation = paste(&session, &[a], track, 0);
+        layered(&mut session, operation).unwrap();
+    }
+    let extra = paste(&session, &[a], track, 0);
+    let edit = ClipEdit::new(&session, extra).with_layers(true);
+    let unchanged = atomic_state(&session);
+    assert_eq!(
+        session.preview_clips(&edit),
+        Err(EditError::TooManyLayers(track))
+    );
+    assert_eq!(
+        session.execute(Command::EditClips(edit)),
+        Err(EditError::TooManyLayers(track))
+    );
+    assert_eq!(atomic_state(&session), unchanged);
+}
 
 fn wav(path: &str, seconds: u64) -> SourceInfo {
     source(path, 48_000, 48_000 * seconds)

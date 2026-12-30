@@ -157,6 +157,7 @@ catalog! { "history":
     const TEMPO_MAP_EDIT = "Edit tempo map", "템포 맵 편집";
     const METER_EDIT = "Edit time signature", "박자 편집";
     const MARKER_EDIT = "Edit markers", "마커 편집";
+    const OVERLAPS_EDIT = "Change overlap playback", "겹친 오디오 재생 변경";
     const IMPORT_TIMING = "Import MIDI with file timing", "파일 템포·박자로 MIDI 가져오기";
     const ADD_INSTRUMENT_TRACK = "Add instrument track · {track}", "악기 트랙 추가 · {track}";
     const EDIT_MIDI_CLIP = "Edit MIDI · {clip}", "MIDI 편집 · {clip}";
@@ -640,6 +641,7 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
             }
         }
         Edit::Markers(_) => MARKER_EDIT.in_locale(locale).into(),
+        Edit::AudioTiming(_) => OVERLAPS_EDIT.in_locale(locale).into(),
         Edit::Midi(delta) => {
             if let Some(track) = delta.recording_track() {
                 return format!(

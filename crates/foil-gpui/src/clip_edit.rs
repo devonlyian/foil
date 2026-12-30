@@ -68,6 +68,8 @@ pub(crate) struct ClipEditing {
     pub(crate) pending: Option<PendingReplace>,
     pub(crate) timeline_focus: FocusHandle,
     pub(crate) lane_slider: Entity<SliderState>,
+    /// WAV edits replace the material they land on instead of layering over it.
+    pub(crate) no_overlap: bool,
     clipboard: Option<Arc<ClipClipboard>>,
     last_timeline_focus: Option<WeakFocusHandle>,
     replace_trap: FocusHandle,
@@ -109,6 +111,7 @@ impl ClipEditing {
             pending: None,
             timeline_focus,
             lane_slider,
+            no_overlap: false,
             clipboard: None,
             last_timeline_focus: None,
             replace_trap: cx.focus_handle(),
@@ -140,6 +143,7 @@ actions!(
         EraserTool,
         PaintTool,
         ToggleSnap,
+        ToggleNoOverlap,
         ZoomIn,
         ZoomOut,
         TallerTracks,
@@ -263,6 +267,7 @@ enum EditIntent {
 enum ViewIntent {
     Tool(Tool),
     Snap,
+    NoOverlap,
     Grid(Grid),
     RulerUnit(RulerUnit),
     AxisScale(AxisScale),
@@ -301,6 +306,7 @@ impl FoilApp {
         ))
         .on_action(handle!(PaintTool, edit_view, ViewIntent::Tool(Tool::Paint)))
         .on_action(handle!(ToggleSnap, edit_view, ViewIntent::Snap))
+        .on_action(handle!(ToggleNoOverlap, edit_view, ViewIntent::NoOverlap))
         .on_action(cx.listener(|app, action: &SetGrid, w, cx| {
             app.edit_view(ViewIntent::Grid(action.grid), w, cx)
         }))
@@ -398,6 +404,10 @@ impl FoilApp {
                 }
             }
             ViewIntent::Snap => self.toggle_snap(cx),
+            ViewIntent::NoOverlap => {
+                editing.no_overlap = !editing.no_overlap;
+                cx.notify();
+            }
             ViewIntent::Grid(grid) => self.set_grid(grid, w, cx),
             ViewIntent::RulerUnit(unit) => self.set_ruler_unit(unit, cx),
             ViewIntent::AxisScale(scale) => self.set_axis_scale(scale, w, cx),
@@ -480,6 +490,17 @@ impl FoilApp {
         self.clip_edit.as_ref()?.selection.as_ref()
     }
 
+    /// Whether placed audio layers over existing clips rather than replacing them.
+    pub(crate) fn audio_layers(&self) -> bool {
+        self.clip_edit
+            .as_ref()
+            .is_none_or(|editing| !editing.no_overlap)
+    }
+
+    pub(crate) fn clip_request(&self, operation: Operation) -> ClipEdit {
+        ClipEdit::new(&self.session, operation).with_layers(self.audio_layers())
+    }
+
     fn trim_target(&self) -> Option<ClipId> {
         match self.clip_selection()? {
             Selection::Clips(ids) if ids.len() == 1 => ids.first().copied(),
@@ -519,9 +540,7 @@ impl FoilApp {
             return;
         }
         match self.clip_operation(intent) {
-            Ok(Some(operation)) => {
-                self.request_clip_edit(ClipEdit::new(&self.session, operation), w, cx)
-            }
+            Ok(Some(operation)) => self.request_clip_edit(self.clip_request(operation), w, cx),
             Ok(None) => {}
             Err(error) => self.report_clip_error(error, cx),
         }

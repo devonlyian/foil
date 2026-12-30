@@ -1,5 +1,5 @@
 use super::super::*;
-use super::{COPY, PASTE, ruler_at_beat, seek_beat};
+use super::{COPY, PASTE, avoid_overlaps, ruler_at_beat, seek_beat};
 use foil_project::{
     session::{ClipId, editing::Selection},
     time::{TICKS_PER_SECOND, Time},
@@ -294,6 +294,7 @@ async fn overlap_drag_and_history_resume_playback_at_the_consumed_position(
         unreachable!()
     };
     let (a, upper, b, lower) = (*a, *upper, *b, *lower);
+    avoid_overlaps(cx, h).await;
     act(cx, h, |w, cx| w.click("play", cx));
     let original = render(&mut output, 24_000);
     assert!(original > 0.);
@@ -367,6 +368,63 @@ async fn overlap_drag_and_history_resume_playback_at_the_consumed_position(
 }
 
 #[gpui_kit::test]
+async fn tempo_map_layered_drop_keeps_the_covered_clip_reachable_from_the_menu(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = wav(dir.path(), "Layer.wav", 48_000, 192_000);
+    let (h, view) = open(cx).await;
+    let rows = place(cx, h, &view, 0., vec![wav.clone(), wav]).await;
+    let (a, upper) = rows[0];
+    let (b, lower) = rows[1];
+    act(cx, h, |w, cx| {
+        let history = view.read(cx).session.history().past().len();
+        let from = clip_bounds(w, b).center();
+        let to = point(
+            shift_x(w, view.read(cx), from, 0.5).x,
+            clip_bounds(w, a).center().y,
+        );
+        press_and_move(w, cx, from, to);
+        assert_preview(w, &["Move", "Snap"]);
+        assert_span(view.read(cx), b, lower, 0.0..4., 0.0..4.);
+        w.pointer_up(to, MouseButton::Left, cx);
+        assert!(w.try_find("confirm-replace").is_none());
+        let app = view.read(cx);
+        assert_eq!(app.session.history().past().len(), history + 1);
+        assert_span(app, a, upper, 0.0..4., 0.0..4.);
+        assert_span(app, b, upper, 0.5..4.5, 0.0..4.);
+        assert!(app.session.clip(b).unwrap().layer() > app.session.clip(a).unwrap().layer());
+
+        let label = format!(
+            "{} · 001.01.01–003.01.01",
+            app.session.clip(a).unwrap().name()
+        );
+        w.click(clip_key(b), cx);
+        w.click("clip-actions", cx);
+        for _ in 0..48 {
+            if w.try_find_by_label(&label)
+                .is_some_and(|item| item.visible())
+            {
+                break;
+            }
+            w.press("down", cx);
+        }
+        let at = w.find_by_label(&label).bounds().center();
+        w.pointer_down(at, MouseButton::Left, cx);
+        w.pointer_up(at, MouseButton::Left, cx);
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+        .await;
+    act(cx, h, |w, cx| {
+        assert_eq!(view.read(cx).clip_id(), Some(a));
+        w.press("delete", cx);
+        let app = view.read(cx);
+        assert!(app.session.clip(a).is_none());
+        assert_span(app, b, upper, 0.5..4.5, 0.0..4.);
+    });
+}
+
+#[gpui_kit::test]
 async fn changed_release_target_needs_confirmation_instead_of_using_old_preview(
     cx: &mut TestAppContext,
 ) {
@@ -376,6 +434,7 @@ async fn changed_release_target_needs_confirmation_instead_of_using_old_preview(
     let rows = place(cx, h, &view, 0., vec![wav.clone(), wav]).await;
     let (a, upper) = rows[0];
     let (b, lower) = rows[1];
+    avoid_overlaps(cx, h).await;
     act(cx, h, |w, cx| {
         w.click(clip_key(b), cx);
         let revision = view.read(cx).session.revision();
@@ -418,6 +477,7 @@ async fn range_edge_adjustment_and_partial_move_share_the_drawn_boundaries(
     let (h, view) = open(cx).await;
     let rows = place(cx, h, &view, 0., vec![wav.clone(), wav]).await;
     let tracks = vec![rows[0].1, rows[1].1];
+    avoid_overlaps(cx, h).await;
     act(cx, h, |w, cx| {
         seek_ruler(w, cx, 0.);
         w.press("2", cx);
@@ -599,6 +659,7 @@ async fn viewport_cutoffs_are_move_surfaces_not_trim_handles(cx: &mut TestAppCon
         vec![signal_wav(dir.path(), "Long.wav", 48_000, 960_000, None)],
     )
     .await[0];
+    avoid_overlaps(cx, h).await;
     act(cx, h, |w, cx| {
         let b = clip_bounds(w, id);
         assert!((b.right() - w.find("timeline-ruler").bounds().right()).abs() < px(1.5));

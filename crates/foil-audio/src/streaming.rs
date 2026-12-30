@@ -7,6 +7,10 @@ use std::{
     sync::{Arc, atomic::Ordering::Acquire},
 };
 
+mod audible;
+
+pub(crate) use audible::{Blend, Voice, audible_spans};
+
 use foil_dsp::piano::Piano;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
@@ -33,7 +37,8 @@ pub(crate) struct Span {
     pub end: usize,
     pub clip_slot: usize,
     pub mono: bool,
-    pub auxiliary: Option<Auxiliary>,
+    /// First and count of this span's further voices in `Page::auxiliary`.
+    pub auxiliary: (usize, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +65,7 @@ pub(crate) struct Page {
     pub layout_change: Option<LayoutChange>,
     pub samples: Vec<[f32; 2]>,
     pub auxiliary_samples: Vec<[f32; 2]>,
+    pub auxiliary: Vec<Auxiliary>,
     pub spans: Vec<Span>,
     pub span_starts: [usize; MAX_TRACKS + 1],
     instrument_events: Vec<SourceEvent>,
@@ -89,6 +95,7 @@ impl Page {
             layout_change: None,
             samples: Vec::new(),
             auxiliary_samples: Vec::new(),
+            auxiliary: Vec::new(),
             spans: Vec::new(),
             span_starts: [0; MAX_TRACKS + 1],
             instrument_events: Vec::new(),
@@ -288,6 +295,19 @@ pub(crate) fn pipes() -> (DiskPipe, RenderPipe) {
     )
 }
 
+#[derive(Default)]
+struct Track {
+    clips: Vec<Clip>,
+    /// Disjoint and sorted by start.
+    segments: Vec<Segment>,
+    voices: Vec<Voice>,
+}
+
+struct Segment {
+    output: Range<u64>,
+    voices: Range<usize>,
+}
+
 struct Clip {
     output: Range<u64>,
     source: PreparedSource,
@@ -297,14 +317,14 @@ struct Clip {
 enum PreparedSource {
     Wav(Wav),
     Piano(Box<PreparedScore>),
+    /// A MIDI clip with nothing to sound.
+    Silent,
 }
 
 struct Wav {
     pcm: Pcm,
     fade_in_end: u64,
     fade_out_start: u64,
-    head: Option<Blend>,
-    tail: Option<Blend>,
 }
 
 #[derive(Clone, Copy)]
@@ -314,18 +334,10 @@ struct Pcm {
     duration: u64,
     media: MediaKey,
     mono: bool,
-    slot: usize,
-}
-
-#[derive(Clone, Copy)]
-struct Blend {
-    first: u64,
-    end: u64,
-    left: bool,
 }
 
 pub(crate) struct Prepared {
-    tracks: Vec<Vec<Clip>>,
+    tracks: Vec<Track>,
     instruments: Vec<Option<InstrumentScore>>,
     piano: Option<Piano>,
     pub end: u64,
@@ -337,7 +349,7 @@ impl Prepared {
     pub fn end_frame(tracks: &[TrackPlan], rate_hz: u32) -> u64 {
         tracks
             .iter()
-            .filter_map(|track| track.clips.last())
+            .flat_map(|track| &track.clips)
             .map(|clip| frame_at(clip.range_ticks.end, rate_hz))
             .max()
             .unwrap_or_default()
@@ -366,7 +378,7 @@ impl Prepared {
                 instruments[track_slot] =
                     Some(InstrumentScore::prepare(&track.clips, rate_hz, &wanted)?);
                 slot += track.clips.len();
-                prepared.push(Vec::new());
+                prepared.push(Track::default());
                 continue;
             }
             let mut clips = Vec::with_capacity(track.clips.len());
@@ -397,7 +409,6 @@ impl Prepared {
                                 duration: frame_at(*source_duration_ticks, rate_hz),
                                 media: *media,
                                 mono: *channels == SourceChannels::Mono,
-                                slot: clip_slot,
                             },
                             fade_in_end: if clip.fades.in_ticks == 0 {
                                 start
@@ -409,14 +420,12 @@ impl Prepared {
                             } else {
                                 frame_at(clip.range_ticks.end - clip.fades.out_ticks, rate_hz)
                             },
-                            head: None,
-                            tail: None,
                         })
                     }
+                    ClipSource::Midi(score) if start == end || score.phrase.notes().is_empty() => {
+                        PreparedSource::Silent
+                    }
                     ClipSource::Midi(score) => {
-                        if start == end || score.phrase.notes().is_empty() {
-                            continue;
-                        }
                         let piano = piano.get_or_insert_with(|| {
                             Piano::new(
                                 NonZeroU32::new(rate_hz).expect("the output rate is positive"),
@@ -433,45 +442,28 @@ impl Prepared {
                     slot: clip_slot,
                 });
             }
-            if track.kind == crate::TrackKind::Audio {
-                for (ix, clip) in track.clips.iter().enumerate() {
-                    let Some([before, after]) = clip.fades.crossfade else {
-                        continue;
-                    };
-                    let boundary = clip.range_ticks.end;
-                    let at = clips[ix].output.end;
-                    let first = if before == 0 {
-                        at
-                    } else {
-                        frame_at(boundary - before, rate_hz)
-                    };
-                    let end = if after == 0 {
-                        at
-                    } else {
-                        frame_at(boundary + after, rate_hz)
-                    };
-                    if first == end {
-                        continue;
+            let (mut segments, mut voices) = (Vec::new(), Vec::new());
+            audible_spans(
+                track,
+                |tick| frame_at(tick, rate_hz),
+                |output, heard| {
+                    let first = voices.len();
+                    voices.extend(heard.iter().copied().filter(|voice| {
+                        !matches!(clips[voice.clip].source, PreparedSource::Silent)
+                    }));
+                    if voices.len() != first {
+                        segments.push(Segment {
+                            output,
+                            voices: first..voices.len(),
+                        });
                     }
-                    let (left, right) = clips.split_at_mut(ix + 1);
-                    let (PreparedSource::Wav(left), PreparedSource::Wav(right)) =
-                        (&mut left[ix].source, &mut right[0].source)
-                    else {
-                        unreachable!("WAV crossfade")
-                    };
-                    left.tail = Some(Blend {
-                        first,
-                        end,
-                        left: true,
-                    });
-                    right.head = Some(Blend {
-                        first,
-                        end,
-                        left: false,
-                    });
-                }
-            }
-            prepared.push(clips);
+                },
+            );
+            prepared.push(Track {
+                clips,
+                segments,
+                voices,
+            });
         }
         Some(Self {
             tracks: prepared,
@@ -534,7 +526,9 @@ impl Cursor {
         let at = request.at;
         let mut indices = [0; MAX_TRACKS];
         for (index, track) in indices.iter_mut().zip(&request.plan.tracks) {
-            *index = track.partition_point(|clip| clip.output.end <= at);
+            *index = track
+                .segments
+                .partition_point(|segment| segment.output.end <= at);
         }
         let loop_start = request
             .loop_range
@@ -686,6 +680,7 @@ impl Cursor {
         page.samples.fill([0.0; 2]);
         page.spans.clear();
         page.auxiliary_samples.clear();
+        page.auxiliary.clear();
         page.clear_instruments();
         cache.checked.clear();
         let track_count = req.plan.tracks.len();
@@ -711,11 +706,12 @@ impl Cursor {
             }
             let samples = &mut page.samples[track * PAGE_FRAMES..][..PAGE_FRAMES];
             let mut read = TrackPage {
-                clips: &req.plan.tracks[track],
+                track: &req.plan.tracks[track],
                 piano: req.plan.piano.as_ref(),
                 samples,
                 spans: &mut page.spans,
                 auxiliary_samples: &mut page.auxiliary_samples,
+                auxiliary: &mut page.auxiliary,
                 index: &mut self.indices[track],
                 scanned_until: &mut self.scanned_until[track],
                 cache,
@@ -739,7 +735,7 @@ impl Cursor {
                 if let [span] = &mut read.spans[entries.clone()]
                     && span.start == 0
                     && span.end == period
-                    && span.auxiliary.is_none()
+                    && span.auxiliary.1 == 0
                 {
                     span.end = len;
                 } else if !entries.is_empty() {
@@ -781,11 +777,12 @@ impl Cursor {
 }
 
 struct TrackPage<'a> {
-    clips: &'a [Clip],
+    track: &'a Track,
     piano: Option<&'a Piano>,
     samples: &'a mut [[f32; 2]],
     spans: &'a mut Vec<Span>,
     auxiliary_samples: &'a mut Vec<[f32; 2]>,
+    auxiliary: &'a mut Vec<Auxiliary>,
     index: &'a mut usize,
     scanned_until: &'a mut u64,
     cache: &'a mut Cache,
@@ -800,154 +797,154 @@ impl TrackPage<'_> {
         if len == 0 {
             return Ok(());
         }
+        let track = self.track;
         if first < *self.scanned_until {
-            *self.index = self.clips.partition_point(|clip| clip.output.end <= first);
+            *self.index = track
+                .segments
+                .partition_point(|segment| segment.output.end <= first);
         }
         let end = first + len as u64;
         *self.scanned_until = end;
-        while let Some(clip) = self.clips.get(*self.index) {
-            if clip.output.start >= end {
+        while let Some(segment) = track.segments.get(*self.index) {
+            if segment.output.start >= end {
                 break;
             }
-            let a = clip.output.start.max(first);
-            let b = clip.output.end.min(end);
+            let a = segment.output.start.max(first);
+            let b = segment.output.end.min(end);
             if a < b {
                 let start = offset + (a - first) as usize;
-                match &clip.source {
-                    PreparedSource::Wav(wav) => {
-                        let head_end = wav.head.map_or(a, |fade| fade.end.clamp(a, b));
-                        let tail_start = wav.tail.map_or(b, |fade| fade.first.clamp(a, b));
-                        for (range, blend) in [
-                            (a..head_end, wav.head),
-                            (head_end..tail_start, None),
-                            (tail_start..b, wav.tail),
-                        ] {
-                            if !range.is_empty() {
-                                let offset = start + (range.start - a) as usize;
-                                let blend = blend.map(|blend| {
-                                    let ix = if blend.left {
-                                        *self.index + 1
-                                    } else {
-                                        *self.index - 1
-                                    };
-                                    let PreparedSource::Wav(peer) = &self.clips[ix].source else {
-                                        unreachable!("crossfade peer is WAV")
-                                    };
-                                    (blend, peer.pcm)
-                                });
-                                self.fill_wav(&clip.output, wav, range, offset, blend)?;
-                            }
-                        }
-                    }
-                    PreparedSource::Piano(score) => {
-                        let end = start + (b - a) as usize;
-                        self.cache.mono.clear();
-                        self.cache.mono.resize(end - start, 0.0);
-                        score.render(
-                            self.piano.expect("a prepared score has a piano"),
-                            a,
-                            &mut self.cache.mono,
-                        );
-                        for (stereo, &value) in
-                            self.samples[start..end].iter_mut().zip(&self.cache.mono)
-                        {
-                            *stereo = [value; 2];
-                        }
-                        self.spans.push(Span {
-                            start,
-                            end,
-                            clip_slot: clip.slot,
-                            mono: true,
-                            auxiliary: None,
-                        });
-                    }
-                }
+                self.fill_span(a..b, start, &track.voices[segment.voices.clone()])?;
             }
-            if clip.output.end > end {
+            if segment.output.end > end {
                 break;
             }
             *self.index += 1;
         }
         Ok(())
     }
-}
 
-impl TrackPage<'_> {
-    fn fill_wav(
+    /// The first voice fills the track's own samples; each further one is auxiliary.
+    fn fill_span(
         &mut self,
-        output: &Range<u64>,
-        wav: &Wav,
         range: Range<u64>,
         start: usize,
-        blend: Option<(Blend, Pcm)>,
+        voices: &[Voice],
     ) -> Result<(), ReadFailure> {
-        let end = start + (range.end - range.start) as usize;
-        let samples = &mut self.samples[start..end];
-        let mut read = |pcm: Pcm, dest: &mut [[f32; 2]]| {
-            self.cache
-                .check(self.opener, pcm.media, self.signals, self.epoch)?;
-            let source_at = (i128::from(range.start) - pcm.origin) as u64;
-            let valid = (dest.len() as u64).min(pcm.duration.saturating_sub(source_at)) as usize;
-            self.cache.copy(
-                self.opener,
-                ReaderKey(pcm.media, self.rate_hz),
-                source_at..pcm.duration,
-                &mut dest[..valid],
-                self.signals,
-                self.epoch,
-            )
-        };
-        read(wav.pcm, samples)?;
-        let auxiliary = if let Some((blend, peer_pcm)) = blend {
-            let offset = self.auxiliary_samples.len();
-            self.auxiliary_samples
-                .resize(offset + samples.len(), [0.; 2]);
-            let peer = &mut self.auxiliary_samples[offset..];
-            read(peer_pcm, peer)?;
-            let frames = blend.end - blend.first;
-            for ((main, peer), frame) in samples.iter_mut().zip(peer).zip(range) {
-                let (left, right) = equal_power(frame - blend.first, frames);
-                let (a, b) = if blend.left {
-                    (left, right)
-                } else {
-                    (right, left)
-                };
-                scale(main, a);
-                scale(peer, b);
+        let track = self.track;
+        let len = (range.end - range.start) as usize;
+        let first_auxiliary = self.auxiliary.len();
+        for (ix, voice) in voices.iter().enumerate() {
+            let clip = &track.clips[voice.clip];
+            let offset = (ix != 0).then(|| self.push_auxiliary(len, clip));
+            let samples = match offset {
+                Some(offset) => &mut self.auxiliary_samples[offset..][..len],
+                None => &mut self.samples[start..][..len],
+            };
+            match &clip.source {
+                PreparedSource::Wav(wav) => {
+                    self.cache.read(
+                        self.opener,
+                        wav.pcm,
+                        self.rate_hz,
+                        range.start,
+                        samples,
+                        (self.signals, self.epoch),
+                    )?;
+                    let Some(blend) = voice.blend else {
+                        fade(samples, &clip.output, wav, range.clone());
+                        continue;
+                    };
+                    crossfade(samples, blend, blend.left, range.start);
+                    let peer = &track.clips[blend.peer];
+                    let PreparedSource::Wav(source) = &peer.source else {
+                        unreachable!("crossfade peer is WAV")
+                    };
+                    let offset = self.push_auxiliary(len, peer);
+                    let samples = &mut self.auxiliary_samples[offset..];
+                    self.cache.read(
+                        self.opener,
+                        source.pcm,
+                        self.rate_hz,
+                        range.start,
+                        samples,
+                        (self.signals, self.epoch),
+                    )?;
+                    crossfade(samples, blend, !blend.left, range.start);
+                }
+                PreparedSource::Piano(score) => {
+                    self.cache.mono.clear();
+                    self.cache.mono.resize(len, 0.0);
+                    score.render(
+                        self.piano.expect("a prepared score has a piano"),
+                        range.start,
+                        &mut self.cache.mono,
+                    );
+                    for (stereo, &value) in samples.iter_mut().zip(&self.cache.mono) {
+                        *stereo = [value; 2];
+                    }
+                }
+                PreparedSource::Silent => unreachable!("silent clips are not voices"),
             }
-            Some(Auxiliary {
-                offset,
-                clip_slot: peer_pcm.slot,
-                mono: peer_pcm.mono,
-            })
-        } else {
-            let in_end = range.end.min(wav.fade_in_end);
-            for (sample, frame) in samples.iter_mut().zip(range.start..in_end) {
-                scale(
-                    sample,
-                    linear_fade(frame - output.start, wav.fade_in_end - output.start),
-                );
-            }
-            let out_start = range.start.max(wav.fade_out_start).min(range.end);
-            for (sample, frame) in samples[(out_start - range.start) as usize..]
-                .iter_mut()
-                .zip(out_start..range.end)
-            {
-                scale(
-                    sample,
-                    linear_fade(output.end - 1 - frame, output.end - wav.fade_out_start),
-                );
-            }
-            None
-        };
+        }
+        let main = &track.clips[voices[0].clip];
         self.spans.push(Span {
             start,
-            end,
-            clip_slot: wav.pcm.slot,
-            mono: wav.pcm.mono,
-            auxiliary,
+            end: start + len,
+            clip_slot: main.slot,
+            mono: main.source.is_mono(),
+            auxiliary: (first_auxiliary, self.auxiliary.len() - first_auxiliary),
         });
         Ok(())
+    }
+
+    /// Returns the offset of the new voice's zeroed samples.
+    fn push_auxiliary(&mut self, len: usize, clip: &Clip) -> usize {
+        let offset = self.auxiliary_samples.len();
+        self.auxiliary_samples.resize(offset + len, [0.; 2]);
+        self.auxiliary.push(Auxiliary {
+            offset,
+            clip_slot: clip.slot,
+            mono: clip.source.is_mono(),
+        });
+        offset
+    }
+}
+
+impl PreparedSource {
+    fn is_mono(&self) -> bool {
+        match self {
+            Self::Wav(wav) => wav.pcm.mono,
+            Self::Piano(_) | Self::Silent => true,
+        }
+    }
+}
+
+/// Applies the clip's own linear fades.
+fn fade(samples: &mut [[f32; 2]], output: &Range<u64>, wav: &Wav, range: Range<u64>) {
+    let in_end = range.end.min(wav.fade_in_end);
+    for (sample, frame) in samples.iter_mut().zip(range.start..in_end) {
+        scale(
+            sample,
+            linear_fade(frame - output.start, wav.fade_in_end - output.start),
+        );
+    }
+    let out_start = range.start.max(wav.fade_out_start).min(range.end);
+    for (sample, frame) in samples[(out_start - range.start) as usize..]
+        .iter_mut()
+        .zip(out_start..range.end)
+    {
+        scale(
+            sample,
+            linear_fade(output.end - 1 - frame, output.end - wav.fade_out_start),
+        );
+    }
+}
+
+fn crossfade(samples: &mut [[f32; 2]], blend: Blend, outgoing: bool, first: u64) {
+    let frames = blend.end - blend.first;
+    for (sample, frame) in samples.iter_mut().zip(first..) {
+        let (left, right) = equal_power(frame - blend.first, frames);
+        scale(sample, if outgoing { left } else { right });
     }
 }
 
@@ -1098,6 +1095,29 @@ impl Cache {
                 .map_err(|error| read_failure(media, error))?;
         }
         Ok(())
+    }
+
+    /// Fills `out` from the song frame `first`, leaving zeros past the source's end.
+    fn read(
+        &mut self,
+        opener: &dyn SourceOpener,
+        pcm: Pcm,
+        rate_hz: u32,
+        first: u64,
+        out: &mut [[f32; 2]],
+        (signals, epoch): (&Signals, u64),
+    ) -> Result<(), ReadFailure> {
+        self.check(opener, pcm.media, signals, epoch)?;
+        let source_at = (i128::from(first) - pcm.origin) as u64;
+        let valid = (out.len() as u64).min(pcm.duration.saturating_sub(source_at)) as usize;
+        self.copy(
+            opener,
+            ReaderKey(pcm.media, rate_hz),
+            source_at..pcm.duration,
+            &mut out[..valid],
+            signals,
+            epoch,
+        )
     }
 
     fn copy(
@@ -1776,8 +1796,10 @@ mod tests {
             .map(|id| TrackPlan {
                 id,
                 kind: crate::TrackKind::Audio,
+                play_overlaps: false,
                 clips: vec![ClipPlan {
                     id,
+                    layer: 0,
                     range_ticks: 0..TICKS_PER_SECOND,
                     fades: crate::FadePlan::default(),
                     source: ClipSource::Wav {
@@ -1838,6 +1860,109 @@ mod tests {
             }
             assert_eq!(render.recycle.slots(), 0);
             assert_eq!(pcm_bytes, 16 * 1024 * 1024);
+        }
+    }
+
+    /// Every frame holds the media ID and the source frame.
+    struct Counting;
+
+    impl SourceOpener for Counting {
+        fn validate(&self, _: MediaKey) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn open(&self, media: MediaKey, _: u32) -> Result<Box<dyn SourceReader>, SourceError> {
+            Ok(Box::new(CountingReader(media.id as f32)))
+        }
+    }
+
+    struct CountingReader(f32);
+
+    impl SourceReader for CountingReader {
+        fn read_at(&mut self, at: u64, out: &mut [[f32; 2]]) -> Result<usize, SourceError> {
+            for (frame, sample) in (at..).zip(out.iter_mut()) {
+                *sample = [self.0, frame as f32];
+            }
+            Ok(out.len())
+        }
+    }
+
+    #[test]
+    fn tempo_map_overlaps_keep_source_offsets_through_a_repeated_short_loop() {
+        let frame = TICKS_PER_SECOND / u64::from(RATE);
+        let clip = |id, layer, range: Range<u64>| ClipPlan {
+            id,
+            layer,
+            range_ticks: range.start * frame..range.end * frame,
+            fades: crate::FadePlan::default(),
+            source: ClipSource::Wav {
+                media: MediaKey {
+                    id,
+                    fingerprint: id,
+                },
+                channels: SourceChannels::Stereo,
+                source_start_ticks: 0,
+                source_duration_ticks: (range.end - range.start) * frame,
+            },
+        };
+        let prepare = |play_overlaps| {
+            let tracks = [TrackPlan {
+                id: 1,
+                kind: crate::TrackKind::Audio,
+                play_overlaps,
+                clips: vec![clip(1, 0, 0..300), clip(2, 1, 100..150)],
+            }];
+            let mix = MixState {
+                tracks: vec![TrackMix::default()],
+                clip_gains_db: vec![0.0; 2],
+                ..MixState::default()
+            };
+            Arc::new(Prepared::new(
+                &tracks,
+                RATE,
+                Arc::new(Coefficients::new(&mix, RATE)),
+            ))
+        };
+        let signals = Signals::default();
+        signals.request(1, Gate::Running);
+        for play_overlaps in [false, true] {
+            let mut request = instrument_request(prepare(play_overlaps), 50, Some(50..250));
+            request.opener = Arc::new(Counting);
+            let mut cursor = Cursor::new(request);
+            let mut page = Page::new();
+            assert!(cursor.fill(&mut page, &mut Cache::new(), &signals).is_ok());
+            let mut covered = 0;
+            for span in &page.spans {
+                assert_eq!(span.start, covered);
+                covered = span.end;
+                for offset in span.start..span.end {
+                    let at = page.position(offset);
+                    let under = [1., at as f32];
+                    let (main, rest) = if (100..150).contains(&at) {
+                        let over = [2., (at - 100) as f32];
+                        (over, play_overlaps.then_some(under))
+                    } else {
+                        (under, None)
+                    };
+                    assert_eq!(page.samples[offset], main);
+                    let (first, count) = span.auxiliary;
+                    assert_eq!(count, usize::from(rest.is_some()));
+                    if let Some(rest) = rest {
+                        let voice = page.auxiliary[first];
+                        assert_eq!(voice.clip_slot, 0);
+                        assert_eq!(
+                            page.auxiliary_samples[voice.offset + offset - span.start],
+                            rest
+                        );
+                    }
+                }
+            }
+            assert_eq!(covered, PAGE_FRAMES);
+            // Repeats share the first period's PCM.
+            assert_eq!(
+                page.auxiliary_samples.len(),
+                if play_overlaps { 50 } else { 0 }
+            );
         }
     }
 }

@@ -1,22 +1,23 @@
-use std::{cell::Cell, fs, path::Path};
+use std::{cell::Cell, fs, ops::Range, path::Path};
 
 use foil_dsp::wav::{WavReader, WavSpec, WavWriter};
 use foil_project::{
     session::{
-        ChannelId, ClipId, Command, DeviceId, Param, Placement,
+        ChannelId, ClipId, Command, DeviceId, ImportBatch, Param, Placement,
         automation::{AutomationOp, AutomationPoint, Interpolation},
         editing::{ClipEdit, Edge, Operation, Selection},
         effects::BuiltInEffect,
         midi::{CcInput, MidiClipInput, MidiEdit, MidiOp, NoteInput},
         print::PrintKind,
         routing::{RoutingEdit, RoutingOp},
+        timing::TimingChange,
     },
     time::{TICKS_PER_SECOND, Time},
 };
 
 use super::*;
 use crate::{
-    ExportDepth, ExportJob,
+    AudioEngine, ExportDepth, ExportJob,
     export::tests::{read_wav, session_with, settings, sources},
     project::{SessionMix, tests::*},
     streaming::PAGE_FRAMES,
@@ -808,4 +809,274 @@ fn bounced_parts_carry_the_fader_once() {
     session.execute(Command::Print(Box::new(middle))).unwrap();
     let printed = mix(&session, dir.path(), 48_000, end);
     assert_close(&printed[..48_000], &first[..48_000]);
+}
+
+/// A stereo file of one value, so that what sounds can be read off the output.
+fn level_file(dir: &Path, name: &str, frames: u64, value: f32) -> SourceInfo {
+    write_float(&dir.join(name), 48_000, false, frames, |_| [value; 2])
+}
+
+/// Drops a file onto `track` at `frame`, on top of what is there.
+fn layer(session: &mut Session, track: ChannelId, source: SourceInfo, frame: u64) {
+    let batch = ImportBatch::new(
+        session.origin(),
+        session.revision(),
+        vec![source],
+        time(frame),
+        Placement::Sequence {
+            target: Some(track),
+        },
+    )
+    .with_layers(true);
+    session.execute(Command::Import(batch)).unwrap();
+}
+
+/// The sum of constant `levels` over their frame ranges.
+fn levels(frames: usize, levels: &[(Range<usize>, f32)]) -> Vec<[f32; 2]> {
+    let mut out = vec![[0.; 2]; frames];
+    for (range, value) in levels {
+        for frame in &mut out[range.clone()] {
+            frame[0] += value;
+            frame[1] += value;
+        }
+    }
+    out
+}
+
+/// Three layers on one track whose edges fall on both sides of the page boundaries.
+fn layered(dir: &Path) -> (Session, ChannelId) {
+    let mut session = Session::empty();
+    let bottom = level_file(dir, "bottom.wav", 12_000, 0.1);
+    import(
+        &mut session,
+        vec![bottom],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let track = session.clips()[0].channel();
+    layer(
+        &mut session,
+        track,
+        level_file(dir, "middle.wav", 6_000, 0.2),
+        1_000,
+    );
+    layer(
+        &mut session,
+        track,
+        level_file(dir, "top.wav", 2_000, 0.4),
+        3_000,
+    );
+    (session, track)
+}
+
+fn covering() -> Vec<[f32; 2]> {
+    levels(
+        12_000,
+        &[
+            (0..1_000, 0.1),
+            (1_000..3_000, 0.2),
+            (3_000..5_000, 0.4),
+            (5_000..7_000, 0.2),
+            (7_000..12_000, 0.1),
+        ],
+    )
+}
+
+fn summed() -> Vec<[f32; 2]> {
+    levels(
+        12_000,
+        &[(0..12_000, 0.1), (1_000..7_000, 0.2), (3_000..5_000, 0.4)],
+    )
+}
+
+/// Plays `frames` frames from `at` on a fresh engine.
+fn play_from(session: &Session, at: u64, frames: usize, looped: Option<u64>) -> Vec<[f32; 2]> {
+    let (mut engine, mut output) = AudioEngine::with_manual_output(48_000).unwrap();
+    engine.set_project(session).unwrap();
+    if let Some(end) = looped {
+        engine.set_loop(Some(Time::ZERO..time(end))).unwrap();
+    }
+    engine.seek(time(at));
+    engine.play().unwrap();
+    while output.pump() {}
+    let mut played = vec![[0.; 2]; frames];
+    for block in played.chunks_mut(257) {
+        output.render(block.as_flattened_mut(), 2);
+        while output.pump() {}
+    }
+    played
+}
+
+#[test]
+fn tempo_map_overlap_layers_cover_or_sum_and_print_what_plays() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, track) = layered(dir.path());
+    let end = time(12_000);
+    let check = |session: &Session, expected: &[[f32; 2]]| {
+        assert_audio(&mix(session, dir.path(), 48_000, end), expected);
+        for at in [0, 5_500, 100, 3_500] {
+            let rest = &expected[at as usize..];
+            assert_audio(&play_from(session, at, rest.len(), None), rest);
+        }
+        let mut frozen = session.song_snapshot().open();
+        let plan = plan(&frozen, &[track], 48_000, Tail::Off);
+        let printed = print(plan, &dir.path().join("renders")).unwrap();
+        apply(&mut frozen, printed);
+        assert_audio(&mix(&frozen, dir.path(), 48_000, end), expected);
+        let thaw = PrintEdit::unfreeze(&frozen, &[track]).unwrap();
+        frozen.execute(Command::Print(Box::new(thaw))).unwrap();
+        assert_audio(&mix(&frozen, dir.path(), 48_000, end), expected);
+    };
+    check(&session, &covering());
+    edit_timing(&mut session, TimingChange::PlayOverlaps(track, true));
+    check(&session, &summed());
+    session.execute(Command::Undo).unwrap();
+    check(&session, &covering());
+    session.execute(Command::Redo).unwrap();
+    assert_audio(&mix(&session, dir.path(), 48_000, end), &summed());
+
+    // Removing the covering clip brings back what lies beneath it.
+    session.execute(Command::Undo).unwrap();
+    let top = session
+        .clips()
+        .iter()
+        .max_by_key(|clip| clip.layer())
+        .unwrap()
+        .id();
+    edit(&mut session, Operation::Delete(Selection::Clips(vec![top])));
+    assert_audio(
+        &mix(&session, dir.path(), 48_000, end),
+        &levels(
+            12_000,
+            &[(0..1_000, 0.1), (1_000..7_000, 0.2), (7_000..12_000, 0.1)],
+        ),
+    );
+    session.execute(Command::Undo).unwrap();
+    assert_audio(&mix(&session, dir.path(), 48_000, end), &covering());
+}
+
+#[test]
+fn tempo_map_overlap_layers_repeat_within_a_loop_shorter_than_a_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let bottom = level_file(dir.path(), "bottom.wav", 600, 0.1);
+    import(
+        &mut session,
+        vec![bottom],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let track = session.clips()[0].channel();
+    layer(
+        &mut session,
+        track,
+        level_file(dir.path(), "middle.wav", 200, 0.2),
+        200,
+    );
+    layer(
+        &mut session,
+        track,
+        level_file(dir.path(), "top.wav", 100, 0.4),
+        300,
+    );
+    let covering = levels(
+        600,
+        &[
+            (0..200, 0.1),
+            (200..300, 0.2),
+            (300..400, 0.4),
+            (400..600, 0.1),
+        ],
+    );
+    let summed = levels(600, &[(0..600, 0.1), (200..400, 0.2), (300..400, 0.4)]);
+    for (on, period) in [(false, covering), (true, summed)] {
+        edit_timing(&mut session, TimingChange::PlayOverlaps(track, on));
+        for at in [0, 350] {
+            let expected: Vec<_> = (at..at + 5_000).map(|i| period[i % 600]).collect();
+            assert_audio(
+                &play_from(&session, at as u64, expected.len(), Some(600)),
+                &expected,
+            );
+        }
+    }
+}
+
+#[test]
+fn tempo_map_overlap_covers_both_sides_of_a_crossfade() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let left = level_file(dir.path(), "left.wav", 6_000, 0.2);
+    import(
+        &mut session,
+        vec![left],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let right = level_file(dir.path(), "right.wav", 6_000, 0.3);
+    import(
+        &mut session,
+        vec![right],
+        time(2_000),
+        Placement::SeparateTracks,
+    );
+    let [left, right] = [session.clips()[0].id(), session.clips()[1].id()];
+    let track = session.clips()[0].channel();
+    for (clip, edge, at) in [(left, Edge::End, 4_000), (right, Edge::Start, 4_000)] {
+        edit(
+            &mut session,
+            Operation::Trim {
+                clip,
+                edge,
+                at: time(at),
+            },
+        );
+    }
+    edit(
+        &mut session,
+        Operation::Move {
+            selection: Selection::Clips(vec![right]),
+            at: time(4_000),
+            track,
+        },
+    );
+    edit(
+        &mut session,
+        Operation::SetCrossfade {
+            left,
+            right,
+            duration: time(2_000),
+        },
+    );
+    let end = time(8_000);
+    let faded = mix(&session, dir.path(), 48_000, end);
+    assert!(
+        faded[4_000][0] > 0.3,
+        "both sides sound inside the crossfade"
+    );
+    layer(
+        &mut session,
+        track,
+        level_file(dir.path(), "over.wav", 1_000, 0.6),
+        3_500,
+    );
+
+    let mut covered = faded.clone();
+    covered[3_500..4_500].fill([0.6; 2]);
+    assert_audio(&mix(&session, dir.path(), 48_000, end), &covered);
+    assert_audio(
+        &play_from(&session, 3_200, 1_600, None),
+        &covered[3_200..4_800],
+    );
+
+    edit_timing(&mut session, TimingChange::PlayOverlaps(track, true));
+    let mut summed = faded;
+    for frame in &mut summed[3_500..4_500] {
+        frame[0] += 0.6;
+        frame[1] += 0.6;
+    }
+    assert_audio(&mix(&session, dir.path(), 48_000, end), &summed);
+    assert_audio(
+        &play_from(&session, 3_200, 1_600, None),
+        &summed[3_200..4_800],
+    );
 }

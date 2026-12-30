@@ -1,6 +1,7 @@
 use crate::session::fixtures::{NEW_TRACK, add, at, batch, media, source};
 
 use super::*;
+use crate::session::timing::{TimingChange, TimingEdit};
 
 fn wav(path: &str) -> SourceInfo {
     source(path, 48_000, 48_000)
@@ -144,6 +145,51 @@ fn mixed_rate_sequences_are_adjacent_and_can_extend_existing_tracks() {
     );
     assert_eq!(session.end_time(), at(5));
     assert_eq!(session.clips()[2].time_range(), Some(at(1)..at(2)));
+}
+
+fn layered(session: &Session, sources: Vec<SourceInfo>, at: Time, target: ChannelId) -> Command {
+    let placement = Placement::Sequence {
+        target: Some(target),
+    };
+    let (origin, revision) = (session.origin(), session.revision());
+    Command::Import(ImportBatch::new(origin, revision, sources, at, placement).with_layers(true))
+}
+
+#[test]
+fn tempo_map_layered_import_stacks_above_covered_audio_and_keeps_it() {
+    let mut session = Session::empty();
+    add(&mut session, vec![wav("below.wav")], at(1), NEW_TRACK);
+    let below = Arc::clone(&session.clips()[0]);
+    let target = below.channel();
+    for start in [at(1), at(1), at(5)] {
+        let command = layered(&session, vec![wav("top.wav")], start, target);
+        session.execute(command).unwrap();
+    }
+    let layers: Vec<_> = session.clips().iter().map(|clip| clip.layer()).collect();
+    assert_eq!(layers, [0, 1, 2, 0]);
+    assert_eq!(session.clips()[0].time_range(), below.time_range());
+}
+
+#[test]
+fn tempo_map_layered_import_refuses_more_voices_than_a_track_can_play() {
+    let mut session = Session::empty();
+    add(&mut session, vec![wav("first.wav")], Time::ZERO, NEW_TRACK);
+    let target = session.clips()[0].channel();
+    let change = TimingChange::PlayOverlaps(target, true);
+    let edit = TimingEdit::new(&session, change).unwrap();
+    session.execute(Command::Timing(Box::new(edit))).unwrap();
+    for _ in 1..MAX_WAV_VOICES_PER_TRACK {
+        let command = layered(&session, vec![wav("more.wav")], Time::ZERO, target);
+        session.execute(command).unwrap();
+    }
+    let revision = session.revision();
+    let command = layered(&session, vec![wav("over.wav")], Time::ZERO, target);
+    assert_eq!(
+        session.execute(command),
+        Err(EditError::TooManyLayers(target))
+    );
+    assert_eq!(session.revision(), revision);
+    assert_eq!(session.clips().len(), MAX_WAV_VOICES_PER_TRACK);
 }
 
 #[test]

@@ -19,6 +19,15 @@ use gpui_kit::Modifiers;
 
 use super::*;
 
+pub(super) async fn avoid_overlaps(cx: &mut TestAppContext, h: AnyWindowHandle) {
+    act(cx, h, |w, cx| {
+        w.click("clip-actions", cx);
+        crate::tests::responsive::select_menu_item(w, cx, "No overlap when editing");
+    });
+    cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_none())
+        .await;
+}
+
 const COPY: &str = if cfg!(target_os = "macos") {
     "cmd-c"
 } else {
@@ -554,6 +563,7 @@ async fn keyboard_range_copy_split_and_confirm_paste_preserve_gaps_and_undo_in_o
 ) {
     let dir = tempfile::tempdir().unwrap();
     let (h, view) = open(cx).await;
+    avoid_overlaps(cx, h).await;
     // A and C contain source audio; the copied region's middle row is empty.
     // At the destination only that empty row covers existing audio.
     for (ix, (name, hz, frames, beat)) in [
@@ -710,6 +720,7 @@ async fn confirming_paste_during_playback_uses_the_invocation_cursor_and_resumes
     let dir = tempfile::tempdir().unwrap();
     let (h, view, mut output) = open_manual(cx).await;
     let track = import_at_start(cx, h, &view, wav(dir.path(), "Copy.wav", 48_000, 24_000)).await;
+    avoid_overlaps(cx, h).await;
     let destination = signal_wav(dir.path(), "Bed.wav", 48_000, 144_000, Some(-8192));
     act(cx, h, |w, cx| {
         let y = w

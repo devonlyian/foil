@@ -103,6 +103,7 @@ fn channel(
 ) -> Channel {
     Channel {
         id,
+        play_overlaps: false,
         name: match id {
             ChannelId::Vocal => "Vocal",
             ChannelId::Piano => "Piano",

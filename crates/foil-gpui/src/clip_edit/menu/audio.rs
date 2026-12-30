@@ -163,7 +163,7 @@ impl FoilApp {
                 if let Some(caller) = caller {
                     caller.focus(window, cx);
                 }
-                self.submit_clip_edit(ClipEdit::new(&self.session, operation), window, cx);
+                self.submit_clip_edit(self.clip_request(operation), window, cx);
             }
             Ok(None) => {}
             Err(error) => self.report_clip_error(error, cx),

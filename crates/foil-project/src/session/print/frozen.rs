@@ -9,6 +9,8 @@ use crate::session::midi::MidiTake;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Content {
     pub instrument: Option<Instrument>,
+    /// Whether overlapping clips of the track all play.
+    pub play_overlaps: bool,
     pub inserts: Arc<[DeviceId]>,
     pub units: BTreeMap<Uuid, PluginState>,
     pub bypassed: BTreeSet<DeviceId>,
@@ -218,6 +220,7 @@ impl Session {
         let plugins: Vec<_> = channel.plugins().collect();
         let mut content = Content {
             instrument: channel.instrument.take(),
+            play_overlaps: std::mem::take(&mut channel.play_overlaps),
             inserts: std::mem::take(&mut channel.inserts),
             clips: split(&mut self.clips, |clip| clip.channel == track),
             takes: split(&mut self.takes, |take| take.track == track),
@@ -259,6 +262,7 @@ impl Session {
         if let Some(ix) = self.channels.iter().position(|row| row.id == track) {
             let channel = &mut Arc::make_mut(&mut self.channels)[ix];
             channel.instrument = content.instrument;
+            channel.play_overlaps = content.play_overlaps;
             channel.inserts = content.inserts;
         }
         let mix = Arc::make_mut(&mut self.mix);

@@ -144,6 +144,7 @@ impl Session {
             sources,
             at,
             placement,
+            layers,
         } = batch;
         if origin != self.origin || base_revision != self.revision {
             return Err(EditError::StaleImport);
@@ -168,14 +169,17 @@ impl Session {
             Placement::Sequence { target: Some(id) } => {
                 // A sequence is contiguous, so only the first existing interval at or after
                 // the insertion point can be the first collision in the new batch.
-                let limit = self
-                    .clips
-                    .iter()
-                    .filter(|clip| clip.channel == id)
-                    .filter_map(|clip| clip.time_range())
-                    .filter(|time| time.end > at)
-                    .map(|time| time.start)
-                    .min();
+                let limit = (!layers)
+                    .then(|| {
+                        self.clips
+                            .iter()
+                            .filter(|clip| clip.channel == id)
+                            .filter_map(|clip| clip.time_range())
+                            .filter(|time| time.end > at)
+                            .map(|time| time.start)
+                            .min()
+                    })
+                    .flatten();
                 (Some(id), limit)
             }
         };
@@ -228,6 +232,24 @@ impl Session {
                     .push(Channel::plain(id, channel_names.reserve(name)));
                 id
             };
+            // Only a chosen track can have audio underneath: it goes on top of what it covers.
+            let layer = match placement {
+                Placement::Sequence { target: Some(id) } if layers => self
+                    .clips
+                    .iter()
+                    .filter(|clip| {
+                        clip.channel == id
+                            && clip
+                                .time_range()
+                                .is_some_and(|time| time.start < end && start < time.end)
+                    })
+                    .map(|clip| clip.layer())
+                    .max()
+                    .map(|top| top.checked_add(1).ok_or(EditError::Exhausted))
+                    .transpose()?
+                    .unwrap_or(0),
+                _ => 0,
+            };
             let rate_hz = source.rate_hz();
             let media_id = if let Some(&id) = media_ids.get(&source) {
                 id
@@ -254,6 +276,7 @@ impl Session {
                     take: None,
                     fade_in_ticks: 0,
                     fade_out_ticks: 0,
+                    layer,
                 },
                 material: Material::Wav(media_id),
                 volume: Vec::new(),
@@ -265,6 +288,19 @@ impl Session {
                 start = end;
             }
         }
+        let channels = if delta.channels.is_empty() {
+            Cow::Borrowed(self.channels.as_slice())
+        } else {
+            Cow::Owned(
+                self.channels
+                    .iter()
+                    .chain(&delta.channels)
+                    .cloned()
+                    .collect(),
+            )
+        };
+        let clips = self.clips.iter().chain(&delta.clips);
+        check_layers(&channels, clips.map(Arc::as_ref), &self.crossfades)?;
         Ok(delta)
     }
 

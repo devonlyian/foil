@@ -7,11 +7,27 @@ use crate::session::{
         PrintEdit, PrintKind, PrintPlan, Tail,
         tests::{band, freeze},
     },
+    timing::{TimingChange, TimingEdit},
     versions::VersionTransition,
 };
 
 const DAMAGED: &str = "invalid frozen track";
 const GATE: &str = "legacy project contains rendered audio";
+
+#[test]
+fn tempo_map_frozen_originals_keep_overlap_playback() {
+    let (mut session, tracks) = band();
+    let change = TimingChange::PlayOverlaps(tracks[0], true);
+    let edit = TimingEdit::new(&session, change).unwrap();
+    session.execute(Command::Timing(Box::new(edit))).unwrap();
+    freeze(&mut session, &tracks);
+
+    let mut opened = reopened(&session);
+    assert!(session.song_snapshot().matches(&opened));
+    assert!(!opened.channel(tracks[0]).unwrap().play_overlaps());
+    unfreeze(&mut opened, &tracks);
+    assert!(opened.channel(tracks[0]).unwrap().play_overlaps());
+}
 
 fn version(session: &mut Session, op: VersionOp) {
     let ready: VersionTransition = session.prepare_version(op).unwrap();

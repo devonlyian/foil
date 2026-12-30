@@ -879,12 +879,9 @@ fn clip_input(
         if at != a {
             track.clear_clips();
         }
-        track.retarget_clips(
-            span.clip_slot,
-            span.auxiliary.map(|aux| aux.clip_slot),
-            block.controls,
-            ramp,
-        );
+        let (first_voice, count) = span.auxiliary;
+        let auxiliary = &page.auxiliary[first_voice..][..count];
+        track.retarget_clips(span.clip_slot, auxiliary, block.controls, ramp);
         for frame in a..b {
             let main = scaled(input[frame], track.clips[0].gain.next()[0]);
             add(
@@ -895,11 +892,11 @@ fn clip_input(
                 },
                 main,
             );
-            if let Some(aux) = span.auxiliary {
-                let input = page.auxiliary_samples[aux.offset + frame - span.start];
-                let peer = scaled(input, track.clips[1].gain.next()[0]);
+            for (voice, ramp) in auxiliary.iter().zip(&mut track.clips[1..]) {
+                let input = page.auxiliary_samples[voice.offset + frame - span.start];
+                let peer = scaled(input, ramp.gain.next()[0]);
                 add(
-                    if aux.mono {
+                    if voice.mono {
                         &mut mono[frame - offset]
                     } else {
                         &mut stereo[frame - offset]
@@ -1145,7 +1142,7 @@ mod tests {
             end: PAGE_FRAMES,
             clip_slot: 0,
             mono: false,
-            auxiliary: None,
+            auxiliary: (0, 0),
         });
         page.span_starts[1..].fill(1);
         page.controls = Some(Arc::new(Coefficients::new(&mix, 48_000)));
@@ -1154,6 +1151,92 @@ mod tests {
         assert!(offline.mix(&page, 0, &mut out).unwrap());
         for [l, r] in out {
             assert!((l - 0.5).abs() < 1e-6 && (r - 0.5).abs() < 1e-6, "{l} {r}");
+        }
+    }
+
+    #[test]
+    fn tempo_map_overlapping_voices_mix_with_their_own_gain_and_channels() {
+        use crate::{
+            routing::Bus,
+            streaming::{Auxiliary, Span},
+        };
+        use foil_project::session::ChannelId;
+
+        let gains_db = [-3.0_f32, -6.0, -9.0];
+        // Clips 0 and 1 are stereo, clip 2 is mono; each holds a constant level.
+        let level = [0.5_f32, 0.25, 0.125];
+        let [left, _, mono, _] = super::super::track_coeffs(TrackMix::default());
+        let heard = |slot: usize| {
+            let pan = if slot == 2 { mono } else { left };
+            level[slot] * 10.0_f32.powf(gains_db[slot] / 20.) * pan
+        };
+
+        let mut page = Page::new();
+        page.len = 256;
+        page.samples.resize(PAGE_FRAMES, [level[0]; 2]);
+        page.samples[128..256].fill([level[2]; 2]);
+        let mut voice = |clip_slot: usize| {
+            let offset = page.auxiliary_samples.len();
+            page.auxiliary_samples
+                .resize(offset + 128, [level[clip_slot]; 2]);
+            page.auxiliary.push(Auxiliary {
+                offset,
+                clip_slot,
+                mono: clip_slot == 2,
+            });
+        };
+        voice(1);
+        voice(2);
+        voice(0);
+        // Clip 1 leaves and the other two trade places.
+        page.spans.push(Span {
+            start: 0,
+            end: 128,
+            clip_slot: 0,
+            mono: false,
+            auxiliary: (0, 2),
+        });
+        page.spans.push(Span {
+            start: 128,
+            end: 256,
+            clip_slot: 2,
+            mono: true,
+            auxiliary: (2, 1),
+        });
+        page.span_starts[1..].fill(2);
+
+        for buses in [0, 1] {
+            let mix = MixState {
+                tracks: vec![TrackMix::default()],
+                clip_gains_db: gains_db.to_vec(),
+                tempo: Some(foil_project::time::TempoMap::audio()),
+                routing: RoutingPlan {
+                    tempo: Some(foil_project::time::TempoMap::audio()),
+                    sources: vec![vec![]],
+                    outputs: vec![(buses != 0).then_some(0)],
+                    buses: (0..buses)
+                        .map(|_| Bus {
+                            id: ChannelId::Fx(format!("{:032x}", 1).parse().unwrap()),
+                            chain: Vec::new(),
+                            mix: TrackMix::default(),
+                            output: None,
+                        })
+                        .collect(),
+                    ..RoutingPlan::default()
+                },
+                ..MixState::default()
+            };
+            page.controls = Some(Arc::new(Coefficients::new(&mix, 48_000)));
+            let mut offline = OfflineMix::new(48_000, &mix).unwrap();
+            let mut out = [[0.; 2]; 256];
+            assert!(offline.mix(&page, 0, &mut out).unwrap());
+            for (frame, [l, r]) in out.into_iter().enumerate() {
+                let expected = heard(0) + heard(2) + if frame < 128 { heard(1) } else { 0. };
+                assert!(
+                    (l - expected).abs() < 1e-6 && (r - expected).abs() < 1e-6,
+                    "{buses} buses, frame {frame}: {l} {r} != {expected}"
+                );
+            }
         }
     }
 

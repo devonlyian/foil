@@ -411,6 +411,7 @@ async fn free_grid_aligns_the_ruler_range_loop_and_wav_drop_after_zoom(cx: &mut 
         signal_wav(dir.path(), "Guide.wav", 48_000, 48_000 * 20, None),
     )
     .await;
+    super::avoid_overlaps(cx, h).await;
     let added = wav(dir.path(), "Off grid.wav", 44_100, 4_410);
     let (start, end) = (9.0625, 11.0625);
     let lane = format!("timeline-lane-{track:?}");
@@ -1160,6 +1161,7 @@ async fn clip_shortcuts_stay_outside_text_and_modal_scopes(cx: &mut TestAppConte
     let source_file = wav(dir.path(), "Copied.wav", 48_000, 96_000);
     let target_file = wav(dir.path(), "Target.wav", 44_100, 88_200);
     let (h, view, mut output) = open_manual(cx).await;
+    super::avoid_overlaps(cx, h).await;
     act(cx, h, |w, cx| {
         drop_files(
             w,

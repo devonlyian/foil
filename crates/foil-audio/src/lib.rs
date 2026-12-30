@@ -95,6 +95,8 @@ pub(crate) enum SourceChannels {
 pub(crate) struct ClipPlan {
     pub id: u64,
     pub range_ticks: Range<u64>,
+    /// Overlapping WAV clips of one track play by `(layer, range start, id)`, the greatest on top.
+    pub layer: u64,
     pub source: ClipSource,
     pub fades: FadePlan,
 }
@@ -103,8 +105,9 @@ pub(crate) struct ClipPlan {
 pub(crate) struct FadePlan {
     pub in_ticks: u64,
     pub out_ticks: u64,
-    /// Parts of the outgoing crossfade before/after the end of this clip.
-    pub crossfade: Option<[u64; 2]>,
+    /// The incoming clip's ID, then the parts of the outgoing crossfade before and after the end
+    /// of this clip.
+    pub crossfade: Option<(u64, [u64; 2])>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -130,7 +133,9 @@ pub(crate) enum TrackKind {
 pub(crate) struct TrackPlan {
     pub id: u64,
     pub kind: TrackKind,
-    /// Sorted by start time, without overlap. Order determines dense clip slots.
+    /// Every overlapping WAV clip sounds; otherwise only the top one does.
+    pub play_overlaps: bool,
+    /// Sorted by start time; only WAV clips may overlap. Order determines dense clip slots.
     pub clips: Vec<ClipPlan>,
 }
 

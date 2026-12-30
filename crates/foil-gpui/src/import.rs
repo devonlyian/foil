@@ -526,17 +526,15 @@ impl FoilApp {
         match self.session.tempo().time_at(request.target.beat) {
             Ok(at) => {
                 let sources = dialog.files.into_iter().map(|file| file.source).collect();
-                self.execute(
-                    Command::Import(ImportBatch::new(
-                        request.id.origin,
-                        request.id.revision,
-                        sources,
-                        at,
-                        placement,
-                    )),
-                    window,
-                    cx,
-                );
+                let batch = ImportBatch::new(
+                    request.id.origin,
+                    request.id.revision,
+                    sources,
+                    at,
+                    placement,
+                )
+                .with_layers(self.audio_layers());
+                self.execute(Command::Import(batch), window, cx);
             }
             Err(error) => {
                 self.import

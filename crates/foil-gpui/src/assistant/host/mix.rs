@@ -262,7 +262,9 @@ fn measure(
             return Err(HostError::Unavailable);
         }
         // One second of audio at a time, so that Stop takes effect soon.
-        run = run.advance(u64::from(rate_hz)).map_err(unavailable)?;
+        run = run
+            .advance_cancellable(u64::from(rate_hz), cancelled)
+            .map_err(unavailable)?;
     }
     run.finish().map_err(unavailable)
 }

@@ -266,14 +266,24 @@ impl AnalysisRun {
     }
 
     /// Measures at least `min_frames` more frames, or up to the end.
-    pub fn advance(mut self, min_frames: u64) -> Result<Self, AnalysisError> {
+    pub fn advance(self, min_frames: u64) -> Result<Self, AnalysisError> {
+        self.advance_cancellable(min_frames, || false)
+    }
+
+    /// `advance` that also stops inside a source read once `cancelled` holds, with
+    /// `AnalysisError::Cancelled`.
+    pub fn advance_cancellable(
+        mut self,
+        min_frames: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, AnalysisError> {
         let target = self
             .done_frames()
             .saturating_add(min_frames)
             .min(self.total_frames());
         while self.done_frames() < target {
             let first = self.frames.start + self.done_frames();
-            let Some(mix) = self.render.next(|| true)? else {
+            let Some(mix) = self.render.next(|| !cancelled())? else {
                 break;
             };
             // The render only checks its outputs, which here are the channels.

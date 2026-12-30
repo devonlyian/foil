@@ -109,6 +109,64 @@ pub(crate) fn import(
         .unwrap();
 }
 
+#[test]
+fn tempo_map_virtual_sources_separate_speeds_and_revalidate_original() {
+    use foil_project::session::timing::{AudioAnchor, AudioPlacement, AudioTempo};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.wav");
+    let source = write_wav(&path, RATE_HZ, 96_000, |frame| {
+        let sample = (12_000.
+            * (frame as f64 * 440. * std::f64::consts::TAU / f64::from(RATE_HZ)).sin())
+            as i16;
+        [sample, sample]
+    });
+    let mut session = Session::empty();
+    import(
+        &mut session,
+        vec![source],
+        Time::ZERO,
+        Placement::SeparateTracks,
+    );
+    let (_, plans, mut sources) = SessionMix::prepare_sources_for(&session, None).unwrap();
+    let ClipSource::Wav { media, .. } = plans[0].clips[0].source else {
+        unreachable!()
+    };
+    let mut register = |speed| {
+        let placement = AudioPlacement::new(
+            time(24_000)..time(96_000),
+            AudioAnchor::Time(Time::ZERO),
+            None,
+            speed,
+        )
+        .unwrap();
+        let warp = AudioWarp::new(&placement, AudioTempo::Fixed, None, session.tempo()).unwrap();
+        sources
+            .register_warp(media, warp, Time::ZERO..time(96_000), Time::ZERO)
+            .unwrap()
+    };
+    let fast = register(1_250_000);
+    let slow = register(500_000);
+    assert_eq!(fast, register(1_250_000));
+    assert_eq!(fast.0.id, media.id);
+    assert_ne!(fast.0, slow.0);
+    assert_eq!(
+        (fast.1, fast.2),
+        (time(19_200).ticks(), time(76_800).ticks())
+    );
+    assert_eq!(
+        (slow.1, slow.2),
+        (time(48_000).ticks(), time(192_000).ticks())
+    );
+    let mut reader = sources.open(fast.0, RATE_HZ).unwrap();
+    let mut samples = [[0.; 2]; 512];
+    assert_eq!(reader.read_at(48_000, &mut samples).unwrap(), 512);
+    assert!(samples.iter().any(|s| s[0].abs() > 0.05));
+    assert_eq!(reader.read_at(76_700, &mut samples).unwrap(), 100);
+    fs::write(path, b"replaced").unwrap();
+    assert!(sources.validate(fast.0).is_err());
+    assert!(sources.open(slow.0, 44_100).is_err());
+}
+
 fn pump(output: &mut ManualOutput) {
     while output.pump() {}
 }

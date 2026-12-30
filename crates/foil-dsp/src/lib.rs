@@ -1,4 +1,4 @@
-//! WAV I/O, FLAC and MP3 decoding, sample-rate conversion, waveform peaks, loudness, metronome, piano synthesis, effects, spectrum, mix analysis, and masking between channels.
+//! WAV I/O, FLAC and MP3 decoding, sample-rate conversion, waveform peaks, loudness, metronome, piano synthesis, effects, spectrum, time stretching, mix analysis, and masking between channels.
 
 pub mod analysis;
 pub mod click;
@@ -12,6 +12,7 @@ pub mod piano;
 pub mod resample;
 pub mod spatial;
 pub mod spectrum;
+pub mod stretch;
 pub mod wav;
 
 #[cfg(test)]

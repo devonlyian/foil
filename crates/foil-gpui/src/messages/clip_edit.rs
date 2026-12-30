@@ -94,6 +94,9 @@ catalog! { "clip_edit":
     pub(crate) const IMPORT_TARGET_UNAVAILABLE =
         "The selected import track is unavailable",
         "지정한 트랙으로 가져올 수 없습니다. 다른 트랙을 선택하세요.";
+    const STRETCH_RANGE =
+        "Clip {clip} cannot stretch this far. Choose a closer tempo or Follow.",
+        "{clip} 클립의 길이 조정 범위를 벗어났습니다. 더 가까운 템포나 시작만 따라가기를 선택하세요.";
     const TOO_MANY_LAYERS =
         "Too many simultaneous audio layers on {track}. Turn off Play overlaps or move a clip.",
         "{track} 트랙에서 동시에 재생할 수 있는 오디오 수를 초과했습니다. 겹친 오디오 함께 재생을 끄거나 클립을 옮기세요.";
@@ -370,6 +373,9 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         }
         EditError::MediaMismatch(path) => {
             return sentence!(locale, MEDIA_MISMATCH, path = display_path(path));
+        }
+        EditError::StretchRange(id) => {
+            return sentence!(locale, STRETCH_RANGE, clip = format_args!("{id:?}"));
         }
         EditError::TooManyLayers(channel) => {
             return sentence!(locale, TOO_MANY_LAYERS, track = format_args!("{channel:?}"));

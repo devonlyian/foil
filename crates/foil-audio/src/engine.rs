@@ -4768,6 +4768,7 @@ mod tests {
                         channels,
                         source_start_ticks: 0,
                         source_duration_ticks: end_frames * FRAME,
+                        virtual_pcm: false,
                     },
                 }],
             })

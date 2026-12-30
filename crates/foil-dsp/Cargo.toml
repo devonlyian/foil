@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+audio-stretch.workspace = true
 rustfft.workspace = true
 ebur128.workspace = true
 rubato.workspace = true

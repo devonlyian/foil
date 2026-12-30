@@ -36,6 +36,7 @@ objc2-av-foundation = { version = "0.3.2", default-features = false, features = 
 block2 = "0.6.2"
 objc2 = "0.6.5"
 rustfft = "6.4.1"
+audio-stretch = "=0.1.0"
 ebur128 = "0.1.11"
 rubato = "5.1.1"
 symphonia = { version = "0.6.1", default-features = false, features = ["all-meta", "flac", "mp3", "opt-simd"] }

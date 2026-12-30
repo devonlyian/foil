@@ -8,7 +8,11 @@ use super::{
 use crate::time::TempoMap;
 
 mod marker;
+mod warp;
 pub use marker::{Marker, MarkerBase, MarkerTrack};
+pub use warp::{
+    AudioAnchor, AudioPlacement, AudioTempo, AudioWarp, BeatAnchor, FileTiming, PinnedWarp,
+};
 
 #[derive(Clone, Debug)]
 pub enum TimingChange {
@@ -156,6 +160,14 @@ impl TimingEdit {
 }
 
 impl Session {
+    pub fn audio_warp(&self, clip: &super::Clip) -> Result<AudioWarp, crate::time::TimeError> {
+        use crate::time::TimeError;
+        let source = clip.source_time_range().ok_or(TimeError::InvalidBeat)?;
+        let start = clip.time_range().ok_or(TimeError::InvalidBeat)?.start;
+        let placement = AudioPlacement::new(source, AudioAnchor::Time(start), None, 1_000_000)?;
+        AudioWarp::new(&placement, AudioTempo::Fixed, None, self.tempo())
+    }
+
     pub(super) fn check_layers(&self) -> Result<(), EditError> {
         super::check_layers(
             &self.channels,

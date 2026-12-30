@@ -18,7 +18,7 @@ use thiserror::Error;
 use super::{CcInput, EventId, MidiClipInput, MidiOp, MidiPhrase, NoteInput, effective_velocity};
 use crate::{
     session::{MAX_SOURCE_TRACKS, Material, Session},
-    time::MIDI_PPQ,
+    time::{MIDI_PPQ, MeterChange},
 };
 
 pub const MAX_SMF_BYTES: usize = 64 * 1024 * 1024;
@@ -47,6 +47,8 @@ pub enum MidiFileError {
     Delta,
     #[error("Tempo cannot be represented in a Standard MIDI File or Foil project")]
     Tempo,
+    #[error("MIDI export cannot keep tempo changes or time signatures other than 4/4 yet")]
+    Timing,
     #[error(
         "Overlapping notes end out of order on {track}, MIDI channel {channel}, pitch {pitch}, at pulse {pulse}. Shorten or move one note and try again."
     )]
@@ -544,9 +546,13 @@ struct ExportClip {
 
 impl MidiExport {
     pub fn prepare(session: &Session) -> Result<Self, MidiFileError> {
-        let bpm = u32::from(session.tempo().bpm());
-        let tempo =
-            u24::try_from((MICROS_PER_MINUTE + bpm / 2) / bpm).ok_or(MidiFileError::Tempo)?;
+        let map = session.tempo();
+        let other_meter = |meter: &MeterChange| (meter.numerator(), meter.denominator()) != (4, 4);
+        if !map.is_constant() || map.meters().iter().any(other_meter) {
+            return Err(MidiFileError::Timing);
+        }
+        let micros = f64::from(MICROS_PER_MINUTE) / map.initial_rate().bpm();
+        let tempo = u24::try_from(micros.round() as u32).ok_or(MidiFileError::Tempo)?;
         let mut clips = HashMap::<_, Vec<_>>::new();
         let mut has_music = false;
         for clip in session.clips() {

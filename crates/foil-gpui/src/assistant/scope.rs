@@ -42,8 +42,7 @@ fn bar_range(map: &TempoMap, first: u64, count: u64) -> Option<Range<u64>> {
 /// tempo, so that no tempo change or fraction is lost.
 pub(super) fn replaceable_tempo(session: &Session) -> Option<u16> {
     let map = session.tempo();
-    (empty_project(session) && map.is_constant() && map.initial_rate().bpm().fract() == 0.)
-        .then(|| map.initial_rate().bpm() as u16)
+    (empty_project(session) && session.has_empty_timing()).then(|| map.initial_rate().bpm() as u16)
 }
 
 #[derive(Clone, Default)]
@@ -157,7 +156,11 @@ impl ScopeForm {
         let input = |value: String, window: &mut Window, cx: &mut Context<FoilApp>| {
             cx.new(|cx| InputState::new(window, cx).default_value(value))
         };
-        let tempo = input(session.tempo().bpm().to_string(), window, cx);
+        let tempo = input(
+            (session.tempo().initial_rate().bpm().round() as u16).to_string(),
+            window,
+            cx,
+        );
         let tempo_events = cx.subscribe(&tempo, |app, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 app.assistant.scope.tempo_explicit = true;

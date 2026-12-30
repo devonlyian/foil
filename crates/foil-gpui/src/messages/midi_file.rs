@@ -85,6 +85,9 @@ catalog! { "midi_file":
     pub const DELTA_TOO_LONG =
         "An event is too far from the previous event for a Standard MIDI File.",
         "이벤트 간격이 너무 길어 표준 MIDI 파일로 표현할 수 없습니다.";
+    pub const UNSUPPORTED_TIMING =
+        "MIDI cannot represent this song’s timing without changes.",
+        "이 곡의 템포와 박자를 MIDI에 그대로 저장할 수 없습니다.";
     pub const UNREPRESENTABLE_TEMPO =
         "The tempo cannot be represented.",
         "템포를 표현할 수 없습니다.";
@@ -192,6 +195,7 @@ pub fn file_error(
         MidiFileError::Empty => NO_EVENTS,
         MidiFileError::Delta => DELTA_TOO_LONG,
         MidiFileError::Tempo => UNREPRESENTABLE_TEMPO,
+        MidiFileError::Timing => UNSUPPORTED_TIMING,
         MidiFileError::NoteOrder {
             track,
             channel,

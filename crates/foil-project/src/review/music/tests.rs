@@ -12,8 +12,9 @@ use crate::{
             NoteInput, PIANO_NAME,
         },
         routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
+        timing::{Marker, MarkerBase, MarkerTrack, TimingChange, TimingEdit},
     },
-    time::TICKS_PER_SECOND,
+    time::{MeterChange, TICKS_PER_SECOND},
 };
 
 fn seconds(value: u64) -> Time {
@@ -202,11 +203,11 @@ fn music_added_instrument_includes_clip_and_notes_and_pure_tempo_edit_is_global(
     assert_eq!(row.key(), MusicChangeKey::Tempo);
     assert_eq!(
         row.before().unwrap().value,
-        MusicValue::Tempo(TempoMap::audio())
+        MusicValue::Tempo(TempoMap::audio().points().into())
     );
     assert_eq!(
         row.after().unwrap().value,
-        MusicValue::Tempo(session.tempo().clone())
+        MusicValue::Tempo(session.tempo().points().into())
     );
     assert_eq!(range(row.before()).time, Time::ZERO..seconds(1));
     assert_eq!(range(row.after()).time, Time::ZERO..seconds(2));
@@ -924,4 +925,41 @@ fn music_output_and_sidechain_changes_are_rows_apart_from_insert_state() {
     let changes = compare(&before, &session.song_snapshot());
     let row = changes.iter().find(|change| change.key() == key).unwrap();
     assert_eq!(row.after().unwrap().value, sidechain(Some(group), None));
+}
+
+#[test]
+fn tempo_map_meter_and_marker_columns_compare_apart_from_tempo() {
+    let mut session = Session::empty();
+    let old = session.song_snapshot();
+    let timing = |session: &mut Session, change| {
+        let edit = TimingEdit::new(session, change).unwrap();
+        session.execute(Command::Timing(Box::new(edit))).unwrap();
+    };
+    let meters = session
+        .tempo()
+        .with_meter(None, MeterChange::new(3, 3, 4).unwrap())
+        .unwrap();
+    timing(&mut session, TimingChange::Map(meters));
+    let marker = Marker::new(Uuid::new_v4(), "Chorus".into(), 3_840).unwrap();
+    let markers = MarkerTrack::new(MarkerBase::Musical, vec![marker]).unwrap();
+    timing(&mut session, TimingChange::Markers(markers.clone()));
+
+    // A time signature change is not a tempo change, and neither column is heard as a range.
+    let changes = compare(&old, &session.song_snapshot());
+    assert_eq!(changes.len(), 2);
+    let column = |key| changes.iter().find(|change| change.key() == key).unwrap();
+    let meter = column(MusicChangeKey::Meter);
+    let marked = column(MusicChangeKey::Markers);
+    assert_eq!(
+        meter.after().unwrap().value,
+        MusicValue::Meter(session.tempo().meters().into())
+    );
+    assert_eq!(marked.after().unwrap().value, MusicValue::Markers(markers));
+    // Bar 3 in 4/4, and the marker's own pulse.
+    assert_eq!(range(meter.after()), &pulses(session.tempo(), 7_680, 7_680));
+    assert_eq!(
+        range(marked.before()),
+        &pulses(session.tempo(), 3_840, 3_840)
+    );
+    assert_eq!(affected(&changes), AffectedMusic::default());
 }

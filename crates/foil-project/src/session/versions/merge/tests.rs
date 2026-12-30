@@ -1,7 +1,7 @@
 use super::{
     super::restore::tests::{
-        apply, arrangements, checkpoint, clip_edit, draw, keys, midi, note, note_at, parameter,
-        patch, phrase, piano, reopen, route, run, synth, unit,
+        apply, arrangements, checkpoint, clip_edit, draw, keys, map, marker, midi, note, note_at,
+        parameter, patch, phrase, piano, reopen, route, run, synth, timing, unit,
     },
     *,
 };
@@ -19,6 +19,7 @@ use crate::{
             tests::{band, freeze},
         },
         routing::RoutingOp,
+        timing::TimingChange,
     },
 };
 
@@ -584,6 +585,30 @@ fn choices_carry_over_to_a_plan_for_the_same_conflict() {
     assert_eq!(later.unresolved(), 1);
     assert_eq!(later.song().value(MASTER), Some(-6.));
     assert_eq!(later.song().value(gain), Some(-1.));
+}
+
+#[test]
+fn tempo_map_columns_merge_alone_and_conflict_with_themselves() {
+    let mut session = Session::empty();
+    let other = fork(&mut session, "Alternate");
+    edit(&mut session, other, |session| {
+        timing(session, TimingChange::Map(map(90., 4)));
+        timing(session, TimingChange::Markers(marker(3840)));
+    });
+    timing(&mut session, TimingChange::Map(map(120., 3)));
+
+    let ready = plan(&session, other);
+    assert_eq!(ready.unresolved(), 0);
+    assert_eq!(ready.song().tempo(), &map(90., 3));
+    assert_eq!(ready.song().markers().items().len(), 1);
+
+    timing(&mut session, TimingChange::Map(map(100., 3)));
+    let mut ready = plan(&session, other);
+    let (ix, conflict) = only_conflict(&ready);
+    assert_eq!(conflict.rows(), [Key::Tempo]);
+    assert!(!conflict.accepts(MergeChoice::Both));
+    ready.choose(ix, MergeChoice::Incoming).unwrap();
+    assert_eq!(ready.song().tempo(), &map(90., 3));
 }
 
 /// A phrase at bar 3 of the first track in both branches, and a slower tempo here.

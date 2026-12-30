@@ -60,10 +60,15 @@ pub(super) struct CapturedVersions {
     branches: Vec<BranchEntry<SongSnapshot>>,
     checkpoints: Vec<CheckpointEntry<SongSnapshot>>,
     references: Vec<Reference>,
+    tempo_view: Option<(u16, u16)>,
 }
 
 impl CapturedVersions {
-    pub(super) fn new(book: &VersionBook, working: &SongSnapshot) -> Self {
+    pub(super) fn new(
+        book: &VersionBook,
+        working: &SongSnapshot,
+        tempo_view: Option<(u16, u16)>,
+    ) -> Self {
         Self {
             project_id: book.project_id,
             active_branch: book.active,
@@ -95,6 +100,7 @@ impl CapturedVersions {
                 })
                 .collect(),
             references: book.references.clone(),
+            tempo_view,
         }
     }
 
@@ -152,6 +158,7 @@ impl CapturedVersions {
                     .collect::<Result<_, _>>()
             })
             .transpose()?;
+        root.tempo_view = self.tempo_view.map(TempoViewEntry::capture);
         let mut encoder = Encoder::default();
         let branches = self
             .branches
@@ -269,6 +276,12 @@ struct SongEntry {
     // Left out when empty, so that the digests of older songs stay valid.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     merged: Vec<CheckpointId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    timing: Option<TimingEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -382,6 +395,8 @@ impl SongEntry {
             }),
             references: None,
             versions: None,
+            timing: self.timing.clone(),
+            tempo_view: None,
         }
     }
 }
@@ -418,6 +433,7 @@ impl Encoder {
                 .map(|fx| self.intern_one(Object::Fx(fx)))
                 .transpose()?,
             merged: snapshot.0.merged.to_vec(),
+            timing: song.timing,
         };
         let (key, bytes) = digest(&entry)?;
         if let std::collections::btree_map::Entry::Vacant(slot) = self.songs.entry(key.clone()) {
@@ -674,6 +690,10 @@ impl VersionWire {
 
     pub(super) fn media_entries(&self) -> impl Iterator<Item = &MediaEntry> {
         self.objects.values().filter_map(Object::media)
+    }
+
+    pub(super) fn has_timing(&self) -> bool {
+        self.songs.values().any(|song| song.timing.is_some())
     }
 
     pub(super) fn has_fx(&self) -> bool {

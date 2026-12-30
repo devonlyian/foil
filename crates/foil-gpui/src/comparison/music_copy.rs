@@ -1,12 +1,13 @@
 use foil_audio::AuditionError;
 use foil_project::{
     review::music::{
-        CcProperty, ChangeSide, ChannelProperty, ClipProperty, ClipSource, MusicChangeKey,
-        MusicChangeKind, MusicValue, NoteProperty, TakeProperty,
+        CcProperty, ChangeSide, ChannelProperty, ClipProperty, ClipSource, MusicChange,
+        MusicChangeKey, MusicChangeKind, MusicRange, MusicValue, NoteProperty, TakeProperty,
     },
     session::{
         ChannelId, Param, Session, TakeKind,
         automation::Interpolation,
+        timing::{Marker, MarkerBase},
         versions::{PassagePlacement, SongSnapshot},
     },
     time::{TempoMap, TempoRate, Time, Transition},
@@ -268,6 +269,15 @@ catalog! { "changes":
     pub(super) const SOURCE = "Source", "소스";
     pub(super) const MIDI_CHANNEL = "MIDI channel", "MIDI 채널";
     pub(super) const TEMPO = "Tempo", "템포";
+    pub(super) const TIME_SIGNATURE = "Time signature", "박자";
+    pub(super) const MARKERS = "Markers", "마커";
+    pub(super) const NO_TEMPO_POINT = "No point", "점 없음";
+    pub(super) const NO_METER_CHANGE = "No change", "박자 변경 없음";
+    pub(super) const NO_MARKER = "No marker", "마커 없음";
+    pub(super) const MARKERS_AT_BARS = "Musical positions", "음악 위치 기준";
+    pub(super) const MARKERS_AT_TIMES = "Time positions", "절대 시간 기준";
+    pub(super) const CURVE = "Curve", "곡선";
+    pub(super) const MORE_DIFFERENCES = "{value} · {count} more", "{value} · 외 {count}건";
     pub(super) const TRACK_ORDER = "Track order", "트랙 순서";
     pub(super) const INSERT_POSITION = "Insert position", "인서트 위치";
     pub(super) const INSERT_SETTINGS = "Insert settings", "인서트 설정";
@@ -451,12 +461,70 @@ fn bpm_range(tempo: &TempoMap, pulses: &Range<u64>) -> String {
         .fold((f64::MAX, f64::MIN), |(low, high), bpm| {
             (low.min(bpm), high.max(bpm))
         });
-    let round = |bpm: f64| (bpm * 1000.).round() / 1000.;
-    let (low, high) = (round(low), round(high));
+    let (low, high) = (round_bpm(low), round_bpm(high));
     if low == high {
         low.to_string()
     } else {
         format!("{low}–{high}")
+    }
+}
+
+/// A BPM value at the precision a person can enter.
+fn round_bpm(bpm: f64) -> f64 {
+    (bpm * 1000.).round() / 1000.
+}
+
+/// The first key at which two lists, each strictly ordered by `key`, differ, and how many keys do.
+fn differences<T: PartialEq>(a: &[T], b: &[T], key: impl Fn(&T) -> u64) -> (Option<u64>, usize) {
+    let (mut i, mut j) = (0, 0);
+    let (mut first, mut count) = (None, 0);
+    while let Some(at) = a.get(i).into_iter().chain(b.get(j)).map(&key).min() {
+        let x = a.get(i).filter(|item| key(item) == at);
+        let y = b.get(j).filter(|item| key(item) == at);
+        i += usize::from(x.is_some());
+        j += usize::from(y.is_some());
+        if x != y {
+            first.get_or_insert(at);
+            count += 1;
+        }
+    }
+    (first, count)
+}
+
+/// Where a change to a map or the markers first differs, and how many positions differ.
+fn first_difference(change: &MusicChange) -> (Option<u64>, usize) {
+    let (Some(before), Some(after)) = (change.before(), change.after()) else {
+        return (None, 0);
+    };
+    match (&before.value, &after.value) {
+        (MusicValue::Tempo(a), MusicValue::Tempo(b)) => differences(a, b, |point| point.pulse()),
+        (MusicValue::Meter(a), MusicValue::Meter(b)) => differences(a, b, |meter| meter.bar()),
+        (MusicValue::Markers(a), MusicValue::Markers(b)) if a.base() == b.base() => {
+            differences(a.items(), b.items(), Marker::at)
+        }
+        _ => (None, 0),
+    }
+}
+
+/// The place a row names and reveals. A tempo row spans the song, so it narrows to the first
+/// point that differs, on `tempo`.
+pub(super) fn located(
+    change: &MusicChange,
+    side: &ChangeSide,
+    tempo: &TempoMap,
+) -> Option<MusicRange> {
+    if change.key() != MusicChangeKey::Tempo {
+        return side.range.clone();
+    }
+    let pulse = first_difference(change).0?;
+    let time = tempo.time_at_pulse(pulse).ok()?;
+    Some(MusicRange::new(time..time, Some(pulse..pulse)))
+}
+
+fn with_more(locale: Locale, value: String, differing: usize) -> String {
+    match differing.checked_sub(1) {
+        Some(count) if count > 0 => sentence!(locale, MORE_DIFFERENCES, value, count),
+        _ => value,
     }
 }
 
@@ -689,6 +757,8 @@ fn param(param: Param) -> Message {
 pub(super) fn property(key: MusicChangeKey) -> Message {
     match key {
         MusicChangeKey::Tempo => TEMPO,
+        MusicChangeKey::Meter => TIME_SIGNATURE,
+        MusicChangeKey::Markers => MARKERS,
         MusicChangeKey::Channel(ChannelId::Mastering, ChannelProperty::Presence) => {
             messages::mastering::MASTERING
         }
@@ -771,13 +841,66 @@ fn take_label(locale: Locale, kind: TakeKind) -> &'static str {
 }
 
 pub(super) fn value(
-    key: MusicChangeKey,
+    change: &MusicChange,
     side: &ChangeSide,
     tempo: &TempoMap,
     locale: Locale,
 ) -> String {
+    let key = change.key();
     match &side.value {
-        MusicValue::Tempo(tempo) => format!("{} BPM", tempo.bpm()),
+        MusicValue::Tempo(points) => {
+            let (first, differing) = first_difference(change);
+            let point = first.and_then(|pulse| points.iter().find(|point| point.pulse() == pulse));
+            let value = point.map_or_else(
+                || NO_TEMPO_POINT.in_locale(locale).to_owned(),
+                |point| {
+                    let bpm = round_bpm(point.rate().bpm());
+                    let (bend, end) = match point.transition() {
+                        Transition::Hold => return format!("{bpm} BPM"),
+                        Transition::Ramp { bend, end } => (bend, end),
+                        Transition::Section { bend, end, .. } => (bend, Some(end)),
+                    };
+                    let shape = if bend == 0 { LINEAR } else { CURVE }.in_locale(locale);
+                    match end {
+                        Some(end) => {
+                            format!("{bpm} → {} BPM · {shape}", round_bpm(end.bpm()))
+                        }
+                        None => format!("{bpm} BPM · {shape}"),
+                    }
+                },
+            );
+            with_more(locale, value, differing)
+        }
+        MusicValue::Meter(meters) => {
+            let (first, differing) = first_difference(change);
+            let value = first
+                .and_then(|bar| meters.iter().find(|meter| meter.bar() == bar))
+                .map_or_else(
+                    || NO_METER_CHANGE.in_locale(locale).to_owned(),
+                    |meter| format!("{}/{}", meter.numerator(), meter.denominator()),
+                );
+            with_more(locale, value, differing)
+        }
+        MusicValue::Markers(markers) => {
+            let (first, differing) = first_difference(change);
+            let Some(at) = first else {
+                // Only the time base differs.
+                let base = match markers.base() {
+                    MarkerBase::Musical => MARKERS_AT_BARS,
+                    MarkerBase::Seconds => MARKERS_AT_TIMES,
+                };
+                return base.in_locale(locale).into();
+            };
+            let value = markers
+                .items()
+                .iter()
+                .find(|marker| marker.at() == at)
+                .map_or_else(
+                    || NO_MARKER.in_locale(locale).to_owned(),
+                    |marker| marker.name().to_owned(),
+                );
+            with_more(locale, value, differing)
+        }
         MusicValue::Channel { name, .. }
         | MusicValue::Clip { name, .. }
         | MusicValue::Name(name) => name.to_string(),

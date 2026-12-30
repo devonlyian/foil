@@ -141,7 +141,7 @@ fn bars_from_a_faster_version_keep_beats_for_notes_and_duration_for_audio() {
         .find(|clip| clip.time_range().unwrap().start.ticks() == start && clip.is_audio())
         .unwrap();
     assert_eq!(brought.source_time_range(), Some(placement.source));
-    assert_eq!(session.tempo().bpm(), 92);
+    assert_eq!(session.tempo().initial_rate().bpm(), 92.);
     assert_eq!(session.history().past().len(), edits + 1);
     reopen(&session);
     session.execute(Command::Undo).unwrap();

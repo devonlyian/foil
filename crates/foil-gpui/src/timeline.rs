@@ -10,7 +10,10 @@ use std::{
 
 use foil_project::{
     review::{Row, Status},
-    session::{BARS, Channel, ChannelId, Clip, ClipId, Command, Material, Param, RANGE, Session},
+    session::{
+        BARS, Channel, ChannelId, Clip, ClipId, Command, Material, Param, RANGE, Session,
+        timing::MarkerBase,
+    },
     time::{MIDI_PPQ, TICKS_PER_SECOND, TempoMap, Time},
 };
 
@@ -258,6 +261,7 @@ pub(crate) struct Viewport {
     play_end: f64,
     take_end: f64,
     recording_end: f64,
+    marker_end: f64,
     /// Bar line at or after all content and map changes; outside the demo, panning
     /// reaches one view past it.
     content_end: f64,
@@ -288,6 +292,7 @@ impl Viewport {
             play_end: if demo { DETAIL_END } else { 0. },
             take_end: 0.,
             recording_end: 0.,
+            marker_end: 0.,
             content_end: 0.,
             scale: AxisScale::default(),
         }
@@ -313,6 +318,7 @@ impl Viewport {
             .play_end
             .max(self.take_end)
             .max(self.recording_end)
+            .max(self.marker_end)
             .max(last_tempo.max(last_meter) as f64 / MIDI_PPQ as f64);
         // Project ticks may put an end that sits on a bar line just past it.
         let pulse = (end * MIDI_PPQ as f64 - 1e-6).ceil().max(0.) as u64;
@@ -747,12 +753,26 @@ impl Timeline {
                 .iter()
                 .map(|take| tempo.beat_at(take.time_range().end))
                 .fold(0., f64::max);
-            self.viewport.refresh_end(tempo);
-            self.viewport.first = self
-                .viewport
-                .first
-                .min(self.viewport.pan_end() - self.viewport.span);
+            self.refresh_markers(session);
         }
+    }
+
+    pub(crate) fn refresh_markers(&mut self, session: &Session) {
+        let markers = session.markers();
+        let tempo = session.tempo();
+        self.viewport.marker_end =
+            markers
+                .items()
+                .last()
+                .map_or(0., |marker| match markers.base() {
+                    MarkerBase::Musical => marker.at() as f64 / MIDI_PPQ as f64,
+                    MarkerBase::Seconds => tempo.beat_at(Time::from_ticks(marker.at())),
+                });
+        self.viewport.refresh_end(tempo);
+        self.viewport.first = self
+            .viewport
+            .first
+            .min(self.viewport.pan_end() - self.viewport.span);
     }
 
     pub(crate) fn waveform_zoom_db(&self) -> f32 {

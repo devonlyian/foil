@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{
     routing::{RouteKind, route_edges},
-    versions::{BranchId, Counters, SongSnapshot},
+    versions::SongSnapshot,
     *,
 };
 use crate::time::TimeError;
@@ -112,39 +112,6 @@ impl PrintPart {
         Ok(ticks
             .div_ceil(frame_ticks)
             .saturating_sub(frames.end - frames.start))
-    }
-}
-
-/// The working copy a print was prepared from. Any change since makes the print stale.
-#[derive(Debug, Clone)]
-struct Base {
-    origin: u64,
-    revision: u64,
-    project: Uuid,
-    branch: BranchId,
-    counters: Counters,
-    song: SongSnapshot,
-}
-
-impl Base {
-    fn read(session: &Session) -> Self {
-        Self {
-            origin: session.origin(),
-            revision: session.revision(),
-            project: session.versions().project_id(),
-            branch: session.versions().active_branch(),
-            counters: Counters::read(session),
-            song: session.song_snapshot(),
-        }
-    }
-
-    fn is_current(&self, session: &Session) -> bool {
-        self.origin == session.origin()
-            && self.revision == session.revision()
-            && self.project == session.versions().project_id()
-            && self.branch == session.versions().active_branch()
-            && self.counters == Counters::read(session)
-            && self.song.matches(session)
     }
 }
 

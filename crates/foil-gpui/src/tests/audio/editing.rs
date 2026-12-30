@@ -113,7 +113,10 @@ async fn transport_tempo_commits_once_and_undo_redo_preserve_wav_time(cx: &mut T
     cx.run_until_parked();
     act(cx, h, |w, cx| {
         assert_eq!(w.find("tempo-input").value(), Some("0"));
-        assert_eq!(view.read(cx).session.tempo().bpm(), 120);
+        assert_eq!(
+            view.read(cx).session.tempo().initial_rate().bpm().round() as u16,
+            120
+        );
         w.press("escape", cx);
         assert!(w.try_find("tempo-input").is_none());
         assert_eq!(w.find("tempo").focused(), Some(true));
@@ -127,7 +130,10 @@ async fn transport_tempo_commits_once_and_undo_redo_preserve_wav_time(cx: &mut T
     });
     cx.run_until_parked();
     act(cx, h, |w, cx| {
-        assert_eq!(view.read(cx).session.tempo().bpm(), 120);
+        assert_eq!(
+            view.read(cx).session.tempo().initial_rate().bpm().round() as u16,
+            120
+        );
         assert!(w.find("tempo-input").visible());
         w.press("escape", cx);
     });
@@ -147,13 +153,16 @@ async fn transport_tempo_commits_once_and_undo_redo_preserve_wav_time(cx: &mut T
 
         w.press("enter", cx);
         w.input("92", cx);
-        assert_eq!(view.read(cx).session.tempo().bpm(), 120);
+        assert_eq!(
+            view.read(cx).session.tempo().initial_rate().bpm().round() as u16,
+            120
+        );
         w.press("enter", cx);
     });
     cx.run_until_parked();
     act(cx, h, |w, cx| {
         let app = view.read(cx);
-        assert_eq!(app.session.tempo().bpm(), 92);
+        assert_eq!(app.session.tempo().initial_rate().bpm().round() as u16, 92);
         assert_eq!(app.session.history().past().len(), 2);
         assert!(matches!(
             app.session.history().past().last(),
@@ -165,13 +174,13 @@ async fn transport_tempo_commits_once_and_undo_redo_preserve_wav_time(cx: &mut T
         w.press(UNDO, cx);
 
         let app = view.read(cx);
-        assert_eq!(app.session.tempo().bpm(), 120);
+        assert_eq!(app.session.tempo().initial_rate().bpm().round() as u16, 120);
         assert_eq!(w.find("tempo").label(), Some("Edit tempo · 120 BPM"));
         assert_clip(app, clip, track, 0. ..2., 0. ..2.);
         w.press(REDO, cx);
 
         let app = view.read(cx);
-        assert_eq!(app.session.tempo().bpm(), 92);
+        assert_eq!(app.session.tempo().initial_rate().bpm().round() as u16, 92);
         assert_eq!(w.find("tempo").label(), Some("Edit tempo · 92 BPM"));
         assert_clip(app, clip, track, 0. ..2., 0. ..2.);
     });

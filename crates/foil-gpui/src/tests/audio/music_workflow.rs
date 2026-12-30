@@ -106,7 +106,7 @@ fn set_tempo(cx: &mut TestAppContext, h: AnyWindowHandle, view: &Entity<FoilApp>
     cx.update(|cx| {
         let session = &view.read(cx).session;
         assert!(session.clips().is_empty());
-        assert_eq!(session.tempo().bpm(), BPM);
+        assert_eq!(session.tempo().initial_rate().bpm().round() as u16, BPM);
     });
 }
 
@@ -316,7 +316,7 @@ async fn reopen_and_export(
         let session = &view.read(cx).session;
         assert_eq!(session.versions().current().name(), "Quiet");
         assert_eq!(session.clips()[0].pulse_range(), Some(0..END));
-        assert_eq!(session.tempo().bpm(), BPM);
+        assert_eq!(session.tempo().initial_rate().bpm().round() as u16, BPM);
         assert_eq!(
             session.end_time(),
             session.tempo().time_at_pulse(END).unwrap()
@@ -371,7 +371,7 @@ async fn reopen_and_export(
     act(cx, h, |w, cx| w.click("confirm-midi-import", cx));
     cx.update(|cx| {
         let session = &view.read(cx).session;
-        assert_eq!(session.tempo().bpm(), BPM);
+        assert_eq!(session.tempo().initial_rate().bpm().round() as u16, BPM);
         assert_eq!(session.clips()[0].pulse_range(), Some(0..END));
         let events = |notes: &[MidiNote]| notes.iter().copied().map(note_json).collect::<Vec<_>>();
         assert_eq!(events(&midi_notes(session)), events(edited));

@@ -13,7 +13,7 @@ use foil_project::session::{
 use super::*;
 use crate::{
     EffectSlotState, MidiMessage, RecordSchedule, RecordingDestination, RecordingEnd,
-    recording::RecordingJournal,
+    project::tests::set_tempo_points, recording::RecordingJournal,
 };
 
 const RATE: u32 = 48_000;
@@ -671,4 +671,47 @@ fn tempo_map_midi_record_recovers_the_live_pulses_at_the_project_tempo() {
     assert_eq!((pass.start_pulse(), pass.length_pulses()), (960, 2880));
     let note = &pass.notes()[0];
     assert_eq!((note.start_pulse, note.duration_pulses), (960, 960));
+}
+
+#[test]
+fn tempo_map_midi_record_recovers_a_note_held_across_a_tempo_change() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::empty();
+    let edit = MidiEdit::new(
+        &session,
+        vec![MidiOp::AddTrack {
+            name: "Piano".into(),
+            clips: Vec::new(),
+        }],
+    );
+    session.execute(Command::Midi(edit)).unwrap();
+    // 120 BPM for one second, then 60 BPM.
+    set_tempo_points(&mut session, &[(0, 120.), (1_920, 60.)]);
+    let route = MidiInputRoute {
+        track: session.channels()[0].id(),
+        source: MidiInputSource::ComputerKeyboard,
+        channel: None,
+        monitor: false,
+        mode: MidiRecordMode::Merge,
+    };
+    let schedule = RecordSchedule::new(Time::ZERO, None, None, 0, false);
+    let mut driver = Driver::start_session(root.path(), schedule, session, route);
+    driver.input(BEAT, [0x90, 69, 96]);
+    driver.input(4 * BEAT, [0x80, 69, 0]);
+    driver.advance(6 * BEAT);
+    let result = driver.stop();
+    let live = result.midi_passes.clone();
+    drop(result);
+    let recovered = RecordingJournal::new(root.path().join("recovery"))
+        .leftovers()
+        .pop()
+        .unwrap()
+        .unwrap()
+        .recover()
+        .unwrap();
+    assert_eq!(recovered.summary().midi_passes, live);
+    let pass = &recovered.summary().midi_passes[0].pass;
+    assert_eq!((pass.start_pulse(), pass.length_pulses()), (0, 3_840));
+    let note = &pass.notes()[0];
+    assert_eq!((note.start_pulse, note.duration_pulses), (960, 1_920));
 }

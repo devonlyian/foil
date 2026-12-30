@@ -18,7 +18,7 @@ fn empty_session_only_has_master_and_rejects_edits_to_unknown_objects() {
         [ChannelId::Master]
     );
     assert_eq!(session.end_time(), Time::ZERO);
-    assert_eq!(session.tempo().bpm(), 120);
+    assert_eq!(session.tempo().initial_rate().bpm(), 120.);
     assert!(!session.dirty());
     let missing = ChannelId::Track(42);
     assert!(session.channel(missing).is_none());

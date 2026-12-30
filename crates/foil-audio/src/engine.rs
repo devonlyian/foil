@@ -6057,4 +6057,47 @@ mod tests {
         assert_ne!(layout(&driver), before);
         assert!(driver.engine.client.mix.tempo == mix.tempo);
     }
+
+    #[test]
+    fn tempo_map_edit_reinstalls_the_song_and_a_marker_edit_does_not() {
+        use crate::project::tests::{add_piano, set_marker, set_tempo_points};
+        use foil_project::session::midi::{MidiClipInput, NoteInput};
+
+        let mut session = Session::empty();
+        add_piano(
+            &mut session,
+            MidiClipInput::new(
+                "Part",
+                0,
+                7_680,
+                vec![NoteInput::new(0, 69, 3_840, 960, 100)],
+                vec![],
+            ),
+        );
+        let (mut engine, mut output) = AudioEngine::with_manual_output(HZ).unwrap();
+        engine.set_project(&session).unwrap();
+        let layout = |engine: &AudioEngine| {
+            let plan = engine.client.request.plan.as_ref().unwrap();
+            plan.controls.layout.id
+        };
+        let installed = layout(&engine);
+
+        set_marker(&mut session, "Chorus", 3_840);
+        engine.apply_arrangement(&session, None).unwrap();
+        assert_eq!(layout(&engine), installed);
+
+        // The note moves from two seconds to one second plus two 60 BPM quarters.
+        set_tempo_points(&mut session, &[(0, 120.), (1_920, 60.)]);
+        engine.apply_arrangement(&session, None).unwrap();
+        assert_ne!(layout(&engine), installed);
+        engine.play().unwrap();
+        let mut pcm = vec![[0.; 2]; 4 * HZ as usize];
+        for block in pcm.chunks_mut(512) {
+            while output.pump() {}
+            output.render(block.as_flattened_mut(), 2);
+        }
+        let onset = 3 * HZ as usize;
+        assert!(pcm[..onset].iter().all(|frame| *frame == [0.; 2]));
+        assert!(pcm[onset..onset + 64].iter().any(|frame| *frame != [0.; 2]));
+    }
 }

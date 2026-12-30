@@ -28,16 +28,18 @@ pub const EXTENSION: &str = "foil";
 pub const RECOVERY_EXTENSION: &str = "foil-recovery";
 pub const MEDIA_DIR: &str = "media";
 const FORMAT: &str = "foil-project";
-const FORMAT_VERSION: u32 = 24;
+const FORMAT_VERSION: u32 = 25;
 const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const RECORDINGS_DIR: &str = "recordings";
 const RENDERS_DIR: &str = "renders";
 
 mod fx;
+mod timing;
 mod versions;
 pub use fx::ChannelRef;
 use fx::{EncodedState, FxWire};
+use timing::{TempoViewEntry, TimingEntry, initial_bpm};
 use versions::{CapturedVersions, VersionWire};
 
 /// A cheap in-memory capture, or a decoded project file awaiting media resolution.
@@ -82,8 +84,12 @@ impl ProjectFile {
         Self(ProjectContents::Wire(Box::new(wire)), None)
     }
 
-    pub(super) fn capture(song: SongSnapshot, book: &VersionBook) -> Result<Self, StorageError> {
-        let versions = CapturedVersions::new(book, &song);
+    pub(super) fn capture(
+        song: SongSnapshot,
+        book: &VersionBook,
+        tempo_view: Option<(u16, u16)>,
+    ) -> Result<Self, StorageError> {
+        let versions = CapturedVersions::new(book, &song, tempo_view);
         versions.validate_paths(&song)?;
         Ok(Self(
             ProjectContents::Captured(song, Arc::new(versions)),
@@ -239,6 +245,19 @@ struct ProjectWire {
         skip_serializing_if = "Option::is_none"
     )]
     versions: Option<VersionWire>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    timing: Option<TimingEntry>,
+    /// A view setting of the project, not part of any song.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    tempo_view: Option<TempoViewEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1058,8 +1077,10 @@ impl Session {
         if self.is_demo() {
             return Err(StorageError::Demo);
         }
-        Ok(ProjectFile::capture(self.song_snapshot(), &self.versions)?
-            .with_media_home(self.media_home.as_deref()))
+        Ok(
+            ProjectFile::capture(self.song_snapshot(), &self.versions, self.tempo_view)?
+                .with_media_home(self.media_home.as_deref()),
+        )
     }
 
     pub fn from_project_file(
@@ -1083,7 +1104,9 @@ impl Session {
             return Err(StorageError::Invalid("media list does not match"));
         }
         let object_sources = sources.split_off(file.media.len());
+        let tempo_view = file.tempo_view.map(TempoViewEntry::open).transpose()?;
         let mut session = file.into_session(project_dir, sources)?;
+        session.tempo_view = tempo_view;
         session.media_home = project_dir.map(Path::to_owned);
         if let Some(versions) = versions {
             versions.install(&mut session, project_dir, object_sources)?;
@@ -1238,7 +1261,7 @@ impl SongSnapshot {
             format_version: FORMAT_VERSION,
             saved_with: env!("CARGO_PKG_VERSION").into(),
             ticks_per_second: TICKS_PER_SECOND,
-            tempo_bpm: self.tempo().bpm(),
+            tempo_bpm: initial_bpm(self.tempo()),
             next_track_id: counters.next_track_id,
             next_clip_id: counters.next_clip_id,
             next_media_id: counters.next_media_id,
@@ -1287,6 +1310,8 @@ impl SongSnapshot {
             fx: FxWire::capture(self),
             references: None,
             versions: None,
+            timing: TimingEntry::capture(self.tempo(), self.markers()),
+            tempo_view: None,
         })
     }
 }
@@ -1423,7 +1448,7 @@ impl ProjectWire {
             return Err(StorageError::Invalid("clips overlap on a track"));
         }
 
-        let tempo = TempoMap::with_bpm(file.tempo_bpm);
+        let (tempo, markers) = TimingEntry::open(file.timing.take(), file.tempo_bpm)?;
         let mut midi_takes = file.midi_takes.take().unwrap_or_default();
         midi_takes.sort_unstable_by_key(|take| take.id);
         if midi_takes.windows(2).any(|pair| pair[0].id == pair[1].id)
@@ -1474,6 +1499,7 @@ impl ProjectWire {
 
         let mut session = Session::empty();
         session.tempo = tempo.clone();
+        session.markers = markers;
         session.next_channel = file.next_track_id;
         session.next_clip = file.next_clip_id;
         session.next_media = file.next_media_id;
@@ -1955,6 +1981,15 @@ impl ProjectWire {
         {
             return Err(StorageError::Invalid(
                 "legacy project contains muted MIDI clips",
+            ));
+        }
+        if self.format_version < 25
+            && (self.timing.is_some()
+                || self.tempo_view.is_some()
+                || self.versions.as_ref().is_some_and(VersionWire::has_timing))
+        {
+            return Err(StorageError::Invalid(
+                "legacy project contains tempo map data",
             ));
         }
         if self.format_version == 1 {

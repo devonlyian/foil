@@ -10,6 +10,7 @@ use foil_project::{
         editing::ClipAction,
         print::PrintAction,
         routing::{RoutingAction, RoutingDelta},
+        timing::TimingAction,
         versions::{
             Checkpoint, PassageError, RestoreScope, RestoreSource, VersionError, VersionReason,
         },
@@ -153,6 +154,9 @@ catalog! { "history":
     const PRINT_TRACKS = "{action} · {count} tracks", "{action} · 트랙 {count}개";
     const BRING_BARS = "Bring bars from {label}", "{label}에서 마디 가져오기";
     const TEMPO_EDIT = "Tempo · {before} → {after} BPM", "템포 · {before} → {after} BPM";
+    const TEMPO_MAP_EDIT = "Edit tempo map", "템포 맵 편집";
+    const METER_EDIT = "Edit time signature", "박자 편집";
+    const MARKER_EDIT = "Edit markers", "마커 편집";
     const ADD_INSTRUMENT_TRACK = "Add instrument track · {track}", "악기 트랙 추가 · {track}";
     const EDIT_MIDI_CLIP = "Edit MIDI · {clip}", "MIDI 편집 · {clip}";
     const EDIT_MIDI_CLIPS = "Edit {count} MIDI clips", "MIDI 클립 {count}개 편집";
@@ -345,7 +349,7 @@ fn clip_name(session: &Session, id: ClipId) -> Cow<'_, str> {
                 .chain(history.future())
                 .find_map(|edit| match edit {
                     Edit::Import(delta) => delta.clips().iter().find(|clip| clip.id() == id),
-                    Edit::Midi(delta) | Edit::Tempo(delta) => delta
+                    Edit::Midi(delta) => delta
                         .before()
                         .iter()
                         .chain(delta.after())
@@ -613,15 +617,25 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 tracks => sentence!(locale, PRINT_TRACKS, action, count = tracks.len()),
             }
         }
+        Edit::Tempo(delta) if matches!(delta.action(), TimingAction::Meter) => {
+            METER_EDIT.in_locale(locale).into()
+        }
         Edit::Tempo(delta) => {
             let (before, after) = delta.tempo();
-            sentence!(
-                locale,
-                TEMPO_EDIT,
-                before = before.bpm(),
-                after = after.bpm()
-            )
+            let (before, after) = (before.initial_rate(), after.initial_rate());
+            // A later point can change while the song still starts at the same tempo.
+            if before == after {
+                TEMPO_MAP_EDIT.in_locale(locale).into()
+            } else {
+                sentence!(
+                    locale,
+                    TEMPO_EDIT,
+                    before = before.bpm(),
+                    after = after.bpm()
+                )
+            }
         }
+        Edit::Markers(_) => MARKER_EDIT.in_locale(locale).into(),
         Edit::Midi(delta) => {
             if let Some(track) = delta.recording_track() {
                 return format!(
@@ -640,7 +654,11 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
             };
             let (before, after) = delta.tempo();
             if before != after {
-                format!("{label} · {} → {} BPM", before.bpm(), after.bpm())
+                format!(
+                    "{label} · {} → {} BPM",
+                    before.initial_rate().bpm(),
+                    after.initial_rate().bpm()
+                )
             } else {
                 label
             }

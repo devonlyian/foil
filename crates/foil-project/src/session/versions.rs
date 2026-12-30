@@ -159,6 +159,7 @@ impl Counters {
 #[derive(Debug, Clone)]
 pub(super) struct Song {
     pub(super) tempo: TempoMap,
+    pub(super) markers: timing::MarkerTrack,
     pub(super) end_time: Time,
     pub(super) counters: Counters,
     pub(super) channels: Arc<Vec<Channel>>,
@@ -187,6 +188,9 @@ impl SongSnapshot {
 
     pub fn tempo(&self) -> &TempoMap {
         &self.0.tempo
+    }
+    pub fn markers(&self) -> &timing::MarkerTrack {
+        &self.0.markers
     }
     pub fn end_time(&self) -> Time {
         self.0.end_time
@@ -276,6 +280,7 @@ impl SongSnapshot {
             Arc::ptr_eq(before, after) || before == after
         }
         self.0.tempo == session.tempo
+            && self.0.markers == session.markers
             && same(&self.0.channels, &session.channels)
             && same(&self.0.mix, &session.mix)
             && same(&self.0.crossfades, &session.crossfades)
@@ -758,6 +763,7 @@ enum TransitionKind {
 #[derive(Debug)]
 pub struct VersionTransition {
     origin: u64,
+    tempo_view: Option<(u16, u16)>,
     revision: u64,
     generation: u64,
     proposal_permission_generation: Option<u64>,
@@ -793,7 +799,7 @@ impl VersionTransition {
         self.book.generation != self.generation
     }
     pub fn project_file(&self) -> Result<ProjectFile, storage::StorageError> {
-        ProjectFile::capture(self.song.clone(), &self.book)
+        ProjectFile::capture(self.song.clone(), &self.book, self.tempo_view)
     }
 }
 
@@ -817,6 +823,7 @@ impl Session {
     pub fn song_snapshot(&self) -> SongSnapshot {
         SongSnapshot(Arc::new(Song {
             tempo: self.tempo.clone(),
+            markers: self.markers.clone(),
             end_time: self.end_time,
             counters: Counters::read(self),
             channels: self.channels.clone(),
@@ -836,6 +843,7 @@ impl Session {
     pub(super) fn install_song(&mut self, snapshot: &SongSnapshot) {
         let song = &snapshot.0;
         self.tempo = song.tempo.clone();
+        self.markers.clone_from(&song.markers);
         self.end_time = song.end_time;
         self.channels.clone_from(&song.channels);
         self.clips.clone_from(&song.clips);
@@ -1123,6 +1131,7 @@ impl Session {
         }
         Ok(VersionTransition {
             origin: self.origin,
+            tempo_view: self.tempo_view,
             revision: self.revision,
             generation: self.versions.generation,
             proposal_permission_generation: None,

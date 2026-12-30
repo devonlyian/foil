@@ -7,7 +7,7 @@ use super::{
     },
     *,
 };
-use crate::time::{TempoMap, TempoPoint, TempoRate, Transition};
+use crate::time::{MeterChange, TempoMap, TempoPoint, TempoRate, Transition};
 
 mod mix;
 
@@ -408,7 +408,7 @@ fn proposal_follow_up_edits_provisional_music_and_keeps_original_checkpoint() {
         )))
         .unwrap();
     assert_eq!(session.approvals()[0].request_id(), request_id);
-    assert_eq!(session.tempo().bpm(), 92);
+    assert_eq!(session.tempo().initial_rate().bpm(), 92.);
 }
 
 #[test]
@@ -698,6 +698,24 @@ fn tempo_map_proposal_cannot_flatten_tempo_changes_or_a_fractional_tempo() {
 }
 
 #[test]
+fn tempo_map_change_of_time_signature_conflicts_with_a_pending_proposal() {
+    let mut session = Session::empty();
+    let scope = EditScope::new(
+        request(&session, 0..1_920),
+        [ProposalOperation::CreateInstrument],
+    );
+    let proposal = propose(&session, &scope, vec![instrument("Verse")]).unwrap();
+    let meters = session
+        .tempo
+        .with_meter(Some(1), MeterChange::new(1, 3, 4).unwrap())
+        .unwrap();
+    session.tempo = meters;
+    session.revision += 1;
+    let revalidation = proposal.revalidate_against(&session).unwrap();
+    assert!(revalidation.proposal.is_none());
+}
+
+#[test]
 fn proposal_new_track_and_tempo_are_one_group_and_keep_row_identity_in_subset_preview() {
     let mut session = Session::empty();
     let scope = EditScope::new(
@@ -735,7 +753,7 @@ fn proposal_new_track_and_tempo_are_one_group_and_keep_row_identity_in_subset_pr
             BTreeSet::from([groups[0].id()]),
         )))
         .unwrap();
-    assert_eq!(session.tempo().bpm(), 92);
+    assert_eq!(session.tempo().initial_rate().bpm(), 92.);
     assert_eq!(session.channels()[0].name(), "Verse");
     session.execute(Command::Undo).unwrap();
     assert!(session.clips().is_empty());

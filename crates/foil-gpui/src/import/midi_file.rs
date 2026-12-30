@@ -1,12 +1,9 @@
-use foil_project::{
-    session::{
-        MAX_SOURCE_TRACKS,
-        midi::{
-            MidiEdit, MidiOp,
-            smf::{MidiImport, read_smf_file},
-        },
+use foil_project::session::{
+    MAX_SOURCE_TRACKS,
+    midi::{
+        MidiEdit, MidiOp,
+        smf::{MidiImport, read_smf_file},
     },
-    time::{MIDI_PPQ, TempoMap},
 };
 
 use super::*;
@@ -186,14 +183,15 @@ impl FoilApp {
     ) -> AnyElement {
         let p = palette(cx);
         let locale = Locale::get(cx);
-        let beat = dialog.pulse / MIDI_PPQ;
-        let beats_per_bar = u64::from(TempoMap::BEATS_PER_BAR);
+        let position = self.session.tempo().position(dialog.pulse);
         let summary = midi::target(
             locale,
-            beat / beats_per_bar + 1,
-            beat % beats_per_bar + 1,
-            dialog.pulse % MIDI_PPQ,
-            dialog.tempo.unwrap_or(self.session.tempo().bpm()),
+            position.bar(),
+            u64::from(position.beat()),
+            u64::from(position.offset()),
+            dialog
+                .tempo
+                .unwrap_or(self.session.tempo().initial_rate().bpm().round() as u16),
             dialog.tempo.is_some(),
         );
         let files = dialog.files.iter().map(|file| {

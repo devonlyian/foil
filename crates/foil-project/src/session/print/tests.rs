@@ -10,6 +10,8 @@ use crate::session::{
     routing::{PluginKey, RoutingOp},
 };
 
+use crate::time::{TempoPoint, TempoRate, Transition};
+
 const RATE: u32 = 48_000;
 
 pub(in crate::session) fn route(session: &mut Session, op: RoutingOp) {
@@ -800,6 +802,35 @@ fn hidden_midi_follows_the_tempo_and_limits_it() {
     let keys = session.channels()[0].id();
     freeze(&mut session, &[keys]);
     assert!(session.execute(Command::SetTempo(1)).is_err());
+}
+
+#[test]
+fn tempo_map_retimes_hidden_midi_through_later_changes() {
+    let (mut session, [_, keys]) = band();
+    let before = session.song_snapshot();
+    freeze(&mut session, &[keys]);
+    let rate = |bpm| TempoRate::from_bpm(bpm).unwrap();
+    let map = TempoMap::new(
+        vec![
+            TempoPoint::new(0, rate(120.), Transition::Hold),
+            TempoPoint::new(480, rate(60.), Transition::Hold),
+        ],
+        session.tempo().meters().to_vec(),
+    )
+    .unwrap();
+    let delta = session.prepare_tempo(&map).unwrap();
+    session.write_midi(&delta, true);
+    unfreeze(&mut session, &[keys]).unwrap();
+    for id in on(&session, keys) {
+        let clip = session.clip(id).unwrap();
+        let old = before.clips().iter().find(|old| old.id() == id).unwrap();
+        let pulses = old.pulse_range().unwrap();
+        assert_eq!(clip.pulse_range(), Some(pulses.clone()));
+        assert_eq!(
+            clip.time_range(),
+            Some(map.time_at_pulse(pulses.start).unwrap()..map.time_at_pulse(pulses.end).unwrap())
+        );
+    }
 }
 
 #[test]

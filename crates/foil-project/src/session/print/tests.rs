@@ -1403,3 +1403,84 @@ fn parts_that_feed_something_before_the_fader_refuse_a_selection_print() {
         Err(EditError::PrintSends(id)) if id == keys
     ));
 }
+
+#[test]
+fn tempo_map_review_switching_a_frozen_tracks_tempo_mode_is_not_an_edit() {
+    let (mut session, ids) = tracks(1);
+    let track = ids[0];
+    time_edit(
+        &mut session,
+        TimingChange::TrackMode(track, AudioTempo::Fixed),
+    );
+    let before = session.song_snapshot();
+    freeze(&mut session, &[track]);
+    for mode in [AudioTempo::Follow, AudioTempo::Stretch] {
+        time_edit(&mut session, TimingChange::TrackMode(track, mode));
+        assert!(!session.keeps_frozen_edits(track), "{mode:?}");
+    }
+    unfreeze(&mut session, &[track]).unwrap();
+    assert_same(&before, &session);
+}
+
+#[test]
+fn tempo_map_review_a_tempo_change_cannot_break_a_hidden_crossfade() {
+    let (mut session, ids) = tracks(1);
+    let track = ids[0];
+    time_edit(
+        &mut session,
+        TimingChange::TrackMode(track, AudioTempo::Fixed),
+    );
+    // Two four-second pieces of eight-second files, with unused source on the joined sides.
+    let placement = Placement::Sequence {
+        target: Some(track),
+    };
+    for (name, start) in [("left.wav", 10), ("right.wav", 30)] {
+        let wav = source(name, RATE, 8 * u64::from(RATE));
+        add(&mut session, vec![wav], at(start), placement);
+    }
+    let [left, right] = [session.clips()[1].id(), session.clips()[2].id()];
+    for (clip, edge, seconds) in [
+        (left, Edge::End, 14),
+        (right, Edge::Start, 32),
+        (right, Edge::End, 36),
+    ] {
+        let trim = Operation::Trim {
+            clip,
+            edge,
+            at: at(seconds),
+        };
+        edit(&mut session, trim);
+    }
+    let shift = Operation::Move {
+        selection: Selection::Clips(vec![right]),
+        at: at(14),
+        track,
+    };
+    edit(&mut session, shift);
+    let crossfade = Operation::SetCrossfade {
+        left,
+        right,
+        duration: at(3),
+    };
+    edit(&mut session, crossfade);
+    time_edit(
+        &mut session,
+        TimingChange::TrackMode(track, AudioTempo::Stretch),
+    );
+    let media: Vec<_> = session.media_sources().iter().map(|m| m.id()).collect();
+    for media in media {
+        let file = FileTiming::Constant(TempoRate::from_bpm(120.).unwrap());
+        time_edit(&mut session, TimingChange::File(media, Some(file)));
+    }
+    freeze(&mut session, &[track]);
+
+    // At four times the tempo each hidden piece is shorter than its half of the transition.
+    let fast = TimingChange::Map(TempoMap::with_bpm(480));
+    assert_eq!(
+        TimingEdit::new(&session, fast).unwrap_err(),
+        EditError::TimingFade(left, right)
+    );
+    time_edit(&mut session, TimingChange::Map(TempoMap::with_bpm(150)));
+    unfreeze(&mut session, &[track]).unwrap();
+    assert!(session.valid_fades());
+}

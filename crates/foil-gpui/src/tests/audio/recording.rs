@@ -313,6 +313,50 @@ async fn history_blocks_branch_switch_from_recording_permission_through_result(
 }
 
 #[gpui_kit::test]
+async fn tempo_map_review_inspector_override_then_clear_restores_take_clock(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, mut output) = open_recording(cx, dir.path()).await;
+    let track = add_track(cx, h, &view);
+    act(cx, h, |w, cx| w.press("r", cx));
+    choose_input(cx, h, false);
+    arm(cx, h, track);
+    act(cx, h, |w, cx| w.click("record", cx));
+    cx.run_until_parked();
+    drive(&mut output, BEAT_FRAMES);
+    act(cx, h, |w, cx| w.click("stop", cx));
+    pump_record(&mut output);
+    wait_finished(cx, h, &view).await;
+    act(cx, h, |w, cx| {
+        let id = view.read(cx).session.clips()[0].id();
+        w.click(format!("timeline-clip-{id:?}"), cx);
+        w.press("f4", cx);
+    });
+    cx.run_until_parked();
+    let recorded = act(cx, h, |w, cx| {
+        let label = w.find("file-tempo").label().unwrap().to_owned();
+        assert!(label.contains("Recorded"), "{label}");
+        w.click("file-tempo", cx);
+        let impact = w.find("timing-form-impact").label().unwrap().to_owned();
+        assert!(impact.contains("Clips: 1 · Takes: 1"), "{impact}");
+        w.input("90", cx);
+        w.press("enter", cx);
+        label
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(w.find("file-tempo").label().unwrap().contains("90.00 BPM"));
+        w.click("file-tempo", cx);
+        w.click("timing-form-clear", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, _| {
+        assert_eq!(w.find("file-tempo").label(), Some(recorded.as_str()));
+    });
+}
+
+#[gpui_kit::test]
 async fn records_loop_passes_and_comps_a_selected_take_through_save_and_export(
     cx: &mut TestAppContext,
 ) {

@@ -2768,3 +2768,69 @@ fn tempo_map_audio_timing_round_trips_and_rejects_damage() {
         assert!(matches!(open(&case), Err(StorageError::Syntax(_))), "{key}");
     }
 }
+
+/// A Stretch or Fixed audio track with one two-second take, recorded from the second second.
+fn take_on(mode: AudioTempo) -> Session {
+    let mut session = Session::empty();
+    session.execute(Command::AddAudioTrack).unwrap();
+    let track = session.channels()[0].id();
+    retime(&mut session, TimingChange::TrackMode(track, mode));
+    let pass = RecordedPass::new(
+        session.origin(),
+        session.revision(),
+        at(2)..at(4),
+        vec![RecordedTrack::new(
+            track,
+            recording_source("take.wav", 192_000),
+            at(1),
+        )],
+    );
+    session.execute(Command::RecordPass(pass)).unwrap();
+    session
+}
+
+#[test]
+fn tempo_map_review_clearing_a_file_tempo_restores_the_recording_clock_after_reload() {
+    let mut session = take_on(AudioTempo::Stretch);
+    let media = session.media_sources()[0].id();
+    retime(&mut session, TimingChange::Map(TempoMap::with_bpm(60)));
+    // Recorded at 120 BPM: at 60 BPM its four quarters take twice as long.
+    assert_eq!(session.clips()[0].time_range(), Some(at(4)..at(8)));
+    let placement = session.clips()[0].placement().unwrap().clone();
+
+    let slow = FileTiming::Constant(TempoRate::from_bpm(60.).unwrap());
+    retime(&mut session, TimingChange::File(media, Some(slow)));
+    assert_eq!(session.clips()[0].time_range(), Some(at(4)..at(6)));
+    assert_eq!(session.takes()[0].time_range(), at(4)..at(6));
+
+    let mut session = open(&document(&session)).unwrap();
+    assert_eq!(session.clips()[0].time_range(), Some(at(4)..at(6)));
+    retime(&mut session, TimingChange::File(media, None));
+    assert_eq!(session.clips()[0].placement(), Some(&placement));
+    assert_eq!(session.clips()[0].time_range(), Some(at(4)..at(8)));
+    assert_eq!(session.takes()[0].time_range(), at(4)..at(8));
+}
+
+#[test]
+fn tempo_map_review_take_grids_outside_the_file_are_rejected() {
+    // A fixed track never reads the grid, so only the bounds check can reject it.
+    let wire = document(&take_on(AudioTempo::Fixed));
+    let open_with_grid = |list: &str, end_ticks: u64, pulse: u64| {
+        let mut doc = wire.clone();
+        doc[list][0]["placement"]["take_timing"] =
+            serde_json::json!({"grid": [[0, 0], [end_ticks, pulse]]});
+        open(&doc)
+    };
+    let second = TICKS_PER_SECOND;
+    for list in ["clips", "takes"] {
+        assert!(open_with_grid(list, 3 * second, 5_760).is_ok(), "{list}");
+        // The file is four seconds long.
+        assert!(
+            matches!(
+                open_with_grid(list, 5 * second, 9_600),
+                Err(StorageError::Invalid("invalid audio timing"))
+            ),
+            "{list}"
+        );
+    }
+}

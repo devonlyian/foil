@@ -5,6 +5,7 @@ use crate::{
         fixtures::{NEW_TRACK, add, at, recording_source, source},
         midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
         storage::{read_project, write_recovery},
+        timing::{AudioTempo, FileTiming, TimingChange, TimingEdit},
     },
     time::{MIDI_PPQ, MeterChange, TempoPoint, TempoRate, Transition},
 };
@@ -20,11 +21,15 @@ fn apply(session: &mut Session, op: VersionOp) {
 
 /// Continues from the present song on a new branch and returns the branch left behind.
 fn fork(session: &mut Session) -> RestoreSource {
+    fork_as(session, "Other")
+}
+
+fn fork_as(session: &mut Session, name: &str) -> RestoreSource {
     let previous = session.versions().active_branch();
     apply(
         session,
         VersionOp::CreateBranch {
-            name: "Other".into(),
+            name: name.into(),
             from: VersionFrom::Working,
             switch: true,
         },
@@ -247,6 +252,103 @@ fn tempo_map_fitted_audio_ends_with_the_bars_and_splits_without_drifting() {
             [start + 6 * second, end, heard(6), to],
         ],
     );
+    reopen(&session);
+}
+
+/// One audio track playing an 8 s file from the start at 120 BPM.
+fn loop_song() -> (Session, ChannelId) {
+    let mut session = Session::empty();
+    let file = source("loop.wav", 48_000, 48_000 * 8);
+    add(&mut session, vec![file], Time::ZERO, NEW_TRACK);
+    let track = session.channels()[0].id();
+    (session, track)
+}
+
+fn retime(session: &mut Session, change: TimingChange) {
+    let edit = TimingEdit::new(session, change).unwrap();
+    session.execute(Command::Timing(Box::new(edit))).unwrap();
+}
+
+/// Copies `pulses` of another version onto the start of the song.
+fn bring_to_start(
+    session: &mut Session,
+    source: RestoreSource,
+    track: ChannelId,
+    pulses: Range<u64>,
+    fit: bool,
+) {
+    let passage = Passage::new(session, source, vec![track], pulses, 0).with_fit_audio(fit);
+    apply(session, VersionOp::BringPassage(passage));
+}
+
+fn first_clip(session: &Session, track: ChannelId) -> &Clip {
+    session
+        .clips()
+        .iter()
+        .find(|clip| {
+            clip.channel() == track && clip.time_range().is_some_and(|t| t.start == Time::ZERO)
+        })
+        .unwrap()
+}
+
+#[test]
+fn tempo_map_review_fitting_a_pasted_passage_keeps_the_beats_it_has_there() {
+    let (mut session, track) = loop_song();
+    let original = fork(&mut session);
+    session.execute(Command::SetTempo(60)).unwrap();
+    // Two bars at 120 BPM are 4 s, which stay 4 s, one bar, at 60 BPM.
+    bring_to_start(&mut session, original, track, 0..2 * BAR, false);
+    let pasted = fork_as(&mut session, "Third");
+    bring_to_start(&mut session, pasted, track, 0..BAR, true);
+    let clip = first_clip(&session, track);
+    assert_eq!(clip.time_range(), Some(Time::ZERO..at(4)));
+    assert_eq!(clip.source_time_range(), Some(Time::ZERO..at(4)));
+}
+
+#[test]
+fn tempo_map_review_fitting_a_stretched_paste_follows_its_motion_in_the_copied_song() {
+    let (mut session, track) = loop_song();
+    let media = session.media_sources()[0].id();
+    retime(
+        &mut session,
+        TimingChange::TrackMode(track, AudioTempo::Stretch),
+    );
+    let rate = |bpm| TempoRate::from_bpm(bpm).unwrap();
+    let file = FileTiming::Constant(rate(120.));
+    retime(&mut session, TimingChange::File(media, Some(file)));
+    session.execute(Command::SetTempo(60)).unwrap();
+    let original = fork(&mut session);
+
+    // The paste keeps the 60 BPM sound while the song here speeds up under it.
+    let ramp = Transition::Ramp { bend: 0, end: None };
+    let map = TempoMap::new(
+        vec![
+            TempoPoint::new(0, rate(90.), ramp),
+            TempoPoint::new(4 * BAR, rate(150.), Transition::Hold),
+        ],
+        session.tempo().meters().to_vec(),
+    )
+    .unwrap();
+    retime(&mut session, TimingChange::Map(map));
+    bring_to_start(&mut session, original, track, 0..2 * BAR, false);
+    let heard = first_clip(&session, track).audio_warp().unwrap().clone();
+    let map = session.tempo().clone();
+    let pasted = fork_as(&mut session, "Third");
+
+    retime(&mut session, TimingChange::Map(TempoMap::with_bpm(90)));
+    bring_to_start(&mut session, pasted, track, 0..4 * BAR, true);
+    let fitted = first_clip(&session, track).audio_warp().unwrap();
+    for step in 0..=16 {
+        let source = f64::from(step) * 0.25;
+        let ticks = heard.song_seconds(source) * TICKS_PER_SECOND as f64;
+        let tick = Time::from_ticks(ticks.round() as u64);
+        let expected = map.beat_at(tick) * 60. / 90.;
+        let actual = fitted.song_seconds(source);
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "{source}: {actual} instead of {expected}"
+        );
+    }
     reopen(&session);
 }
 

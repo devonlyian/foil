@@ -1614,17 +1614,7 @@ impl ProjectWire {
         for entry in &file.media {
             if let Some(timing) = &entry.file_timing {
                 let timing = timing.clone().open(&mut maps)?;
-                let inside = match &timing {
-                    FileTiming::Grid(anchors) => {
-                        Time::from_frames(entry.frames, entry.sample_rate_hz).is_ok_and(|end| {
-                            anchors.last().is_some_and(|anchor| anchor.source() <= end)
-                        })
-                    }
-                    _ => true,
-                };
-                if !inside {
-                    return Err(StorageError::Invalid("invalid audio timing"));
-                }
+                entry.check_timing(&timing)?;
                 file_timings.insert(entry.id, timing);
             }
         }
@@ -1635,10 +1625,19 @@ impl ProjectWire {
             .collect();
         let mut place = |entry: Option<PlacementEntry>,
                          track: u64,
+                         source: u64,
                          (start, end, source_start): (u64, u64, u64)| {
             let mode = modes[&track].unwrap_or_default();
             timed |= entry.is_some() || mode != AudioTempo::Fixed;
             let placement = PlacementEntry::open(entry, start, end, source_start, &mut maps)?;
+            // Clocks of a take or a pasted passage describe the same file.
+            let pinned = match placement.anchor() {
+                AudioAnchor::Pinned { warp, .. } => warp.file(),
+                _ => None,
+            };
+            for timing in placement.take_timing().into_iter().chain(pinned) {
+                media[&source].check_timing(timing)?;
+            }
             let cached = AudioPlacement::new(
                 placement.source(),
                 AudioAnchor::Time(Time::from_ticks(start)),
@@ -1657,6 +1656,7 @@ impl ProjectWire {
                     let (placement, warp) = place(
                         take.placement,
                         take.track,
+                        take.media,
                         (take.start_ticks, take.end_ticks, take.source_start_ticks),
                     )?;
                     Ok(Take {
@@ -1733,6 +1733,7 @@ impl ProjectWire {
             let (placement, warp) = place(
                 clip.placement,
                 clip.track,
+                clip.media,
                 (clip.start_ticks, clip.end_ticks, clip.source_start_ticks),
             )?;
             clips.push(Arc::new(Clip {
@@ -2389,6 +2390,13 @@ impl MediaEntry {
             Some(path) => Cow::Owned(path),
             None => Cow::Borrowed(absolute.unwrap_or_else(|| Path::new(&self.absolute_path))),
         }
+    }
+
+    /// Every stored clock of this file, its own or a placement's, has to lie inside it.
+    fn check_timing(&self, timing: &FileTiming) -> Result<(), StorageError> {
+        Time::from_frames(self.frames, self.sample_rate_hz)
+            .and_then(|duration| timing.validate_duration(duration))
+            .map_err(|_| StorageError::Invalid("invalid audio timing"))
     }
 
     fn validate_relocation(&self, path: &Path, modified: SystemTime) -> Result<(), StorageError> {

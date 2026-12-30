@@ -117,7 +117,10 @@ impl ClipEdit {
 #[non_exhaustive]
 pub struct ClipClipboard {
     origin: u64,
+    // The copied rectangle in ticks and quarter notes, and the tempo both were measured in.
     width: u64,
+    quarters: f64,
+    tempo: TempoMap,
     height: usize,
     rectangular: bool,
     midi_width: Option<u64>,
@@ -172,10 +175,13 @@ impl ClipClipboard {
         Ok(())
     }
 
-    /// Lets a copy from another version of the same project be pasted into `session`.
+    /// Lets a copy from another version of the same project be pasted into `session`, into a
+    /// range the caller has already cleared. Only the pieces replace anything: the rectangle was
+    /// measured in the other song and can reach past that range.
     /// The caller supplies the media and takes named by [`Self::recordings`].
     pub(super) fn adopt(&mut self, session: &Session) {
         self.origin = session.origin();
+        self.rectangular = false;
     }
 
     pub(super) fn recordings(&self) -> impl Iterator<Item = (MediaId, Option<TakeId>)> + '_ {
@@ -502,14 +508,20 @@ fn settled(
 }
 
 /// Where audio `ticks` and `quarters` after a selection start lands when that start moves to `at`.
+/// Both were measured in the `measured` tempo.
 fn spaced_start(
     map: &TempoMap,
     mode: AudioTempo,
     at: Time,
     ticks: i128,
     quarters: f64,
+    measured: &TempoMap,
 ) -> Result<Time, EditError> {
-    if mode == AudioTempo::Fixed || ticks == 0 || map.is_constant() {
+    // Under one unchanged constant tempo the ticks already keep the beats, without rounding.
+    if mode == AudioTempo::Fixed
+        || ticks == 0
+        || (map.is_constant() && map.points() == measured.points())
+    {
         offset(at, ticks)
     } else {
         map.time_at(map.beat_at(at) + quarters)
@@ -841,6 +853,8 @@ impl Session {
         Ok(ClipClipboard {
             origin: self.origin(),
             width: layout.time.len(),
+            quarters: basis.tempo.beat_at(layout.time.end) - basis.tempo.beat_at(layout.time.start),
+            tempo: basis.tempo.clone(),
             height: layout.height,
             rectangular: layout.rectangular,
             midi_width,
@@ -1204,47 +1218,54 @@ impl<'a> Plan<'a> {
         });
     }
 
+    /// `copied` holds the tempo the rectangle was measured in and its width in quarter notes.
     fn place(
         &mut self,
         basis: &EditBasis,
         layout: Option<Layout>,
+        copied: (&TempoMap, f64),
         midi_time: Option<Span>,
         source: &[Hit],
         layers: bool,
     ) -> Result<(), EditError> {
         // Layered audio keeps what it lands on; only its own intervals can cover clips.
         let stacks = |row: usize| layers && !basis.rows[row].instrument;
-        self.result_range = layout
-            .filter(|layout| layout.rectangular)
-            .map(|mut layout| {
-                if basis.rows[layout.top..layout.top + layout.height]
-                    .iter()
-                    .all(|row| row.instrument)
-                {
-                    layout.time = midi_time.expect("MIDI rectangle");
+        let mut rectangle = Vec::new();
+        if let Some(mut layout) = layout.filter(|layout| layout.rectangular) {
+            let (measured, quarters) = copied;
+            let mut audio_end = None;
+            for row in layout.top..layout.top + layout.height {
+                let time = if basis.rows[row].instrument {
+                    midi_time.expect("MIDI rectangle")
+                } else {
+                    // The width lasts as the row's tempo mode keeps the spacing of its pieces.
+                    let end = spaced_start(
+                        &basis.tempo,
+                        basis.rows[row].mode,
+                        layout.time.start,
+                        i128::from(layout.time.len()),
+                        quarters,
+                        measured,
+                    )?;
+                    audio_end = audio_end.max(Some(end));
+                    Span::new(layout.time.start, end)?
+                };
+                if !stacks(row) {
+                    rectangle.push((row, time));
                 }
-                layout
-            });
-        let rectangle = self.result_range.into_iter().flat_map(|layout| {
-            (layout.top..layout.top + layout.height)
-                .filter(|&row| !stacks(row))
-                .map(move |row| {
-                    (
-                        row,
-                        if basis.rows[row].instrument {
-                            midi_time.expect("MIDI rectangle")
-                        } else {
-                            layout.time
-                        },
-                    )
-                })
-        });
+            }
+            layout.time = match audio_end {
+                Some(end) => Span::new(layout.time.start, end)?,
+                None => midi_time.expect("MIDI rectangle"),
+            };
+            self.result_range = Some(layout);
+        }
         // Audio that follows the tempo can end past the rectangle it was copied as.
         let pieces = self
             .outputs
             .iter()
             .map(|output| (output.piece.row, output.piece.time));
-        self.replaced = basis.replacements(rectangle.chain(pieces), source, None);
+        self.replaced = basis.replacements(rectangle.into_iter().chain(pieces), source, None);
         if layers {
             self.stack(basis)?;
         }
@@ -1499,7 +1520,6 @@ impl<'a> Plan<'a> {
         let mut next_event = session.next_event;
         let mut names = None;
         let mut result = self.aligned_results;
-        let mut new_end = Time::ZERO;
         for output in self.outputs {
             let Piece { sound, row, time } = output.piece;
             let (id, name) = if output.keep_id {
@@ -1592,7 +1612,6 @@ impl<'a> Plan<'a> {
             if output.result {
                 result.push((row, time.start, id));
             }
-            new_end = new_end.max(time.end);
         }
         after.sort_unstable_by_key(|(clip, _)| clip.id());
         result.sort_unstable();
@@ -1612,6 +1631,13 @@ impl<'a> Plan<'a> {
                 basis.unlink(sources, fade.right, &mut before, &mut after)?;
             }
         }
+        // Measured after unlinking, which can add a held clip to both sides.
+        let new_end = after
+            .iter()
+            .filter_map(|(clip, _)| clip.time_range())
+            .map(|time| time.end)
+            .max()
+            .unwrap_or(Time::ZERO);
         // Without a track that sounds its overlaps, no edit can exceed the voice limits.
         if session.channels().iter().any(Channel::play_overlaps) {
             let crossfades = fades
@@ -1736,21 +1762,24 @@ impl EditBasis {
         masks: impl IntoIterator<Item = (usize, Span)>,
         mut hit: impl FnMut(Position, Span),
     ) {
-        let mut found = Vec::new();
-        for (row, mask) in masks {
-            found.extend(
-                self.overlapping(row, mask)
-                    .map(|(column, time)| (Position { row, column }, time)),
-            );
-        }
-        found.sort_unstable_by_key(|&(position, time)| (position, time.start));
-        found.dedup_by(|next, last| {
+        // Merging the masks first keeps a placed stack over a stack from collecting every pair.
+        let mut covered: Vec<_> = masks.into_iter().collect();
+        covered.sort_unstable_by_key(|&(row, mask)| (row, mask.start));
+        covered.dedup_by(|next, last| {
             let merges = next.0 == last.0 && next.1.start <= last.1.end;
             if merges {
                 last.1.end = last.1.end.max(next.1.end);
             }
             merges
         });
+        let mut found = Vec::new();
+        for (row, mask) in covered {
+            found.extend(
+                self.overlapping(row, mask)
+                    .map(|(column, time)| (Position { row, column }, time)),
+            );
+        }
+        found.sort_unstable_by_key(|&(position, time)| (position, time.start));
         for (position, time) in found {
             hit(position, time);
         }
@@ -1854,6 +1883,7 @@ impl EditBasis {
                     to.time.start,
                     difference(hit.time.start, layout.time.start),
                     self.tempo.beat_at(hit.time.start) - self.tempo.beat_at(layout.time.start),
+                    &self.tempo,
                 )?;
                 if start != piece.time.start || row.mode != self.rows[hit.position.row].mode {
                     piece.relocate(start, row.mode, &sources, &self.tempo)?;
@@ -1882,7 +1912,15 @@ impl EditBasis {
             plan.keep_joined(&abutting, self, &sources)?;
         }
         let source = if moving { &hits[..] } else { &[] };
-        plan.place(self, Some(to), midi_time, source, layers)?;
+        let quarters = self.tempo.beat_at(layout.time.end) - self.tempo.beat_at(layout.time.start);
+        plan.place(
+            self,
+            Some(to),
+            (&self.tempo, quarters),
+            midi_time,
+            source,
+            layers,
+        )?;
         plan.retain_survivors(self, session, source)?;
         Ok(plan)
     }
@@ -1971,7 +2009,14 @@ impl EditBasis {
                                         AudioAnchor::Pinned { .. }
                                     ) =>
                                 {
-                                    spaced_start(&self.tempo, mode, *at, ticks, quarters)?
+                                    spaced_start(
+                                        &self.tempo,
+                                        mode,
+                                        *at,
+                                        ticks,
+                                        quarters,
+                                        &content.tempo,
+                                    )?
                                 }
                                 _ => offset(*at, ticks)?,
                             };
@@ -1984,7 +2029,14 @@ impl EditBasis {
                     plan.add(piece, false, true);
                 }
                 plan.keep_joined(&content.crossfades, self, &sources)?;
-                plan.place(self, Some(layout), midi_time, &[], edit.layers)?;
+                plan.place(
+                    self,
+                    Some(layout),
+                    (&content.tempo, content.quarters),
+                    midi_time,
+                    &[],
+                    edit.layers,
+                )?;
                 plan.retain_survivors(self, session, &[])?;
                 plan
             }
@@ -2402,7 +2454,7 @@ impl Session {
         }
         plan.outputs
             .sort_unstable_by_key(|out| (out.piece.row, out.piece.time.start));
-        plan.place(&basis, None, None, &[], false)?;
+        plan.place(&basis, None, (&basis.tempo, 0.), None, &[], false)?;
         let mut originals = Vec::new();
         for &(position, time) in &plan.replaced {
             let clip = &self.clips[basis.entry(position).clip_index];

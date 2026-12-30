@@ -84,15 +84,20 @@ impl Shown {
             }
             Key::Marker(id) => {
                 let marker = self.markers.items().iter().find(|m| m.id() == id)?;
-                let position = match self.markers.base() {
-                    MarkerBase::Musical => self.position(self.marker_beat(marker)),
-                    MarkerBase::Seconds => elapsed_time(Duration::from_secs_f64(
-                        Time::from_ticks(marker.at()).seconds(),
-                    )),
-                };
-                Some((marker.name().to_owned(), position))
+                Some(self.describe_marker(marker))
             }
         }
+    }
+
+    /// Name and position. Loops over the markers pass each one instead of looking it up.
+    fn describe_marker(&self, marker: &Marker) -> (String, String) {
+        let position = match self.markers.base() {
+            MarkerBase::Musical => self.position(self.marker_beat(marker)),
+            MarkerBase::Seconds => elapsed_time(Duration::from_secs_f64(
+                Time::from_ticks(marker.at()).seconds(),
+            )),
+        };
+        (marker.name().to_owned(), position)
     }
 }
 
@@ -539,9 +544,7 @@ impl FoilApp {
                 }
                 for marker in shown.markers.items() {
                     let key = Key::Marker(marker.id());
-                    let Some((name, position)) = shown.describe(key, cx) else {
-                        continue;
-                    };
+                    let (name, position) = shown.describe_marker(marker);
                     menu = menu.item(
                         command(
                             format!("{name} · {position}"),
@@ -1014,7 +1017,7 @@ impl FoilApp {
             .enumerate()
             .filter_map(|(slot, &(marker, x))| {
                 let key = Key::Marker(marker.id());
-                let description = shown.describe(key, cx)?;
+                let description = shown.describe_marker(marker);
                 let chosen = selected == Some(key);
                 let width = drawn
                     .get(slot + 1)

@@ -73,7 +73,7 @@ async fn tempo_map_marker_edit_and_undo_leave_the_playing_arrangement_installed(
 
 const BAR: u64 = 4 * MIDI_PPQ;
 
-async fn choose_timebase(cx: &mut TestAppContext, h: AnyWindowHandle, item: &str) {
+pub(super) async fn choose_timebase(cx: &mut TestAppContext, h: AnyWindowHandle, item: &str) {
     act(cx, h, |w, cx| w.click("arrange-timebase", cx));
     cx.wait_for(h, TIMEOUT, |w, _| w.try_find("popup-menu").is_some())
         .await;
@@ -314,6 +314,80 @@ async fn tempo_map_pointer_adds_moves_and_cancels_tempo_points(cx: &mut TestAppC
     });
     cx.run_until_parked();
     cx.update(|cx| assert_eq!(points(&view, cx), added));
+}
+
+#[gpui_kit::test]
+async fn tempo_map_review_clicking_a_curve_preserves_its_timing(cx: &mut TestAppContext) {
+    let (h, view) = open(cx).await;
+    install_map(
+        cx,
+        h,
+        &view,
+        vec![
+            TempoPoint::new(
+                0,
+                rate(120.),
+                Transition::Ramp {
+                    bend: 45,
+                    end: Some(rate(180.)),
+                },
+            ),
+            hold(2 * BAR, 100.),
+        ],
+    );
+    show_tempo(cx, h);
+    let before = cx.update(|cx| view.read(cx).session.tempo().clone());
+    act(cx, h, |w, cx| {
+        let bpm = before.bpm_at_pulse(BAR / 2);
+        let at = tempo_at(w, &view, cx, 2., bpm as f32);
+        click_on(w, cx, "tempo-lane", at);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        let map = view.read(cx).session.tempo();
+        assert_eq!(map.points()[1].pulse(), BAR / 2);
+        for pulse in (0..=3 * BAR).step_by(MIDI_PPQ as usize / 4) {
+            assert_eq!(map.time_at_pulse(pulse), before.time_at_pulse(pulse));
+        }
+        w.press(UNDO, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(view.read(cx).session.tempo(), &before));
+}
+
+#[gpui_kit::test]
+async fn tempo_map_review_curve_selection_and_sideways_drag(cx: &mut TestAppContext) {
+    let (h, view) = open(cx).await;
+    install_map(
+        cx,
+        h,
+        &view,
+        vec![
+            TempoPoint::new(0, rate(120.), Transition::Ramp { bend: 0, end: None }),
+            hold(2 * BAR, 180.),
+        ],
+    );
+    show_tempo(cx, h);
+    act(cx, h, |w, cx| {
+        w.click(tempo_point(0), cx);
+        w.press("enter", cx);
+        w.click("global-form-curve", cx);
+        w.click("global-form-apply", cx);
+    });
+    cx.run_until_parked();
+    let split = cx.update(|cx| {
+        let map = view.read(cx).session.tempo();
+        assert!(map.bpm_at_pulse(BAR) > 150.);
+        map.split_at_pulse(BAR).unwrap()
+    });
+    install_map(cx, h, &view, split.points().to_vec());
+    act(cx, h, |w, cx| {
+        w.click(tempo_point(0), cx);
+        let handle = w.find("tempo-handle").bounds().center();
+        w.drag(handle, handle + point(px(16.), px(0.)), cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(view.read(cx).session.tempo(), &split));
 }
 
 #[gpui_kit::test]

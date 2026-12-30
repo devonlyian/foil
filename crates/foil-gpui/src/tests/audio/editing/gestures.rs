@@ -1,8 +1,12 @@
 use super::super::*;
 use super::{COPY, PASTE, avoid_overlaps, ruler_at_beat, seek_beat};
 use foil_project::{
-    session::{ClipId, editing::Selection},
-    time::{TICKS_PER_SECOND, Time},
+    session::{
+        ClipId,
+        editing::Selection,
+        timing::{TimingChange, TimingEdit},
+    },
+    time::{TICKS_PER_SECOND, TempoMap, TempoPoint, TempoRate, Time, Transition},
 };
 use gpui_kit::{Bounds, KeyDownEvent, Keystroke, Modifiers};
 use std::ops::Range;
@@ -644,6 +648,49 @@ async fn real_clip_edges_trim_and_shift_temporarily_bypasses_snap(cx: &mut TestA
         let (fade_in, fade_out) = app.session.clip(id).unwrap().fades().unwrap();
         assert!(fade_in > Time::ZERO);
         assert_eq!(fade_out, Time::ZERO);
+    });
+}
+
+#[gpui_kit::test]
+async fn tempo_map_review_time_linear_drag_moves_by_elapsed_time(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    cx.simulate_window_resize(h, size(px(1628.), px(1044.)));
+    cx.run_until_parked();
+    let file = wav(dir.path(), "Move.wav", 48_000, 96_000);
+    let (id, _) = place(cx, h, &view, 0., vec![file]).await[0];
+    // The clip ends where 120 BPM gives way to 60.
+    act(cx, h, |w, cx| {
+        w.activate_window();
+        view.update(cx, |app, cx| {
+            let point = |pulse, bpm| {
+                let rate = TempoRate::from_bpm(bpm).unwrap();
+                TempoPoint::new(pulse, rate, Transition::Hold)
+            };
+            let meters = app.session.tempo().meters().to_vec();
+            let map = TempoMap::new(vec![point(0, 120.), point(3840, 60.)], meters).unwrap();
+            let edit = TimingEdit::new(&app.session, TimingChange::Map(map)).unwrap();
+            app.execute(Command::Timing(Box::new(edit)), w, cx);
+        });
+    });
+    cx.run_until_parked();
+    tempo_map::choose_timebase(cx, h, "Time-linear").await;
+    act(cx, h, |w, cx| {
+        let app = view.read(cx);
+        let (visible, tempo) = (app.time.viewport(), app.session.tempo());
+        let seconds = |beat| tempo.time_at(beat).unwrap().seconds();
+        let shown = seconds(visible.first + visible.span) - seconds(visible.first);
+        let width = w.find("timeline-ruler").bounds().size.width;
+        let from = clip_bounds(w, id).center();
+        let to = from + point(width * (3. / shown) as f32, px(0.));
+        w.pointer_down(from, MouseButton::Left, cx);
+        w.change_modifiers(Modifiers::shift(), cx);
+        w.pointer_move(to, Some(MouseButton::Left), cx);
+        w.pointer_up(to, MouseButton::Left, cx);
+        w.change_modifiers(Modifiers::default(), cx);
+        let clip = view.read(cx).session.clip(id).unwrap();
+        let start = clip.time_range().unwrap().start;
+        assert!((start.seconds() - 3.).abs() < 0.01, "{start:?}");
     });
 }
 

@@ -23,6 +23,9 @@ impl TempoMap {
             .partition_point(|point| point.pulse() < pulse)
             .checked_sub(1)
             .ok_or(TimeError::InvalidMeter)?;
+        if self.time_at_pulse(pulse)? == to {
+            return Ok(self.clone());
+        }
         let cut = insert
             && self
                 .points()
@@ -39,6 +42,20 @@ impl TempoMap {
         let map = Self::new(points, self.meters().to_vec())?;
         map.check_arrival(pulse, to)?;
         Ok(map)
+    }
+
+    /// Adds an editable point inside an existing span without redrawing the surrounding curve.
+    pub fn split_at_pulse(&self, pulse: u64) -> Result<Self, TimeError> {
+        let Err(index) = self.points().binary_search_by_key(&pulse, |p| p.pulse()) else {
+            return Err(TimeError::InvalidTempo);
+        };
+        // The origin always precedes a new point.
+        let (head, tail) = self.split(index - 1, pulse)?;
+        let mut points = Vec::with_capacity(self.points().len() + 1);
+        points.extend_from_slice(&self.points()[..index - 1]);
+        points.extend([head, tail]);
+        points.extend_from_slice(&self.points()[index..]);
+        Self::new(points, self.meters().to_vec())
     }
 
     /// Makes consecutive meter beats, starting with the downbeat of `first_bar`, arrive at
@@ -281,6 +298,63 @@ mod tests {
             map.scale_bar(5, seconds(10.), false).unwrap().points(),
             [point(0, 96., Transition::Hold)]
         );
+    }
+
+    #[test]
+    fn tempo_map_review_stationary_fit_does_not_detach_ramp_ends() {
+        let map = TempoMap::new(
+            vec![
+                point(
+                    0,
+                    90.,
+                    Transition::Ramp {
+                        bend: 50,
+                        end: None,
+                    },
+                ),
+                point(3840, 120., Transition::Ramp { bend: 0, end: None }),
+                point(11520, 80., Transition::Hold),
+            ],
+            TempoMap::audio().meters().to_vec(),
+        )
+        .unwrap();
+        for bar in [2, 3, 4] {
+            let at = map.time_at_pulse(map.bar_start(bar).unwrap()).unwrap();
+            for insert in [true, false] {
+                assert_eq!(map.scale_bar(bar, at, insert).unwrap(), map);
+            }
+        }
+    }
+
+    #[test]
+    fn tempo_map_review_inserting_points_preserves_both_sides_of_a_curve() {
+        for bend in [-70, 0, 85] {
+            let map = TempoMap::new(
+                vec![
+                    point(
+                        0,
+                        90.,
+                        Transition::Ramp {
+                            bend,
+                            end: Some(TempoRate::from_bpm(150.).unwrap()),
+                        },
+                    ),
+                    point(11520, 80., Transition::Hold),
+                ],
+                TempoMap::audio().meters().to_vec(),
+            )
+            .unwrap();
+            let split = map
+                .split_at_pulse(3234)
+                .unwrap()
+                .split_at_pulse(5977)
+                .unwrap();
+            assert!(split.split_at_pulse(3234).is_err());
+            assert_spans(&map, &split, 0..15_360, 1.);
+            for pulse in (0..15_360).step_by(37) {
+                assert!((split.bpm_at_pulse(pulse) - map.bpm_at_pulse(pulse)).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]

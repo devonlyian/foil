@@ -28,7 +28,7 @@ actions!(
 const TIMELINE: &str = "FoilTimeline";
 const LANE: &str = "FoilGlobalTrack";
 /// Bend of a segment first turned into a curve.
-const DEFAULT_BEND: i8 = 50;
+pub(super) const DEFAULT_BEND: i8 = 50;
 /// The longest frame at a supported rate. The engine reports the cursor in whole frames.
 const CURSOR_SLACK: u64 = TICKS_PER_SECOND / 8_000;
 
@@ -145,6 +145,59 @@ fn marker_time(session: &Session, marker: &Marker) -> Option<Time> {
     }
 }
 
+/// Index of the marker the cursor at `now` ticks stands on. The selected marker wins while
+/// it is within a frame, so stepping walks through markers closer than the engine can
+/// report; otherwise the nearest one does.
+fn marker_on_cursor(
+    markers: &[Marker],
+    time: impl Fn(&Marker) -> Option<Time>,
+    now: u64,
+    selected: Option<Key>,
+) -> Option<usize> {
+    markers
+        .iter()
+        .enumerate()
+        .filter_map(|(index, marker)| {
+            let distance = time(marker)?.ticks().abs_diff(now);
+            let other = selected != Some(Key::Marker(marker.id()));
+            (distance <= CURSOR_SLACK).then_some((other, distance, index))
+        })
+        .min()
+        .map(|(.., index)| index)
+}
+
+/// The marker before or after the cursor in track order, without wrapping.
+fn adjacent_marker(
+    markers: &[Marker],
+    time: impl Fn(&Marker) -> Option<Time>,
+    now: u64,
+    selected: Option<Key>,
+    later: bool,
+) -> Option<(Uuid, Time)> {
+    let on = marker_on_cursor(markers, &time, now, selected);
+    let candidates = match on {
+        Some(index) if later => &markers[index + 1..],
+        Some(index) => &markers[..index],
+        None => markers,
+    };
+    let mut found = candidates.iter().filter_map(|marker| {
+        let at = time(marker)?;
+        // Without a marker on the cursor, the cursor itself splits the track.
+        let beyond = on.is_some()
+            || if later {
+                at.ticks() > now
+            } else {
+                at.ticks() < now
+            };
+        beyond.then(|| (marker.id(), at))
+    });
+    if later {
+        found.next()
+    } else {
+        found.next_back()
+    }
+}
+
 impl FoilApp {
     pub(crate) fn global_handlers(
         &self,
@@ -258,12 +311,19 @@ impl FoilApp {
                 .map_err(EditError::InvalidTiming)?,
             MarkerBase::Seconds => now.ticks(),
         };
-        let existing = self.session.markers().items().iter().find(|marker| {
-            marker.at() == at
-                || marker_time(&self.session, marker)
-                    .is_some_and(|time| time.ticks().abs_diff(now.ticks()) <= CURSOR_SLACK)
-        });
-        Ok((existing.map(Marker::id), at))
+        let items = self.session.markers().items();
+        let existing = items
+            .iter()
+            .position(|marker| marker.at() == at)
+            .or_else(|| {
+                marker_on_cursor(
+                    items,
+                    |marker| marker_time(&self.session, marker),
+                    now.ticks(),
+                    self.time.globals.selected(Lane::Markers),
+                )
+            });
+        Ok((existing.map(|index| items[index].id()), at))
     }
 
     /// Selects the marker under the cursor, or adds one there.
@@ -399,20 +459,13 @@ impl FoilApp {
         if !self.music_pointer_allowed(cx) {
             return;
         }
-        let now = self.cursor_time().ticks();
-        let items = self.session.markers().items();
-        let time = |marker: &Marker| marker_time(&self.session, marker);
-        let found = if later {
-            items.iter().find_map(|marker| {
-                let at = time(marker)?;
-                (at.ticks() > now.saturating_add(CURSOR_SLACK)).then_some((marker.id(), at))
-            })
-        } else {
-            items.iter().rev().find_map(|marker| {
-                let at = time(marker)?;
-                (at.ticks().saturating_add(CURSOR_SLACK) < now).then_some((marker.id(), at))
-            })
-        };
+        let found = adjacent_marker(
+            self.session.markers().items(),
+            |marker| marker_time(&self.session, marker),
+            self.cursor_time().ticks(),
+            self.time.globals.selected(Lane::Markers),
+            later,
+        );
         let Some((id, at)) = found else {
             return;
         };
@@ -484,5 +537,46 @@ impl FoilApp {
         if let Err(error) = self.apply_tempo_range(min, max, window, cx) {
             self.global_error(error, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CURSOR_SLACK, Key, Marker, Time, adjacent_marker, marker_on_cursor};
+    use uuid::Uuid;
+
+    #[test]
+    fn tempo_map_review_markers_within_a_frame_are_each_reachable() {
+        let near = CURSOR_SLACK / 4;
+        let markers: Vec<Marker> = [
+            10 * CURSOR_SLACK,
+            10 * CURSOR_SLACK + near,
+            50 * CURSOR_SLACK,
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|(at, id)| Marker::new(Uuid::from_u128(id), "Part".into(), at).unwrap())
+        .collect();
+        let time = |marker: &Marker| Some(Time::from_ticks(marker.at()));
+        let id = |index: usize| markers[index].id();
+        let key = |index: usize| Some(Key::Marker(id(index)));
+        let on = |now, selected| marker_on_cursor(&markers, time, now, selected);
+        let step = |now, selected, later| {
+            adjacent_marker(&markers, time, now, selected, later).map(|(id, _)| id)
+        };
+        let (first, second) = (markers[0].at(), markers[1].at());
+
+        // The nearest marker, not the first one within a frame.
+        assert_eq!(on(second, None), Some(1));
+        assert_eq!(on(first + near * 3 / 4, None), Some(1));
+        // Stepping visits both, even when the cursor reports one time for them.
+        assert_eq!(step(first, key(0), true), Some(id(1)));
+        assert_eq!(step(first, key(1), true), Some(id(2)));
+        assert_eq!(step(first, key(1), false), Some(id(0)));
+        assert_eq!(step(first, key(0), false), None);
+        // A selection the cursor has left does not count.
+        assert_eq!(step(markers[2].at(), key(0), false), Some(id(1)));
+        assert_eq!(step(30 * CURSOR_SLACK, key(0), true), Some(id(2)));
+        assert_eq!(step(30 * CURSOR_SLACK, key(0), false), Some(id(1)));
     }
 }

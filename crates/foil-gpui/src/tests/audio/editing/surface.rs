@@ -912,7 +912,7 @@ async fn audio_editor_splits_the_zoomed_wav_and_restores_it_in_one_undo(cx: &mut
         act(cx, h, |w, cx| {
             let app = view.read(cx);
             assert_eq!(app.layout(w).show_arrange, show_arrange);
-            assert_eq!(app.session.tempo().initial_rate().bpm().round() as u16, 120);
+            assert_eq!(app.session.tempo().initial_rate().bpm(), 120.);
             let revision = app.session.revision();
             let beat = app.transport.beat;
             let fade_in = format!("fade-handle-{:?}", FadeTarget::In(id));

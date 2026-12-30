@@ -77,10 +77,12 @@ pub(crate) fn musical_position(tempo: &TempoMap, beat: f64) -> Option<String> {
 
 /// The pulse of the nearest quarter of a denominator beat.
 pub(super) fn step_pulse(tempo: &TempoMap, beat: f64) -> u64 {
-    let pulse = (beat * MIDI_PPQ as f64).round() as u64;
+    // Round once: rounding to a pulse first would lift 119.6 of a 240 step to its midpoint.
+    let exact = beat * MIDI_PPQ as f64;
+    let pulse = exact as u64;
     let step = tempo.meter_at(pulse).beat_pulses() / 4;
     let rest = u64::from(tempo.position(pulse).offset()) % step;
-    if rest * 2 < step {
+    if (rest as f64 + exact.fract()) * 2. < step as f64 {
         pulse - rest
     } else {
         pulse.saturating_add(step - rest)
@@ -227,6 +229,18 @@ mod tests {
             let beat = pulse as f64 / 960.;
             assert_eq!(musical_position(&tempo, beat).as_deref(), Some(position));
             assert_eq!(loop_position(&tempo, beat), range);
+        }
+    }
+
+    #[test]
+    fn tempo_map_review_free_positions_round_once_to_the_nearest_step() {
+        let tempo = TempoMap::audio();
+        for (pulses, label) in [
+            (119.6, "001.01.01"),
+            (120., "001.01.02"),
+            (3_839.6, "002.01.01"),
+        ] {
+            assert_eq!(loop_position(&tempo, pulses / 960.), label);
         }
     }
 

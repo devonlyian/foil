@@ -30,7 +30,8 @@ enum Kind {
     },
     Marker {
         origin: Marker,
-        pulse: u64,
+        /// The musical position of the marker, between pulses for one kept in seconds.
+        beat: f64,
     },
     Erase(Key),
     /// A bar line dragged to a time: the tempo before it is rescaled.
@@ -167,14 +168,13 @@ impl Drag {
                     Some(origin.rate())
                 } else {
                     let (view, height) = (session.tempo_view(), self.bounds.size.height);
-                    let y = tempo_y(origin.rate().bpm(), view, height) + dy;
-                    TempoRate::from_bpm(tenths(tempo_at_y(y, view, height))).ok()
+                    TempoRate::from_bpm(dragged_bpm(origin.rate().bpm(), view, dy, height)).ok()
                 };
                 rate.map(|rate| (pulse, rate.nano_bpm()))
             }
             Kind::Bend { bend, rising, .. } => {
-                let bend = bent(*bend, *rising, dy.into(), self.bounds.size.height.into());
-                Some((0, u64::from(bend as u8)))
+                bent(*bend, *rising, dy.into(), self.bounds.size.height.into())
+                    .map(|bend| (0, u64::from(bend as u8)))
             }
             Kind::Signature { origin, base } => {
                 let pulse = if dx == Pixels::ZERO {
@@ -187,12 +187,19 @@ impl Drag {
                 };
                 pulse.map(|pulse| (nearest_bar(base, pulse).max(2), 0))
             }
-            Kind::Marker { origin, pulse } => {
+            Kind::Marker { origin, beat } => {
                 let at = if dx == Pixels::ZERO {
                     Some(origin.at())
                 } else {
-                    let pulse = self.moved_pulse(session, *pulse, dx, bypass);
-                    marker_position(session, pulse)
+                    let x = self.axis.x(*beat) + f32::from(dx);
+                    marker_position(
+                        session.markers().base(),
+                        map,
+                        &self.viewport,
+                        &self.axis,
+                        x,
+                        bypass,
+                    )
                 };
                 at.map(|at| (at, 0))
             }
@@ -296,10 +303,23 @@ fn snapped_pulse(
     (beat.max(0.) * MIDI_PPQ as f64).round() as u64
 }
 
-fn marker_position(session: &Session, pulse: u64) -> Option<u64> {
-    match session.markers().base() {
-        MarkerBase::Musical => Some(pulse),
-        MarkerBase::Seconds => session.tempo().time_at_pulse(pulse).ok().map(Time::ticks),
+/// The marker position under `x`, in the unit of the track. Elapsed time left unsnapped is
+/// not limited to MIDI pulses.
+fn marker_position(
+    base: MarkerBase,
+    map: &TempoMap,
+    viewport: &Viewport,
+    axis: &TimeAxis,
+    x: f32,
+    bypass: bool,
+) -> Option<u64> {
+    let pulse = || snapped_pulse(viewport, axis, x, bypass, map);
+    match base {
+        MarkerBase::Musical => Some(pulse()),
+        MarkerBase::Seconds if viewport.snap_enabled && !bypass => {
+            map.time_at_pulse(pulse()).ok().map(Time::ticks)
+        }
+        MarkerBase::Seconds => time_under(axis, map, x).map(Time::ticks),
     }
 }
 
@@ -315,11 +335,24 @@ fn tenths(bpm: f64) -> f64 {
     (bpm * 10.).round() / 10.
 }
 
-/// Dragging up raises the middle of the curve, whether the tempo rises or falls along it.
-fn bent(start: i8, rising: bool, dy: f32, height: f32) -> i8 {
+/// The tempo of a point at `bpm` after a drag by `dy`. The drag is relative: a value outside
+/// the displayed range is drawn on its edge, so it moves from its own value the way the
+/// pointer does and is never pulled into the range.
+fn dragged_bpm(bpm: f64, view: (u16, u16), dy: Pixels, height: Pixels) -> f64 {
+    let (low, high) = (f64::from(view.0), f64::from(view.1));
+    let span = tempo_y(low, view, height) - tempo_y(high, view, height);
+    let next = (bpm - f64::from(dy / span) * (high - low)).clamp(bpm.min(low), bpm.max(high));
+    if next == bpm { bpm } else { tenths(next) }
+}
+
+/// The bend a handle drag assigns, or `None` while it keeps the stored one: assigning a bend
+/// replaces a cut curve with a whole ramp. Dragging up raises the middle of the curve,
+/// whether the tempo rises or falls along it.
+fn bent(start: i8, rising: bool, dy: f32, height: f32) -> Option<i8> {
     let up = -dy / height.max(1.) * BEND_SPAN;
     let change = if rising { up } else { -up };
-    (f32::from(start) + change).round().clamp(-100., 100.) as i8
+    let bend = (f32::from(start) + change).round().clamp(-100., 100.) as i8;
+    (bend != start).then_some(bend)
 }
 
 /// Where the point at `index` may move: between its neighbors, and nowhere for the origin.
@@ -430,17 +463,12 @@ impl FoilApp {
                     .items()
                     .iter()
                     .find(|marker| marker.id() == id)
-                    .and_then(|origin| {
-                        let pulse = match markers.base() {
-                            MarkerBase::Musical => origin.at(),
-                            MarkerBase::Seconds => {
-                                map.pulse_at(Time::from_ticks(origin.at())).ok()?
-                            }
-                        };
-                        Some(Kind::Marker {
-                            origin: origin.clone(),
-                            pulse,
-                        })
+                    .map(|origin| Kind::Marker {
+                        origin: origin.clone(),
+                        beat: match markers.base() {
+                            MarkerBase::Musical => origin.at() as f64 / MIDI_PPQ as f64,
+                            MarkerBase::Seconds => map.beat_at(Time::from_ticks(origin.at())),
+                        },
                     })
             }
             (None, _) if editing => match lane {
@@ -492,8 +520,8 @@ impl FoilApp {
                     None
                 }
                 Lane::Markers if double || tool == Tool::Paint => {
-                    let pulse = snapped_pulse(&viewport, &axis, x, bypass, map);
-                    if let Some(at) = marker_position(&self.session, pulse) {
+                    let base = self.session.markers().base();
+                    if let Some(at) = marker_position(base, map, &viewport, &axis, x, bypass) {
                         let existing = self
                             .session
                             .markers()
@@ -655,15 +683,64 @@ impl FoilApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{TempoPoint, TempoRate, Transition, bent, movable_pulses};
+    use super::{
+        AxisScale, MarkerBase, TempoMap, TempoPoint, TempoRate, Time, Transition, Viewport, bent,
+        dragged_bpm, marker_position, movable_pulses,
+    };
+    use gpui_kit::px;
 
     #[test]
     fn tempo_map_handle_drag_up_raises_the_middle_of_rising_and_falling_curves() {
-        assert_eq!(bent(0, true, -24., 96.), 50);
-        assert_eq!(bent(0, false, -24., 96.), -50);
-        assert_eq!(bent(20, true, 24., 96.), -30);
-        assert_eq!(bent(90, true, -96., 96.), 100);
-        assert_eq!(bent(-90, false, 96., 96.), 100);
+        assert_eq!(bent(0, true, -24., 96.), Some(50));
+        assert_eq!(bent(0, false, -24., 96.), Some(-50));
+        assert_eq!(bent(20, true, 24., 96.), Some(-30));
+        assert_eq!(bent(90, true, -96., 96.), Some(100));
+        assert_eq!(bent(-90, false, 96., 96.), Some(100));
+    }
+
+    #[test]
+    fn tempo_map_review_handle_drag_without_a_new_bend_writes_nothing() {
+        // Sideways, or away and back to the press.
+        assert_eq!(bent(35, true, 0., 96.), None);
+        // Past the limit the curve already has.
+        assert_eq!(bent(100, true, -48., 96.), None);
+        assert_eq!(bent(-100, false, -48., 96.), None);
+    }
+
+    #[test]
+    fn tempo_map_review_dragging_an_off_scale_point_keeps_its_value_and_direction() {
+        // A 96-unit lane shows the 120 BPM of this view over 80 units.
+        let drag = |bpm, dy| dragged_bpm(bpm, (60, 180), px(dy), px(96.));
+        // Above the view: up never lowers it, down starts from the value itself.
+        assert_eq!(drag(200.125, -10.), 200.125);
+        assert_eq!(drag(200., 10.), 185.);
+        // Below the view, mirrored.
+        assert_eq!(drag(30.125, 10.), 30.125);
+        assert_eq!(drag(30., -10.), 45.);
+        // A point inside the view still stops at its edges.
+        assert_eq!(drag(120., -8.), 132.);
+        assert_eq!(drag(120., -500.), 180.);
+        assert_eq!(drag(120., 500.), 60.);
+    }
+
+    #[test]
+    fn tempo_map_review_unsnapped_seconds_markers_fall_between_pulses() {
+        let map = TempoMap::demo();
+        let mut viewport = Viewport::for_mode(true, false, 800.);
+        // Four beats over more pixels than they have pulses.
+        let axis = super::TimeAxis::new(0., 4., 38_400., &map, AxisScale::Beats);
+        let pulse_time = |pulse| map.time_at_pulse(pulse).unwrap().ticks();
+        let between = |at: u64| at > pulse_time(100) && at < pulse_time(101);
+        let at = |viewport: &Viewport, base, bypass| {
+            marker_position(base, &map, viewport, &axis, 1_005., bypass).unwrap()
+        };
+        assert!(between(at(&viewport, MarkerBase::Seconds, true)));
+        // Snapping and musical positions stay on the grid and on pulses.
+        let snapped = at(&viewport, MarkerBase::Seconds, false);
+        assert_eq!(snapped, Time::ZERO.ticks());
+        assert_eq!(at(&viewport, MarkerBase::Musical, true), 101);
+        viewport.snap_enabled = false;
+        assert!(between(at(&viewport, MarkerBase::Seconds, false)));
     }
 
     #[test]

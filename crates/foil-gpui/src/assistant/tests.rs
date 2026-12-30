@@ -447,10 +447,7 @@ async fn assistant_default_tempo_follows_the_song_until_the_user_edits_it(cx: &m
     });
     cx.run_until_parked();
     act(cx, handle, |w, cx| {
-        assert_eq!(
-            view.read(cx).session.tempo().initial_rate().bpm().round() as u16,
-            92
-        );
+        assert_eq!(view.read(cx).session.tempo().initial_rate().bpm(), 92.);
         w.click("view", cx);
         let mut menu = w.within("popup-menu");
         let item = menu
@@ -518,10 +515,7 @@ async fn assistant_default_tempo_follows_the_song_until_the_user_edits_it(cx: &m
     });
     change_branch(cx, main);
     act(cx, handle, |w, cx| {
-        assert_eq!(
-            view.read(cx).session.tempo().initial_rate().bpm().round() as u16,
-            92
-        );
+        assert_eq!(view.read(cx).session.tempo().initial_rate().bpm(), 92.);
         assert_eq!(w.find("assistant-tempo").value(), Some("120"));
     });
     disclose(
@@ -552,8 +546,8 @@ async fn assistant_default_tempo_follows_the_song_until_the_user_edits_it(cx: &m
         let app = view.read(cx);
         let review = app.assistant.review.as_ref().unwrap();
         let candidate = review.proposal().candidate_with(review.checked()).unwrap();
-        assert_eq!(candidate.tempo().initial_rate().bpm().round() as u16, 120);
-        assert_eq!(app.session.tempo().initial_rate().bpm().round() as u16, 92);
+        assert_eq!(candidate.tempo().initial_rate().bpm(), 120.);
+        assert_eq!(app.session.tempo().initial_rate().bpm(), 92.);
     });
 }
 

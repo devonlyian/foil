@@ -638,7 +638,7 @@ impl FoilApp {
                 ),
                 p,
             ))
-            .when(scope.timing.truncated, |panel| {
+            .when(scope.timing.truncated(), |panel| {
                 panel.child(status(
                     "assistant-timing-truncated",
                     m::TIMING_TRUNCATED.text(cx),

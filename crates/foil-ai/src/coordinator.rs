@@ -87,49 +87,62 @@ pub enum Targets {
 /// Rows of each kind that one [`TimingSummary`] may hold.
 const MAX_TIMING_ROWS: usize = 128;
 
-/// Tempo and time signature changes over `from_pulse..through_pulse`, and nothing else of the
-/// song: no markers, names or events.
+/// Tempo and time signatures over `from_pulse..through_pulse`, and nothing else of the song:
+/// no markers, names, events, or positions and tempos outside the range. Only [`Self::new`]
+/// builds one, so a scope cannot disclose rows of its own.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TimingSummary {
-    pub from_pulse: u64,
-    pub through_pulse: u64,
-    pub tempos: Vec<TempoSegment>,
-    pub meters: Vec<MeterSegment>,
-    /// Later rows were left out; a narrower range shows them.
-    pub truncated: bool,
+    from_pulse: u64,
+    through_pulse: u64,
+    tempos: Vec<TempoSegment>,
+    meters: Vec<MeterSegment>,
+    truncated: bool,
 }
 
-/// The stretch from one tempo point to the next. It may begin before the summarized range and
-/// end after it, so that a ramp keeps its shape.
+/// The part of the stretch between two tempo points that lies in the summarized range.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct TempoSegment {
-    pub start_pulse: u64,
-    pub end_pulse: u64,
-    pub bpm: f64,
-    pub transition: TransitionKind,
-    pub bend: i8,
+struct TempoSegment {
+    start_pulse: u64,
+    end_pulse: u64,
+    bpm: f64,
+    /// A curve that the range cuts is a section.
+    transition: TransitionKind,
+    bend: i8,
     /// The tempo a ramp or section reaches at `end_pulse`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub end_bpm: Option<f64>,
+    end_bpm: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TransitionKind {
+enum TransitionKind {
     Hold,
     Ramp,
     Section,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct MeterSegment {
-    pub bar: u64,
-    pub start_pulse: u64,
-    pub numerator: u8,
-    pub denominator: u8,
+struct MeterSegment {
+    /// The bar that holds `start_pulse`.
+    bar: u64,
+    start_pulse: u64,
+    /// Nonzero only when the range starts inside a bar.
+    #[serde(skip_serializing_if = "is_zero")]
+    pulses_into_bar: u64,
+    numerator: u8,
+    denominator: u8,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl TimingSummary {
+    /// Whether later rows were left out; a narrower range shows them.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
     pub fn new(map: &TempoMap, from_pulse: u64, through_pulse: u64) -> Self {
         let points = map.points();
         // The first point is at pulse 0, so one always covers `from_pulse`.
@@ -142,10 +155,18 @@ impl TimingSummary {
             .map(|index| {
                 let point = points[index];
                 let next = points.get(index + 1);
+                let start_pulse = point.pulse().max(from_pulse);
+                let end_pulse = next.map_or(through_pulse, |next| next.pulse().min(through_pulse));
+                let cut_end = next.is_some_and(|next| through_pulse < next.pulse());
                 let (transition, bend, end_bpm) = match point.transition() {
                     Transition::Hold => (TransitionKind::Hold, 0, None),
                     Transition::Ramp { bend, end } => (
-                        TransitionKind::Ramp,
+                        // Part of a curve does not have the shape of a whole ramp.
+                        if bend != 0 && (cut_end || start_pulse > point.pulse()) {
+                            TransitionKind::Section
+                        } else {
+                            TransitionKind::Ramp
+                        },
                         bend,
                         end.or(next.map(|next| next.rate())).map(|rate| rate.bpm()),
                     ),
@@ -154,34 +175,45 @@ impl TimingSummary {
                     }
                 };
                 TempoSegment {
-                    start_pulse: point.pulse(),
-                    end_pulse: next.map_or(through_pulse, |next| next.pulse()),
-                    bpm: point.rate().bpm(),
+                    start_pulse,
+                    end_pulse,
+                    bpm: map.bpm_at_pulse(start_pulse),
                     transition,
                     bend,
-                    end_bpm,
+                    end_bpm: end_bpm.map(|reached| {
+                        if cut_end {
+                            map.bpm_at_pulse(end_pulse)
+                        } else {
+                            reached
+                        }
+                    }),
                 }
             })
             .collect();
 
-        let start = |meter: &MeterChange| {
-            map.bar_start(meter.bar())
-                .expect("a validated map starts every meter change")
+        let bar_start = |bar| {
+            map.bar_start(bar)
+                .expect("a validated map starts every bar up to a pulse it locates")
         };
         let changes = map.meters();
         let first_bar = map.position(from_pulse).bar();
         let first_meter = changes.partition_point(|meter| meter.bar() <= first_bar) - 1;
         let last_meter = changes
-            .partition_point(|meter| start(meter) < through_pulse)
+            .partition_point(|meter| bar_start(meter.bar()) < through_pulse)
             .max(first_meter + 1);
         let end_meter = last_meter.min(first_meter + MAX_TIMING_ROWS);
         let meters = changes[first_meter..end_meter]
             .iter()
-            .map(|meter| MeterSegment {
-                bar: meter.bar(),
-                start_pulse: start(meter),
-                numerator: meter.numerator(),
-                denominator: meter.denominator(),
+            .map(|meter| {
+                let start_pulse = bar_start(meter.bar()).max(from_pulse);
+                let bar = map.position(start_pulse).bar();
+                MeterSegment {
+                    bar,
+                    start_pulse,
+                    pulses_into_bar: start_pulse - bar_start(bar),
+                    numerator: meter.numerator(),
+                    denominator: meter.denominator(),
+                }
             })
             .collect();
 

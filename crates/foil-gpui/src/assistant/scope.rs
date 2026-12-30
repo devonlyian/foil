@@ -513,9 +513,34 @@ impl FoilApp {
 
 #[cfg(test)]
 mod tests {
-    use foil_project::time::{MeterChange, TempoPoint, TempoRate, Transition};
+    use foil_project::{
+        session::{
+            Command, Session,
+            timing::{TimingChange, TimingEdit},
+        },
+        time::{MeterChange, TempoPoint, TempoRate, Transition},
+    };
 
-    use super::{TempoMap, bar_range, music_at};
+    use super::{TempoMap, bar_range, music_at, replaceable_tempo};
+
+    #[test]
+    fn tempo_map_review_only_a_blank_whole_tempo_is_replaceable() {
+        let mut session = Session::empty();
+        let set = |session: &mut Session, bpm| {
+            let rate = TempoRate::from_bpm(bpm).unwrap();
+            let map = TempoMap::new(
+                vec![TempoPoint::new(0, rate, Transition::Hold)],
+                vec![MeterChange::new(1, 4, 4).unwrap()],
+            )
+            .unwrap();
+            let edit = TimingEdit::new(session, TimingChange::Map(map)).unwrap();
+            session.execute(Command::Timing(Box::new(edit))).unwrap();
+        };
+        set(&mut session, 92.5);
+        assert_eq!(replaceable_tempo(&session), None);
+        set(&mut session, 93.);
+        assert_eq!(replaceable_tempo(&session), Some(93));
+    }
 
     #[test]
     fn tempo_map_bar_scopes_and_cursor_follow_meter_and_tempo_changes() {

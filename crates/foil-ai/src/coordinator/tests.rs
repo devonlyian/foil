@@ -353,6 +353,38 @@ fn proposal() -> Turn {
 }
 
 #[test]
+fn tempo_map_review_summary_cuts_curves_and_meters_at_the_range() {
+    let curve = Transition::Ramp {
+        bend: 100,
+        end: None,
+    };
+    let song = map(
+        vec![point(0, 120., curve), point(7680, 60., Transition::Hold)],
+        &[(1, 4, 4), (3, 3, 4)],
+    );
+    // Both ends are inside the curve, and the range starts inside bar 2.
+    let value = serde_json::to_value(TimingSummary::new(&song, 4800, 5000)).unwrap();
+    assert_eq!(
+        value["tempos"],
+        json!([{
+            "start_pulse": 4800, "end_pulse": 5000, "bpm": song.bpm_at_pulse(4800),
+            "transition": "section", "bend": 100, "end_bpm": song.bpm_at_pulse(5000),
+        }])
+    );
+    assert_eq!(
+        value["meters"],
+        json!([{
+            "bar": 2, "start_pulse": 4800, "pulses_into_bar": 960,
+            "numerator": 4, "denominator": 4,
+        }])
+    );
+    // A range that holds the whole curve keeps it as a ramp to the next point.
+    let value = serde_json::to_value(TimingSummary::new(&song, 0, 7680)).unwrap();
+    assert_eq!(value["tempos"][0]["transition"], "ramp");
+    assert_eq!(value["tempos"][0]["end_bpm"], json!(60.0));
+}
+
+#[test]
 fn tempo_map_summary_covers_only_the_range_and_reports_dropped_rows() {
     let ramp = Transition::Ramp { bend: 0, end: None };
     let song = map(
@@ -364,7 +396,7 @@ fn tempo_map_summary_covers_only_the_range_and_reports_dropped_rows() {
         ],
         &[(1, 4, 4), (3, 3, 4), (5, 6, 8), (20, 2, 4)],
     );
-    // Both ends fall inside a segment, and the next changes start at the excluded end.
+    // The range starts inside a ramp and a bar; the next changes start at its excluded end.
     let summary = TimingSummary::new(&song, 4800, 7680);
     assert_eq!(
         serde_json::to_value(&summary).unwrap(),
@@ -372,12 +404,24 @@ fn tempo_map_summary_covers_only_the_range_and_reports_dropped_rows() {
             "from_pulse": 4800,
             "through_pulse": 7680,
             "tempos": [{
-                "start_pulse": 3840, "end_pulse": 7680, "bpm": 90.0,
+                "start_pulse": 4800, "end_pulse": 7680, "bpm": 82.5,
                 "transition": "ramp", "bend": 0, "end_bpm": 60.0,
             }],
-            "meters": [{ "bar": 1, "start_pulse": 0, "numerator": 4, "denominator": 4 }],
+            "meters": [{
+                "bar": 2, "start_pulse": 4800, "pulses_into_bar": 960,
+                "numerator": 4, "denominator": 4,
+            }],
             "truncated": false,
         })
+    );
+    // The range ends inside the ramp: the next point and its tempo stay private.
+    let value = serde_json::to_value(TimingSummary::new(&song, 3840, 5760)).unwrap();
+    assert_eq!(
+        value["tempos"],
+        json!([{
+            "start_pulse": 3840, "end_pulse": 5760, "bpm": 90.0,
+            "transition": "ramp", "bend": 0, "end_bpm": 75.0,
+        }])
     );
 
     let dense = map(

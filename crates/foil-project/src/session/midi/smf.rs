@@ -1,25 +1,25 @@
-//! Standard MIDI Files at the project pulse boundary. Only notes and CCs become edits.
+//! Standard MIDI Files at the project pulse boundary: notes and CCs become track edits, and
+//! global events the conductor.
 
 use std::{
     collections::{HashMap, VecDeque},
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::Path,
     sync::Arc,
 };
 
 use midly::{
-    EventBytemapIter, Format, Header, MetaMessage, MidiMessage, Smf, Timing, Track, TrackEvent,
-    TrackEventKind,
-    num::{u4, u7, u15, u24, u28},
+    EventBytemapIter, Format, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind,
 };
 use thiserror::Error;
 
-use super::{CcInput, EventId, MidiClipInput, MidiOp, MidiPhrase, NoteInput, effective_velocity};
-use crate::{
-    session::{MAX_SOURCE_TRACKS, Material, Session},
-    time::{MIDI_PPQ, MeterChange},
-};
+use super::{CcInput, MidiClipInput, MidiOp, NoteInput};
+use crate::{session::MAX_SOURCE_TRACKS, time::MIDI_PPQ};
+
+mod conductor;
+pub use conductor::Conductor;
+use conductor::Globals;
 
 pub const MAX_SMF_BYTES: usize = 64 * 1024 * 1024;
 const MICROS_PER_MINUTE: u32 = 60_000_000;
@@ -47,8 +47,22 @@ pub enum MidiFileError {
     Delta,
     #[error("Tempo cannot be represented in a Standard MIDI File or Foil project")]
     Tempo,
-    #[error("MIDI export cannot keep tempo changes or time signatures other than 4/4 yet")]
+    #[error("MIDI export cannot hold this many tempo changes, or markers this close together")]
     Timing,
+    #[error("The file has different tempos at the same position")]
+    ConflictingTempo,
+    #[error("The file has different time signatures at the same position")]
+    ConflictingTimeSignature,
+    #[error("The file has different markers at the same position")]
+    ConflictingMarker,
+    #[error("The file changes the time signature in the middle of a bar")]
+    TimeSignaturePosition,
+    #[error("The file uses a time signature that Foil does not support")]
+    UnsupportedTimeSignature,
+    #[error("A marker name is empty, too long or not UTF-8 text")]
+    MarkerName,
+    #[error("The file has too many tempo, time signature or marker events")]
+    TimingLimit,
     #[error(
         "Overlapping notes end out of order on {track}, MIDI channel {channel}, pitch {pitch}, at pulse {pulse}. Shorten or move one note and try again."
     )]
@@ -62,7 +76,7 @@ pub enum MidiFileError {
     Io(#[from] io::Error),
 }
 
-/// Metadata that needs review before importing a file into a fixed 4/4, single-tempo song.
+/// What the file holds, for review before an import.
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct MidiImportSummary {
@@ -88,6 +102,7 @@ pub struct MidiImportSummary {
 pub struct MidiImport {
     tracks: Vec<ImportTrack>,
     summary: MidiImportSummary,
+    conductor: Result<Option<Conductor>, MidiFileError>,
 }
 
 impl MidiImport {
@@ -95,8 +110,14 @@ impl MidiImport {
         &self.summary
     }
 
+    /// The timing of the file, `None` when it states none, or why it cannot be applied.
+    /// Its pulse 0 is the start of the song, wherever the tracks are placed.
+    pub fn conductor(&self) -> Result<Option<&Conductor>, &MidiFileError> {
+        self.conductor.as_ref().map(Option::as_ref)
+    }
+
     /// Adds one track/clip per musical track. The caller controls placement and whether to
-    /// adopt the first tempo, and executes all operations together as one project command.
+    /// apply the conductor, and executes all operations together as one project command.
     pub fn append_tracks(self, start_pulse: u64, file_stem: &str, ops: &mut Vec<MidiOp>) {
         for track in self.tracks {
             let name = track.name.as_deref().unwrap_or(file_stem);
@@ -227,26 +248,11 @@ impl ImportTrack {
     }
 }
 
-#[derive(Default)]
-struct Timed<T> {
-    first: Option<(u64, T)>,
-    different: bool,
-}
-
-impl<T: Copy + PartialEq> Timed<T> {
-    fn add(&mut self, tick: u64, value: T) {
-        if let Some((first_tick, first)) = self.first {
-            self.different |= first != value;
-            if tick >= first_tick {
-                return;
-            }
-        }
-        self.first = Some((tick, value));
-    }
-
-    fn varying(&self) -> bool {
-        self.different || self.first.is_some_and(|(tick, _)| tick != 0)
-    }
+/// Whether sorted events change the value, or first state it after the start.
+fn varying<T: PartialEq>(events: &[(u64, T)]) -> bool {
+    events
+        .first()
+        .is_some_and(|(tick, first)| *tick != 0 || events.iter().any(|(_, value)| value != first))
 }
 
 fn read_chunk<'a>(bytes: &mut &'a [u8]) -> Result<(&'a [u8], &'a [u8]), MidiFileError> {
@@ -345,9 +351,9 @@ pub fn read_smf(bytes: &[u8]) -> Result<MidiImport, MidiFileError> {
     let mut import = MidiImport {
         tracks: Vec::new(),
         summary: MidiImportSummary::default(),
+        conductor: Ok(None),
     };
-    let mut tempos = Timed::default();
-    let mut meters = Timed::default();
+    let mut globals = Globals::default();
     for events in smf.tracks {
         let mut tracks = (0..if split { 16 } else { 1 })
             .map(|channel| ImportTrack {
@@ -398,12 +404,13 @@ pub fn read_smf(bytes: &[u8]) -> Result<MidiImport, MidiFileError> {
                     MetaMessage::EndOfTrack if ix == end_ix => {}
                     MetaMessage::EndOfTrack => return Err(MidiFileError::Malformed),
                     MetaMessage::Tempo(value) if value.as_int() != 0 => {
-                        tempos.add(tick, value.as_int())
+                        globals.tempos.push((tick, value.as_int()))
                     }
                     MetaMessage::Tempo(_) => return Err(MidiFileError::Tempo),
                     MetaMessage::TimeSignature(numerator, exponent, ..) if numerator != 0 => {
-                        meters.add(tick, (numerator, exponent))
+                        globals.meters.push((tick, (numerator, exponent)))
                     }
+                    MetaMessage::Marker(text) => globals.markers.push((tick, text)),
                     MetaMessage::TimeSignature(..) | MetaMessage::Unknown(0x51 | 0x58, _) => {
                         return Err(MidiFileError::Malformed);
                     }
@@ -431,260 +438,23 @@ pub fn read_smf(bytes: &[u8]) -> Result<MidiImport, MidiFileError> {
             }
         }
     }
-    if import.tracks.is_empty() {
+    globals.sort();
+    import.conductor = globals.conductor(to_pulse);
+    if import.tracks.is_empty() && !matches!(import.conductor, Ok(Some(_))) {
         return Err(MidiFileError::Empty);
     }
-    if let Some((_, micros)) = tempos.first {
-        let bpm = (MICROS_PER_MINUTE + micros / 2) / micros;
-        import.summary.first_bpm = Some(bpm);
-    }
-    import.summary.varying_tempo = tempos.varying();
-    import.summary.first_meter = meters.first.map(|(_, meter)| meter);
-    import.summary.varying_meter = meters.varying();
+    import.summary.first_bpm = globals
+        .tempos
+        .first()
+        .map(|&(_, micros)| (MICROS_PER_MINUTE + micros / 2) / micros);
+    import.summary.varying_tempo = varying(&globals.tempos);
+    import.summary.first_meter = globals.meters.first().map(|&(_, meter)| meter);
+    import.summary.varying_meter = varying(&globals.meters);
     Ok(import)
 }
 
-struct PulseEvent<'a> {
-    pulse: u64,
-    order: u8,
-    id: EventId,
-    kind: TrackEventKind<'a>,
-    note_end: Option<u64>,
-}
-
-fn meta<'a>(message: MetaMessage<'a>) -> TrackEvent<'a> {
-    TrackEvent {
-        delta: u28::new(0),
-        kind: TrackEventKind::Meta(message),
-    }
-}
-
-fn delta(pulse: u64, previous: u64) -> Result<u28, MidiFileError> {
-    u32::try_from(pulse - previous)
-        .ok()
-        .and_then(u28::try_from)
-        .ok_or(MidiFileError::Delta)
-}
-
-fn midi(channel: u8, message: MidiMessage) -> TrackEventKind<'static> {
-    TrackEventKind::Midi {
-        channel: u4::new(channel),
-        message,
-    }
-}
-
-fn music_track<'a>(
-    name: &'a str,
-    mut events: Vec<PulseEvent<'a>>,
-    end: u64,
-) -> Result<Track<'a>, MidiFileError> {
-    events.sort_unstable_by_key(|event| (event.pulse, event.order, event.id));
-    let mut ends = HashMap::new();
-    let mut track = Vec::with_capacity(events.len() + 2);
-    track.push(meta(MetaMessage::TrackName(name.as_bytes())));
-    let mut previous = 0;
-    for PulseEvent {
-        pulse,
-        kind,
-        note_end,
-        ..
-    } in events
-    {
-        if let (
-            Some(stop),
-            TrackEventKind::Midi {
-                channel,
-                message: MidiMessage::NoteOn { key, .. },
-            },
-        ) = (note_end, kind)
-            && ends
-                .insert((channel, key), stop)
-                .is_some_and(|last| last > stop)
-        {
-            return Err(MidiFileError::NoteOrder {
-                track: name.to_owned(),
-                channel: channel.as_int() + 1,
-                pitch: key.as_int(),
-                pulse: stop,
-            });
-        }
-        track.push(TrackEvent {
-            delta: delta(pulse, previous)?,
-            kind,
-        });
-        previous = pulse;
-    }
-    track.push(TrackEvent {
-        delta: delta(end, previous)?,
-        kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
-    });
-    Ok(track)
-}
-
-/// Writes format 1, with one conductor and an exported track per instrument. The caller
-/// is responsible for writing to a temporary file before replacing an existing file.
-pub fn write_smf(session: &Session, out: impl Write) -> Result<(), MidiFileError> {
-    MidiExport::prepare(session)?.write(out)
-}
-
-/// An export pins only the active musical events and their effective velocity scale.
-pub struct MidiExport {
-    tempo: u24,
-    tracks: Vec<ExportTrack>,
-}
-
-struct ExportTrack {
-    name: Arc<str>,
-    clips: Vec<ExportClip>,
-}
-
-struct ExportClip {
-    range: std::ops::Range<u64>,
-    phrase: Arc<MidiPhrase>,
-    percent: u16,
-}
-
-impl MidiExport {
-    pub fn prepare(session: &Session) -> Result<Self, MidiFileError> {
-        let map = session.tempo();
-        let other_meter = |meter: &MeterChange| (meter.numerator(), meter.denominator()) != (4, 4);
-        if !map.is_constant() || map.meters().iter().any(other_meter) {
-            return Err(MidiFileError::Timing);
-        }
-        let micros = f64::from(MICROS_PER_MINUTE) / map.initial_rate().bpm();
-        let tempo = u24::try_from(micros.round() as u32).ok_or(MidiFileError::Tempo)?;
-        let mut clips = HashMap::<_, Vec<_>>::new();
-        let mut has_music = false;
-        for clip in session.clips() {
-            let (Material::Midi(phrase), Some(range)) = (clip.material(), clip.pulse_range())
-            else {
-                continue;
-            };
-            has_music |= !phrase.notes().is_empty() || !phrase.cc().is_empty();
-            clips.entry(clip.channel()).or_default().push(ExportClip {
-                range,
-                phrase: Arc::clone(phrase),
-                percent: session.value(clip.param()).unwrap_or(100.).round() as u16,
-            });
-        }
-        if !has_music {
-            return Err(MidiFileError::Empty);
-        }
-        let tracks = session
-            .channels()
-            .iter()
-            .filter(|channel| channel.is_instrument())
-            .map(|channel| ExportTrack {
-                name: channel.shared_name(),
-                clips: clips.remove(&channel.id()).unwrap_or_default(),
-            })
-            .collect();
-        Ok(Self { tempo, tracks })
-    }
-
-    pub fn write(&self, out: impl Write) -> Result<(), MidiFileError> {
-        let mut smf = Smf::new(Header::new(
-            Format::Parallel,
-            Timing::Metrical(u15::new(MIDI_PPQ as u16)),
-        ));
-        smf.tracks.push(vec![
-            meta(MetaMessage::Tempo(self.tempo)),
-            meta(MetaMessage::TimeSignature(4, 2, 24, 8)),
-            meta(MetaMessage::EndOfTrack),
-        ]);
-        for track in &self.tracks {
-            let mut events = Vec::new();
-            let mut end = 0;
-            for ExportClip {
-                range,
-                phrase,
-                percent,
-            } in &track.clips
-            {
-                end = end.max(range.end);
-                for note in phrase.notes() {
-                    let key = u7::new(note.pitch);
-                    let start = range.start + note.start_pulse;
-                    let stop = start + note.duration_pulses;
-                    events.push(PulseEvent {
-                        pulse: start,
-                        order: 2,
-                        id: note.id,
-                        kind: midi(
-                            note.channel,
-                            MidiMessage::NoteOn {
-                                key,
-                                vel: u7::new(effective_velocity(note.velocity, *percent)),
-                            },
-                        ),
-                        note_end: Some(stop),
-                    });
-                    events.push(PulseEvent {
-                        pulse: stop,
-                        order: 0,
-                        id: note.id,
-                        kind: midi(
-                            note.channel,
-                            MidiMessage::NoteOff {
-                                key,
-                                vel: u7::new(0),
-                            },
-                        ),
-                        note_end: None,
-                    });
-                }
-                for cc in phrase.cc() {
-                    events.push(PulseEvent {
-                        pulse: range.start + cc.pulse,
-                        order: 1,
-                        id: cc.id,
-                        kind: midi(
-                            cc.channel,
-                            MidiMessage::Controller {
-                                controller: u7::new(cc.controller),
-                                value: u7::new(cc.value),
-                            },
-                        ),
-                        note_end: None,
-                    });
-                }
-            }
-            smf.tracks.push(music_track(&track.name, events, end)?);
-        }
-        let mut limited = Limited {
-            out,
-            remaining: MAX_SMF_BYTES,
-            exceeded: false,
-        };
-        let result = smf.write_std(&mut limited);
-        if limited.exceeded {
-            return Err(MidiFileError::TooLarge);
-        }
-        result.map_err(MidiFileError::from)
-    }
-}
-
-struct Limited<W> {
-    out: W,
-    remaining: usize,
-    exceeded: bool,
-}
-
-impl<W: Write> Write for Limited<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.remaining {
-            self.exceeded = true;
-            return Err(io::Error::other("MIDI file exceeds size limit"));
-        }
-        let written = self.out.write(bytes)?;
-        self.remaining -= written;
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.out.flush()
-    }
-}
+mod export;
+pub use export::{MidiExport, write_smf};
 
 #[cfg(test)]
 mod tests;

@@ -157,6 +157,7 @@ catalog! { "history":
     const TEMPO_MAP_EDIT = "Edit tempo map", "템포 맵 편집";
     const METER_EDIT = "Edit time signature", "박자 편집";
     const MARKER_EDIT = "Edit markers", "마커 편집";
+    const IMPORT_TIMING = "Import MIDI with file timing", "파일 템포·박자로 MIDI 가져오기";
     const ADD_INSTRUMENT_TRACK = "Add instrument track · {track}", "악기 트랙 추가 · {track}";
     const EDIT_MIDI_CLIP = "Edit MIDI · {clip}", "MIDI 편집 · {clip}";
     const EDIT_MIDI_CLIPS = "Edit {count} MIDI clips", "MIDI 클립 {count}개 편집";
@@ -616,6 +617,9 @@ pub(crate) fn description(locale: Locale, session: &Session, edit: &Edit) -> Str
                 }
                 tracks => sentence!(locale, PRINT_TRACKS, action, count = tracks.len()),
             }
+        }
+        Edit::Tempo(delta) | Edit::Markers(delta) if delta.action() == TimingAction::Import => {
+            IMPORT_TIMING.in_locale(locale).into()
         }
         Edit::Tempo(delta) if matches!(delta.action(), TimingAction::Meter) => {
             METER_EDIT.in_locale(locale).into()

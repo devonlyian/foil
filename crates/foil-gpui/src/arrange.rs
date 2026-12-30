@@ -1040,6 +1040,9 @@ impl FoilApp {
                 _ => None,
             };
             let audio_change = match &applied {
+                Some(ProjectEdit::Tempo(delta)) if !delta.added().is_empty() => {
+                    AudioStructureChange::Arrangement
+                }
                 Some(
                     ProjectEdit::Clips(_)
                     | ProjectEdit::RecordPass(_)
@@ -1071,6 +1074,9 @@ impl FoilApp {
             } else {
                 match &applied {
                     Some(ProjectEdit::AddAudioTrack(channel)) => Some(channel.id()),
+                    Some(ProjectEdit::Tempo(delta)) => {
+                        delta.added().first().map(|&(track, _)| track)
+                    }
                     _ => midi
                         .and_then(|delta| delta.channels().first())
                         .map(|channel| channel.id()),

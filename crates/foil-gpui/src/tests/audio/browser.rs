@@ -1121,10 +1121,12 @@ async fn browser_keyboard_and_drop_validate_one_project_edit(cx: &mut TestAppCon
         let at = ruler_at(w, 0.6);
         drop_files(w, cx, at, vec![original]);
         assert!(w.try_find("import-drop-preview").is_none());
+        assert_eq!(w.find("midi-timing").checked(), Some(false));
         w.click("confirm-midi-import", cx);
     });
     cx.update(|cx| {
         let project = &view.read(cx).session;
+        assert_eq!(project.tempo().initial_rate().bpm(), 120.);
         assert_eq!(project.history().past().len(), 3);
         assert!(project.clips().iter().any(|clip| clip.channel() != track && matches!(clip.material(), Material::Midi(_))));
     });

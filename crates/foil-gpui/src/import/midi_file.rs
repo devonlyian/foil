@@ -1,10 +1,12 @@
 use foil_project::session::{
     MAX_SOURCE_TRACKS,
     midi::{
-        MidiEdit, MidiOp,
-        smf::{MidiImport, read_smf_file},
+        MidiEdit,
+        smf::{Conductor, MidiImport, read_smf_file},
     },
+    timing::TimingEdit,
 };
+use gpui_kit::component::checkbox::Checkbox;
 
 use super::*;
 use crate::messages::{Locale, midi_file as midi};
@@ -12,12 +14,31 @@ use crate::messages::{Locale, midi_file as midi};
 pub(super) struct MidiPlacement {
     files: Vec<MidiFile>,
     pulse: u64,
-    tempo: Option<u16>,
+    /// The one file whose conductor replaces the song's tempo, meters and markers.
+    timing: Option<usize>,
 }
 
 struct MidiFile {
     path: PathBuf,
     data: MidiImport,
+}
+
+impl MidiPlacement {
+    fn conductor(&self) -> Option<&Conductor> {
+        self.files[self.timing?].data.conductor().ok().flatten()
+    }
+
+    fn track_count(&self) -> usize {
+        self.files
+            .iter()
+            .map(|file| file.data.summary().track_count)
+            .sum()
+    }
+
+    /// A conductor-only file adds nothing unless its timing is chosen.
+    fn can_confirm(&self) -> bool {
+        self.timing.is_some() || self.track_count() > 0
+    }
 }
 
 impl FoilApp {
@@ -106,26 +127,19 @@ impl FoilApp {
                     midi::track_limit(locale, required, MAX_SOURCE_TRACKS)
                 }));
             }
-            let empty = self.session.clips().is_empty() && self.session.takes().is_empty();
-            let tempo = if empty {
-                files
-                    .iter()
-                    .find_map(|file| file.data.summary().first_bpm)
-                    .map(u16::try_from)
-                    .transpose()
-                    .map_err(|_| Notice::from(midi::TEMPO_LIMIT))?
-            } else {
-                None
-            };
             let map = self.session.tempo();
             let pulse = map
                 .time_at(request.target.beat)
                 .and_then(|time| map.pulse_at(time))
                 .map_err(|error| notice!(m::position_error, error = error => detail))?;
+            let timing = (files.len() == 1
+                && self.session.has_empty_timing()
+                && matches!(files[0].data.conductor(), Ok(Some(_))))
+            .then_some(0);
             Ok(MidiPlacement {
                 files,
                 pulse,
-                tempo,
+                timing,
             })
         });
         match placement {
@@ -149,9 +163,12 @@ impl FoilApp {
     }
 
     pub(super) fn confirm_midi_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((request, ImportStage::PlacingMidi(_))) = &self.import.pending else {
+        let Some((request, ImportStage::PlacingMidi(dialog))) = &self.import.pending else {
             return;
         };
+        if !dialog.can_confirm() {
+            return;
+        }
         if !self.current_request(request.id) {
             self.cancel_import_for_edit(window, cx);
             cx.notify();
@@ -161,10 +178,9 @@ impl FoilApp {
             return;
         };
         RequestFocus(request.restore).restore(&self.focus, window, cx);
+        // Appending consumes the files, so the chosen conductor is copied out first.
+        let conductor = dialog.conductor().cloned();
         let mut ops = Vec::new();
-        if let Some(tempo) = dialog.tempo {
-            ops.push(MidiOp::SetTempo(tempo));
-        }
         for file in dialog.files {
             let stem = file.path.file_stem().map(|stem| stem.to_string_lossy());
             file.data.append_tracks(
@@ -173,7 +189,18 @@ impl FoilApp {
                 &mut ops,
             );
         }
-        self.execute(Command::Midi(MidiEdit::new(&self.session, ops)), window, cx);
+        let command = match conductor {
+            Some(conductor) => match TimingEdit::import_midi(&self.session, &conductor, ops) {
+                Ok(edit) => Command::Timing(Box::new(edit)),
+                Err(error) => {
+                    self.import_failed(error);
+                    cx.notify();
+                    return;
+                }
+            },
+            None => Command::Midi(MidiEdit::new(&self.session, ops)),
+        };
+        self.execute(command, window, cx);
     }
 
     pub(super) fn midi_import_overlay(
@@ -183,22 +210,73 @@ impl FoilApp {
     ) -> AnyElement {
         let p = palette(cx);
         let locale = Locale::get(cx);
-        let position = self.session.tempo().position(dialog.pulse);
+        let map = dialog
+            .conductor()
+            .map_or_else(|| self.session.tempo(), Conductor::tempo);
         let summary = midi::target(
             locale,
-            position.bar(),
-            u64::from(position.beat()),
-            u64::from(position.offset()),
-            dialog
-                .tempo
-                .unwrap_or(self.session.tempo().initial_rate().bpm().round() as u16),
-            dialog.tempo.is_some(),
+            dialog.track_count() > 0,
+            dialog.timing.is_some(),
+            map,
+            dialog.pulse,
         );
-        let files = dialog.files.iter().map(|file| {
+        let replaced_tracks =
+            (dialog.timing.is_some() && !self.session.has_empty_timing()).then(|| {
+                self.session
+                    .channels()
+                    .iter()
+                    .filter(|track| track.id().is_source())
+                    .count()
+            });
+        let single = dialog.files.len() == 1;
+        let files = dialog.files.iter().enumerate().map(|(ix, file)| {
             let summary = file.data.summary();
-            let different_timing = summary.varying_tempo
-                || summary.varying_meter
-                || summary.first_meter.is_some_and(|meter| meter != (4, 2));
+            let id = |name: &'static str| {
+                if single {
+                    ElementId::from(name)
+                } else {
+                    ElementId::from((name, ix))
+                }
+            };
+            let timing = match file.data.conductor() {
+                Ok(None) => None,
+                Ok(Some(conductor)) => Some(
+                    column()
+                        .gap_1()
+                        .child(div().child(midi::timing_counts(
+                            locale,
+                            conductor.tempo().points().len() - 1,
+                            conductor.tempo().meters().len() - 1,
+                            conductor.markers().items().len(),
+                        )))
+                        .child(
+                            Checkbox::new(id("midi-timing"))
+                                .label(midi::USE_TIMING.text(cx))
+                                .checked(dialog.timing == Some(ix))
+                                .on_click(cx.listener(move |app, checked: &bool, _, cx| {
+                                    if let Some((_, ImportStage::PlacingMidi(dialog))) =
+                                        &mut app.import.pending
+                                    {
+                                        dialog.timing = checked.then_some(ix);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .into_any_element(),
+                ),
+                Err(error) => {
+                    let reason = midi::timing_error(locale, error);
+                    Some(
+                        div()
+                            .id(id("midi-timing-unsupported"))
+                            .test_support()
+                            .role(Role::Alert)
+                            .aria_label(reason.clone())
+                            .child(reason)
+                            .into_any_element(),
+                    )
+                }
+            };
             column()
                 .gap_1()
                 .child(
@@ -207,11 +285,7 @@ impl FoilApp {
                         .child(m::file_name(&file.path)),
                 )
                 .child(div().child(midi::counts(locale, summary)))
-                .child(div().child(midi::file_tempo(locale, summary.first_bpm)))
-                .child(div().child(midi::file_meter(locale, summary.first_meter)))
-                .when(different_timing, |file| {
-                    file.child(div().child(midi::RELATIVE_ONLY.text(cx)))
-                })
+                .children(timing)
                 .children(midi::ignored(locale, summary).map(|note| div().child(note)))
                 .children(midi::repaired(locale, summary).map(|note| div().child(note)))
         });
@@ -251,6 +325,15 @@ impl FoilApp {
                             .overflow_y_scrollbar()
                             .id("midi-import-files"),
                     )
+                    .children(replaced_tracks.map(|tracks| {
+                        let warning = midi::replace_timing(locale, tracks);
+                        div()
+                            .id("midi-timing-replace")
+                            .test_support()
+                            .role(Role::Alert)
+                            .aria_label(warning.clone())
+                            .child(warning)
+                    }))
                     .child(
                         row()
                             .justify_end()
@@ -261,11 +344,21 @@ impl FoilApp {
                                 }),
                             ))
                             .child(
-                                button("confirm-midi-import", m::IMPORT.text(cx))
-                                    .primary()
-                                    .on_click(cx.listener(|app, _, window, cx| {
+                                button(
+                                    "confirm-midi-import",
+                                    if replaced_tracks.is_some() {
+                                        midi::REPLACE_AND_IMPORT.text(cx)
+                                    } else {
+                                        m::IMPORT.text(cx)
+                                    },
+                                )
+                                .primary()
+                                .disabled(!dialog.can_confirm())
+                                .on_click(cx.listener(
+                                    |app, _, window, cx| {
                                         app.confirm_midi_import(window, cx);
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
             )

@@ -1,6 +1,15 @@
 use super::*;
-use crate::session::{Command, midi::MidiEdit};
-use crate::time::{MeterChange, TempoMap, TempoPoint, TempoRate, Transition};
+use crate::session::{
+    Command, EditError, Material, Session,
+    midi::{MidiEdit, effective_velocity},
+    timing::{Marker, MarkerBase, MarkerTrack, TimingChange, TimingEdit},
+};
+use crate::time::{MeterChange, TICKS_PER_SECOND, TempoMap, TempoPoint, TempoRate, Transition};
+use midly::{
+    Header,
+    num::{u15, u24, u28},
+};
+use uuid::Uuid;
 
 fn raw(format: u16, ppq: u16, tracks: &[&[u8]]) -> Vec<u8> {
     let mut bytes = b"MThd\0\0\0\x06".to_vec();
@@ -15,15 +24,46 @@ fn raw(format: u16, ppq: u16, tracks: &[&[u8]]) -> Vec<u8> {
     bytes
 }
 
+/// Imports the music and adopts the file's conductor, when it has one.
 fn import(session: &mut Session, file: MidiImport, start: u64) {
-    let mut ops = file
-        .summary()
-        .first_bpm
-        .map_or_else(Vec::new, |bpm| vec![MidiOp::SetTempo(bpm as u16)]);
+    let conductor = file.conductor().unwrap().cloned();
+    let mut ops = Vec::new();
     file.append_tracks(start, "Fixture", &mut ops);
-    session
-        .execute(Command::Midi(MidiEdit::new(session, ops)))
-        .unwrap();
+    let command = match conductor {
+        Some(conductor) => Command::Timing(Box::new(
+            TimingEdit::import_midi(session, &conductor, ops).unwrap(),
+        )),
+        None => Command::Midi(MidiEdit::new(session, ops)),
+    };
+    session.execute(command).unwrap();
+}
+
+fn tempos(map: &TempoMap) -> Vec<(u64, f64)> {
+    map.points()
+        .iter()
+        .map(|point| (point.pulse(), point.rate().bpm()))
+        .collect()
+}
+
+fn meters(map: &TempoMap) -> Vec<(u64, u8, u8)> {
+    map.meters()
+        .iter()
+        .map(|meter| (meter.bar(), meter.numerator(), meter.denominator()))
+        .collect()
+}
+
+fn markers(track: &MarkerTrack) -> Vec<(&str, u64)> {
+    track
+        .items()
+        .iter()
+        .map(|marker| (marker.name(), marker.at()))
+        .collect()
+}
+
+fn export(session: &Session) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_smf(session, &mut bytes).unwrap();
+    bytes
 }
 
 const EOT: &[u8] = &[0, 0xff, 0x2f, 0];
@@ -84,6 +124,8 @@ fn smf_format_one_summarizes_conductor_and_repairs_unpaired_notes() {
         (2, 1, 1)
     );
     assert_eq!(summary.first_bpm, Some(92));
+    // 650000 µs is not exactly 92 BPM and must not be rounded to it.
+    let precise = TempoRate::from_bpm(60_000_000. / 650_000.).unwrap().bpm();
     assert!(summary.varying_tempo);
     assert_eq!(summary.first_meter, Some((3, 2)));
     assert_eq!(
@@ -99,9 +141,21 @@ fn smf_format_one_summarizes_conductor_and_repairs_unpaired_notes() {
     assert_eq!(data.tracks[1].cc, [CcInput::new(5, 11, 10, 100)]);
     let mut session = Session::empty();
     import(&mut session, data, 3840);
-    assert_eq!(session.tempo().initial_rate().bpm(), 92.);
+    assert_eq!(tempos(session.tempo()), [(0, precise), (960, 120.)]);
+    assert_eq!(meters(session.tempo()), [(1, 3, 4)]);
     assert_eq!(session.channels()[0].name(), "Lead");
     assert_eq!(session.clips()[0].pulse_range(), Some(3840..3890));
+    let exported = export(&session);
+    assert!(
+        Smf::parse(&exported).unwrap().tracks[0]
+            .iter()
+            .any(|event| event.kind == TrackEventKind::Meta(MetaMessage::Tempo(u24::new(650_000))))
+    );
+    let again = read_smf(&exported).unwrap();
+    assert_eq!(
+        tempos(again.conductor().unwrap().unwrap().tempo()),
+        tempos(session.tempo())
+    );
     session.execute(Command::Undo).unwrap();
     assert_eq!(session.tempo().initial_rate().bpm(), 120.);
     assert!(session.clips().is_empty());
@@ -270,28 +324,185 @@ fn smf_export_round_trip_preserves_events_across_clips_and_effective_velocity() 
 }
 
 #[test]
-fn tempo_map_export_refuses_changes_it_cannot_write() {
-    let session = multi_clip_session(30);
-    let start = session.tempo().points()[0];
-    let later = TempoPoint::new(3840, TempoRate::from_bpm(60.).unwrap(), Transition::Hold);
-    let common = session.tempo().meters()[0];
-    for (points, meters) in [
-        (vec![start, later], vec![common]),
-        (vec![start], vec![MeterChange::new(1, 3, 4).unwrap()]),
-        (
-            vec![start],
-            vec![common, MeterChange::new(3, 6, 8).unwrap()],
-        ),
-    ] {
-        let mut session = multi_clip_session(30);
-        session.tempo = TempoMap::new(points, meters).unwrap();
-        let mut output = Vec::new();
-        assert!(matches!(
-            write_smf(&session, &mut output),
-            Err(MidiFileError::Timing)
-        ));
-        assert!(output.is_empty());
+fn tempo_map_cross_track_conductor_round_trips_with_one_undo() {
+    // 480 PPQ: the conductor events are split over a tempo track, a music track
+    // boundary, and a third track that has only global meta events.
+    let bytes = raw(
+        1,
+        480,
+        &[
+            &[
+                0, 0xff, 0x51, 3, 0x07, 0xa1, 0x20, 0, 0xff, 0x58, 4, 4, 2, 24, 8, 0x8f, 0, 0xff,
+                0x51, 3, 0x0a, 0x2c, 0x2b, 0, 0xff, 0x2f, 0,
+            ],
+            &[
+                0, 0x90, 60, 80, 0x8f, 0, 0x80, 60, 0, 0, 0xb0, 64, 127, 0, 0x90, 62, 90, 0x8f, 0,
+                0x80, 62, 0, 0, 0xff, 0x2f, 0,
+            ],
+            &[
+                0x8f, 0, 0xff, 0x58, 4, 6, 3, 24, 8, 0, 0xff, 6, 6, 0xed, 0x9b, 0x84, 0xeb, 0xa0,
+                0xb4, 0, 0xff, 0x2f, 0,
+            ],
+        ],
+    );
+    let file = read_smf(&bytes).unwrap();
+    assert_eq!(file.summary().track_count, 1);
+    let mut session = Session::empty();
+    assert!(session.has_empty_timing());
+    import(&mut session, file, 960);
+    assert_eq!(tempos(session.tempo()), [(0, 120.), (3840, 90.)]);
+    assert_eq!(meters(session.tempo()), [(1, 4, 4), (2, 6, 8)]);
+    assert_eq!(session.markers().base(), MarkerBase::Musical);
+    assert_eq!(markers(session.markers()), [("후렴", 3840)]);
+    // Placement moves the clip only, not the conductor.
+    assert_eq!(session.clips()[0].pulse_range().unwrap().start, 960);
+    assert!(!session.has_empty_timing());
+    assert_eq!(session.history().past().len(), 1);
+
+    let again = read_smf(&export(&session)).unwrap();
+    let conductor = again.conductor().unwrap().unwrap();
+    assert_eq!(conductor.tempo(), session.tempo());
+    assert_eq!(markers(conductor.markers()), markers(session.markers()));
+    let mut roundtrip = Session::empty();
+    import(&mut roundtrip, again, 0);
+    assert_eq!(absolute_events(&roundtrip), absolute_events(&session));
+
+    session.execute(Command::Undo).unwrap();
+    assert!(session.has_empty_timing());
+    assert!(session.clips().is_empty());
+    session.execute(Command::Redo).unwrap();
+    assert_eq!(markers(session.markers()), [("후렴", 3840)]);
+    assert_eq!(session.clips().len(), 1);
+}
+
+#[test]
+fn tempo_map_exported_ramps_stay_within_a_millisecond_between_points() {
+    let rate = |bpm| TempoRate::from_bpm(bpm).unwrap();
+    let ramp = |bend, end| Transition::Ramp { bend, end };
+    let map = TempoMap::new(
+        vec![
+            TempoPoint::new(0, rate(120.), ramp(0, None)),
+            TempoPoint::new(3840, rate(60.), ramp(60, None)),
+            TempoPoint::new(7680, rate(180.), ramp(-100, Some(rate(90.)))),
+            TempoPoint::new(11520, rate(100.), Transition::Hold),
+        ],
+        vec![MeterChange::new(1, 4, 4).unwrap()],
+    )
+    .unwrap();
+    let mut session = multi_clip_session(30);
+    session
+        .execute(Command::Timing(Box::new(
+            TimingEdit::new(&session, TimingChange::Map(map.clone())).unwrap(),
+        )))
+        .unwrap();
+    let file = read_smf(&export(&session)).unwrap();
+    let steps = file.conductor().unwrap().unwrap().tempo();
+    assert!(
+        steps
+            .points()
+            .iter()
+            .all(|point| point.transition() == Transition::Hold)
+    );
+    let millisecond = TICKS_PER_SECOND / 1000;
+    // Segment ends, midpoints and positions between the exported steps.
+    for pulse in (0..=15360).step_by(30) {
+        let expected = map.time_at_pulse(pulse).unwrap().ticks();
+        let actual = steps.time_at_pulse(pulse).unwrap().ticks();
+        assert!(
+            expected.abs_diff(actual) <= millisecond,
+            "pulse {pulse}: {expected} != {actual}"
+        );
     }
+}
+
+#[test]
+fn tempo_map_duplicate_events_collapse_and_invalid_maps_keep_music() {
+    const NOTE: &[u8] = &[0, 0x90, 60, 90, 1, 0x80, 60, 0, 0, 0xff, 0x2f, 0];
+    let global: &[u8] = &[
+        0, 0xff, 0x51, 3, 0x07, 0xa1, 0x20, 0, 0xff, 0x58, 4, 3, 2, 24, 8, 0, 0xff, 6, 1, b'A', 0,
+        0xff, 0x2f, 0,
+    ];
+    let file = read_smf(&raw(1, 960, &[global, global, NOTE])).unwrap();
+    let conductor = file.conductor().unwrap().unwrap();
+    assert_eq!(tempos(conductor.tempo()), [(0, 120.)]);
+    assert_eq!(meters(conductor.tempo()), [(1, 3, 4)]);
+    assert_eq!(markers(conductor.markers()), [("A", 0)]);
+
+    let other: &[u8] = &[0, 0xff, 0x51, 3, 0x09, 0xeb, 0x10, 0, 0xff, 0x2f, 0];
+    let mid_bar: &[u8] = &[1, 0xff, 0x58, 4, 3, 2, 24, 8, 0, 0xff, 0x2f, 0];
+    for invalid in [other, mid_bar] {
+        let file = read_smf(&raw(1, 960, &[global, invalid, NOTE])).unwrap();
+        match file.conductor() {
+            Err(MidiFileError::ConflictingTempo) => assert_eq!(invalid, other),
+            Err(MidiFileError::TimeSignaturePosition) => assert_eq!(invalid, mid_bar),
+            result => panic!("unexpected conductor: {result:?}"),
+        }
+        let mut ops = Vec::new();
+        file.append_tracks(0, "Fixture", &mut ops);
+        let mut session = Session::empty();
+        session
+            .execute(Command::Midi(MidiEdit::new(&session, ops)))
+            .unwrap();
+        assert_eq!(session.clips().len(), 1);
+        assert_eq!(session.tempo(), Session::empty().tempo());
+    }
+}
+
+#[test]
+fn tempo_map_conductor_only_import_replaces_timing_atomically() {
+    let file = read_smf(&raw(
+        0,
+        480,
+        &[&[0, 0xff, 0x51, 3, 0x09, 0xeb, 0x10, 0, 0xff, 0x2f, 0]],
+    ))
+    .unwrap();
+    assert_eq!(file.summary().track_count, 0);
+    let conductor = file.conductor().unwrap().unwrap();
+
+    let mut session = Session::empty();
+    let old = MarkerTrack::new(
+        MarkerBase::Musical,
+        vec![Marker::new(Uuid::new_v4(), Arc::from("Old"), 3840).unwrap()],
+    )
+    .unwrap();
+    session
+        .execute(Command::Timing(Box::new(
+            TimingEdit::new(&session, TimingChange::Markers(old.clone())).unwrap(),
+        )))
+        .unwrap();
+
+    // One bad operation rejects the whole import, map and markers included.
+    let bad = vec![MidiOp::AddTrack {
+        name: Arc::from("Bad"),
+        clips: vec![MidiClipInput::new(
+            "Bad",
+            0,
+            1,
+            vec![NoteInput::new(0, 60, 0, 2, 90)],
+            vec![],
+        )],
+    }];
+    assert!(TimingEdit::import_midi(&session, conductor, bad).is_err());
+    assert!(matches!(
+        TimingEdit::import_midi(&session, conductor, vec![MidiOp::SetTempo(90)]),
+        Err(EditError::InvalidMidi)
+    ));
+
+    let edit = TimingEdit::import_midi(&session, conductor, Vec::new()).unwrap();
+    session
+        .execute(Command::Timing(Box::new(edit.clone())))
+        .unwrap();
+    assert_eq!(session.tempo(), conductor.tempo());
+    assert!(session.markers().items().is_empty());
+    assert_eq!(session.history().past().len(), 2);
+    session.execute(Command::Undo).unwrap();
+    assert_eq!(session.tempo(), Session::empty().tempo());
+    assert_eq!(session.markers(), &old);
+    assert_eq!(
+        session.execute(Command::Timing(Box::new(edit))),
+        Err(EditError::StaleTiming)
+    );
+    assert_eq!(session.markers(), &old);
 }
 
 #[test]

@@ -9,6 +9,7 @@ pub(crate) mod editor;
 pub(crate) mod effects;
 pub(crate) mod extensions;
 pub(crate) mod external;
+pub(crate) mod globals;
 pub(crate) mod history;
 pub(crate) mod import;
 pub(crate) mod mastering;
@@ -393,6 +394,7 @@ pub(crate) fn translatable() -> impl Iterator<Item = Message> {
         editor::CATALOG,
         effects::CATALOG,
         extensions::CATALOG,
+        globals::CATALOG,
         history::CATALOG,
         import::CATALOG,
         mastering::CATALOG,

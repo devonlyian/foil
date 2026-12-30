@@ -1,0 +1,42 @@
+use super::catalog;
+
+catalog! { "globals":
+    pub(crate) const GLOBAL_TRACKS = "Global tracks", "전역 트랙";
+    pub(crate) const LAST_HOLDS = "The last point holds its tempo.", "마지막 점은 템포를 유지합니다.";
+    pub(crate) const MARKERS = "Markers", "마커";
+    pub(crate) const SIGNATURE = "Time signature", "박자";
+    pub(crate) const TEMPO = "Tempo", "템포";
+    pub(crate) const BEAT_LINEAR = "Beat-linear", "박 기준";
+    pub(crate) const TIME_LINEAR = "Time-linear", "시간 기준";
+    pub(crate) const ADD = "Add…", "추가…";
+    pub(crate) const EDIT = "Edit…", "편집…";
+    pub(crate) const DELETE = "Delete", "삭제";
+    pub(crate) const PREVIOUS = "Previous", "이전";
+    pub(crate) const NEXT = "Next", "다음";
+    pub(crate) const MUSICAL = "Musical position", "음악 위치";
+    pub(crate) const SECONDS = "Seconds", "절대 시간";
+    pub(crate) const JUMP = "Jump", "즉시";
+    pub(crate) const LINEAR = "Linear", "직선";
+    pub(crate) const CURVE = "Curve", "곡선";
+    pub(crate) const TEMPO_RANGE = "Tempo range…", "템포 표시 범위…";
+    pub(crate) const FIT = "Fit tempo range", "템포 범위 맞추기";
+    pub(crate) const EDIT_TEMPO = "Edit tempo…", "템포 편집…";
+    pub(crate) const EDIT_SIGNATURE = "Edit time signature…", "박자 편집…";
+    pub(crate) const MARKER_NAME = "Marker name", "마커 이름";
+    pub(crate) const POSITION = "Position", "위치";
+    pub(crate) const BPM = "BPM", "BPM";
+    pub(crate) const TRANSITION = "Transition", "전환";
+    pub(crate) const BEND = "Curve bend", "곡률";
+    pub(crate) const END_BPM = "End BPM", "끝 BPM";
+    pub(crate) const FROM_PREVIOUS = "From previous", "이전 점부터";
+    pub(crate) const NUMERATOR = "Beats per bar", "마디당 박 수";
+    pub(crate) const DENOMINATOR = "Beat unit", "박 단위";
+    pub(crate) const MINIMUM = "Minimum", "최소";
+    pub(crate) const MAXIMUM = "Maximum", "최대";
+    pub(crate) const APPLY = "Apply", "적용";
+    pub(crate) const CANCEL = "Cancel", "취소";
+    pub(crate) const INVALID_POSITION = "Choose an available position in the song.", "곡 안의 빈 위치를 선택하세요.";
+    pub(crate) const INVALID_TEMPO = "Enter 1–65,535 BPM with up to three decimal places.", "1~65,535 BPM을 소수점 이하 세 자리까지 입력하세요.";
+    pub(crate) const INVALID_SIGNATURE = "Enter 1–32 beats and a beat unit of 1, 2, 4, 8, 16, 32 or 64.", "박 수는 1~32, 박 단위는 1, 2, 4, 8, 16, 32, 64 중 하나를 입력하세요.";
+    pub(crate) const INVALID_RANGE = "Enter two whole numbers from 1 to 65,535, lower value first.", "1~65,535 사이의 정수 두 개를 작은 값부터 입력하세요.";
+}

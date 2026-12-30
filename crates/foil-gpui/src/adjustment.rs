@@ -4,13 +4,14 @@ use crate::{
     editor::fades::{FadeDrag, FadeTarget, milliseconds},
     messages::{Locale, adjustment as m, transport},
     theme::{MONO, palette, unit},
+    timeline::globals::{GlobalDialog, tempo_change},
 };
 use foil_project::{
     session::{
         ChannelId, ClipId, Command, DeviceId, EditError, Param, Session,
         effects::{BuiltInEffect, EffectParameter, MASTERING_LIMITER, Scale},
     },
-    time::Time,
+    time::{TempoPoint, TempoRate, Time},
 };
 use gpui_kit::{
     base::{ElementExt as _, FocusTrapElement as _, Slider, SliderTrack},
@@ -282,6 +283,21 @@ fn parse_value(param: Param, text: &str) -> Option<f32> {
 
 /// One key step of a continuous effect setting: a twelfth of an octave on a logarithmic scale
 /// (a forty-eighth with Shift), otherwise one unit (a tenth with Shift).
+/// A typed tempo: plain digits with at most three decimals, within the supported range.
+fn parse_tempo(text: &str) -> Option<TempoRate> {
+    let text = text.trim();
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    if fraction.len() > 3
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    TempoRate::from_bpm(text.parse().ok()?).ok()
+}
+
 fn effect_step(parameter: EffectParameter, current: f32, key: &str, fine: bool) -> Option<f32> {
     let spec = parameter.spec();
     let steps: f32 = match key {
@@ -404,7 +420,10 @@ impl Render for SliderDrag {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NumericTarget {
     Parameter(ControlId),
-    Tempo,
+    /// The tempo point that was in effect when the editor opened.
+    Tempo {
+        pulse: u64,
+    },
     Fade(FadeTarget, u64),
 }
 
@@ -432,6 +451,7 @@ pub(crate) struct Adjustments {
     entry: Option<NumericEdit>,
     trap: FocusHandle,
     tempo_focus: FocusHandle,
+    meter_focus: FocusHandle,
 }
 
 impl Adjustments {
@@ -477,7 +497,7 @@ impl Adjustments {
                         }
                     }
                     if let Some(entry) = &mut app.adjustments.entry
-                        && entry.target == NumericTarget::Tempo
+                        && matches!(entry.target, NumericTarget::Tempo { .. })
                         && std::mem::take(&mut entry.invalid)
                     {
                         cx.notify();
@@ -504,6 +524,7 @@ impl Adjustments {
             entry: None,
             trap: cx.focus_handle(),
             tempo_focus: cx.focus_handle().tab_stop(true),
+            meter_focus: cx.focus_handle().tab_stop(true),
         };
         adjustments.reconcile(session, window, cx);
         adjustments
@@ -641,9 +662,14 @@ impl Adjustments {
     }
 
     fn editing_tempo(&self) -> bool {
-        self.entry
-            .as_ref()
-            .is_some_and(|entry| entry.target == NumericTarget::Tempo)
+        self.tempo_entry_pulse().is_some()
+    }
+
+    fn tempo_entry_pulse(&self) -> Option<u64> {
+        match self.entry.as_ref()?.target {
+            NumericTarget::Tempo { pulse } => Some(pulse),
+            _ => None,
+        }
     }
 
     pub(crate) fn dragging(&self) -> bool {
@@ -1586,22 +1612,128 @@ impl FoilApp {
         );
     }
 
-    fn open_tempo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.is_demo()
-            || self.version_pending()
-            || self.version_dialog_open()
-            || self.refuse_during_recording(cx)
-            || self.replacing()
-        {
-            return;
+    /// The point in effect at the cursor; a point's own instant belongs to it.
+    fn cursor_tempo_point(&self) -> TempoPoint {
+        let tempo = self.session.tempo();
+        let time = self.cursor_time();
+        let points = tempo.points();
+        let after = points.partition_point(|point| {
+            tempo
+                .time_at_pulse(point.pulse())
+                .is_ok_and(|start| start <= time)
+        });
+        points[after - 1]
+    }
+
+    /// The tempo point a numeric edit replaces: the pinned one while the editor is open.
+    fn edited_tempo_point(&self) -> TempoPoint {
+        self.adjustments
+            .tempo_entry_pulse()
+            .and_then(|pulse| self.tempo_point(pulse))
+            .unwrap_or_else(|| self.cursor_tempo_point())
+    }
+
+    fn tempo_point(&self, pulse: u64) -> Option<TempoPoint> {
+        let points = self.session.tempo().points();
+        let index = points
+            .binary_search_by_key(&pulse, |point| point.pulse())
+            .ok()?;
+        Some(points[index])
+    }
+
+    /// The bar a tempo edit starts in, when the song has more than one tempo point.
+    fn edited_tempo_bar(&self, point: TempoPoint) -> Option<u64> {
+        let tempo = self.session.tempo();
+        (!tempo.is_constant()).then(|| tempo.position(point.pulse()).bar())
+    }
+
+    pub(crate) fn tempo_caption(&self, cx: &App) -> SharedString {
+        match self.edited_tempo_bar(self.edited_tempo_point()) {
+            Some(bar) => transport::tempo_bar_caption(Locale::get(cx), bar).into(),
+            None => transport::TEMPO_CAPTION.text(cx).into(),
         }
-        self.end_adjustment_drag(window, cx);
-        self.begin_numeric(
-            NumericTarget::Tempo,
-            (self.session.tempo().initial_rate().bpm().round() as u16).to_string(),
+    }
+
+    pub(crate) fn meter_focus(&self) -> &FocusHandle {
+        &self.adjustments.meter_focus
+    }
+
+    pub(crate) fn edit_meter(&mut self, bar: u64, window: &mut Window, cx: &mut Context<Self>) {
+        // The form returns focus to whatever holds it when it opens.
+        self.adjustments.meter_focus.focus(window, cx);
+        self.open_global_form(
+            GlobalDialog::Signature {
+                old: Some(bar),
+                bar,
+            },
             window,
             cx,
         );
+    }
+
+    fn open_tempo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_demo() || !self.global_allowed(cx) {
+            return;
+        }
+        self.end_adjustment_drag(window, cx);
+        let point = self.cursor_tempo_point();
+        self.begin_numeric(
+            NumericTarget::Tempo {
+                pulse: point.pulse(),
+            },
+            transport::tempo_value(point.rate().bpm()),
+            window,
+            cx,
+        );
+    }
+
+    fn confirm_tempo(&mut self, pulse: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.adjustments.input.read(cx);
+        if input.is_composing() {
+            return;
+        }
+        let value = input.value();
+        let point = self.tempo_point(pulse);
+        // The field rounds finer rates, so an untouched value must not rewrite them.
+        let untouched = point.is_some_and(|point| {
+            value.as_ref() == transport::tempo_value(point.rate().bpm()).as_str()
+        });
+        if untouched {
+            self.close_numeric(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(rate) = parse_tempo(&value) else {
+            if let Some(entry) = &mut self.adjustments.entry
+                && !entry.invalid
+            {
+                entry.invalid = true;
+                cx.notify();
+            }
+            self.adjustments
+                .input
+                .update(cx, |input, cx| input.focus(window, cx));
+            return;
+        };
+        self.close_numeric(window, cx);
+        cx.notify();
+        let Some(point) = point else {
+            self.global_error(EditError::StaleTiming, cx);
+            return;
+        };
+        if point.rate() == rate || !self.global_allowed(cx) {
+            return;
+        }
+        let result = tempo_change(
+            self.session.tempo(),
+            Some(pulse),
+            TempoPoint::new(pulse, rate, point.transition()),
+            false,
+        )
+        .and_then(|change| self.commit_global(change, None, window, cx));
+        if let Err(error) = result {
+            self.global_error(error, cx);
+        }
     }
 
     fn begin_numeric(
@@ -1624,7 +1756,7 @@ impl FoilApp {
             target,
             restore: match target {
                 NumericTarget::Parameter(_) | NumericTarget::Fade(..) => window.focused(cx),
-                NumericTarget::Tempo => Some(self.adjustments.tempo_focus.clone()),
+                NumericTarget::Tempo { .. } => Some(self.adjustments.tempo_focus.clone()),
             },
             invalid: false,
             fade_error: None,
@@ -1656,6 +1788,10 @@ impl FoilApp {
         {
             return;
         }
+        if let Some(pulse) = self.adjustments.tempo_entry_pulse() {
+            self.confirm_tempo(pulse, window, cx);
+            return;
+        }
         let Some(entry) = &mut self.adjustments.entry else {
             return;
         };
@@ -1668,11 +1804,7 @@ impl FoilApp {
             NumericTarget::Parameter(control) => {
                 parse_value(control.0, &value).map(|value| Command::Set(control.0, value))
             }
-            NumericTarget::Tempo => value
-                .trim()
-                .parse::<std::num::NonZeroU16>()
-                .ok()
-                .map(|bpm| Command::SetTempo(bpm.get())),
+            NumericTarget::Tempo { .. } => unreachable!("tempo edits are confirmed separately"),
             NumericTarget::Fade(target, revision) => {
                 match target.check(&self.session, revision, &value) {
                     Ok((command, _)) => Some(command),
@@ -1695,11 +1827,8 @@ impl FoilApp {
         };
         let unchanged = match command {
             Command::Set(param, value) => self.session.value(param) == Some(value),
-            Command::SetTempo(bpm) => {
-                self.session.tempo().initial_rate().bpm().round() as u16 == bpm
-            }
             Command::EditClips(_) => false,
-            _ => unreachable!("numeric editors only set parameters or tempo"),
+            _ => unreachable!("numeric editors only set parameters and fades"),
         };
         self.close_numeric(window, cx);
         if unchanged {
@@ -1734,8 +1863,8 @@ impl FoilApp {
         use crate::{layout::FOOTER_TEMPO_WIDTH, theme::VALUE_SIZE};
 
         let tempo = self.session.tempo();
-        // The label names the value an edit replaces; the field shows the cursor's tempo.
-        let bpm = tempo.initial_rate().bpm().round() as u16;
+        // The label names the point an edit replaces; the field shows the cursor's tempo.
+        let point = self.edited_tempo_point();
         let current = tempo.bpm_at(self.cursor_time());
         let display = transport::tempo_value(current);
         let colors = palette(cx);
@@ -1764,7 +1893,7 @@ impl FoilApp {
                 .into_any_element();
         }
         if let Some(entry) = self.adjustments.entry.as_ref()
-            && entry.target == NumericTarget::Tempo
+            && matches!(entry.target, NumericTarget::Tempo { .. })
         {
             let error = transport::INVALID_TEMPO.text(cx);
             return div()
@@ -1801,7 +1930,11 @@ impl FoilApp {
         }
         let mark =
             self.comparison_parameter_mark(foil_project::review::music::MusicChangeKey::Tempo, cx);
-        let mut label = transport::edit_tempo(Locale::get(cx), bpm);
+        let mut label = transport::edit_tempo(
+            Locale::get(cx),
+            point.rate().bpm(),
+            self.edited_tempo_bar(point),
+        );
         if let Some(mark) = &mark {
             label.push_str(" · ");
             label.push_str(mark);
@@ -1881,7 +2014,7 @@ impl FoilApp {
                 };
                 (target.caption(&self.session, cx)?.into(), help)
             }
-            NumericTarget::Tempo => return None,
+            NumericTarget::Tempo { .. } => return None,
         };
         let p = palette(cx);
         Some(

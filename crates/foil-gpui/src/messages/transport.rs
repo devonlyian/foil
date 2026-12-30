@@ -39,11 +39,16 @@ catalog! { "transport":
     pub(crate) const TEMPO = "Tempo (BPM)", "템포(BPM)";
     pub(crate) const TEMPO_CAPTION = "Tempo", "템포";
     pub(crate) const INVALID_TEMPO =
-        "Enter a whole number from 1 to 65,535 BPM.",
-        "1~65,535 BPM 사이의 정수를 입력하세요.";
+        "Enter 1 to 65,535 BPM with up to three decimals.",
+        "1~65,535 BPM을 소수 셋째 자리까지 입력하세요.";
     pub(crate) const METER = "Meter", "박자";
     pub(crate) const LOOP_BOUNDS = "Loop {start} – {end}", "루프 {start} – {end}";
     pub(crate) const EDIT_TEMPO = "Edit tempo · {bpm} BPM", "템포 편집 · {bpm} BPM";
+    pub(crate) const EDIT_TEMPO_FROM_BAR =
+        "Edit tempo · {bpm} BPM from bar {bar}",
+        "템포 편집 · {bar}마디부터 {bpm} BPM";
+    pub(crate) const TEMPO_BAR_CAPTION = "Tempo · bar {bar}", "템포 · {bar}마디";
+    pub(crate) const EDIT_METER = "Edit time signature · {meter}", "박자 편집 · {meter}";
 }
 
 pub(crate) const RECORD: Message = Message::new("Record", "녹음");
@@ -150,8 +155,25 @@ pub(crate) fn tempo_value(bpm: f64) -> String {
     }
 }
 
-pub(crate) fn edit_tempo(locale: Locale, bpm: u16) -> String {
-    sentence!(locale, EDIT_TEMPO, bpm)
+/// Names a tempo point; `bar` is given when the song has more than one.
+pub(crate) fn edit_tempo(locale: Locale, bpm: f64, bar: Option<u64>) -> String {
+    let bpm = if bpm.fract() == 0. {
+        format!("{bpm:.0}")
+    } else {
+        tempo_value(bpm)
+    };
+    match bar {
+        Some(bar) => sentence!(locale, EDIT_TEMPO_FROM_BAR, bpm, bar),
+        None => sentence!(locale, EDIT_TEMPO, bpm),
+    }
+}
+
+pub(crate) fn tempo_bar_caption(locale: Locale, bar: u64) -> String {
+    sentence!(locale, TEMPO_BAR_CAPTION, bar)
+}
+
+pub(crate) fn edit_meter(locale: Locale, meter: &str) -> String {
+    sentence!(locale, EDIT_METER, meter)
 }
 
 #[cfg(test)]

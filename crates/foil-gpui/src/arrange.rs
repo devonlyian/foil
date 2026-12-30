@@ -370,6 +370,7 @@ impl FoilApp {
             cx.observe_window_activation(window, |app, w, cx| {
                 if !w.is_window_active() {
                     app.cancel_clip_gesture(cx);
+                    app.cancel_global_drag(cx);
                     app.cancel_piano_gesture(cx);
                     app.stop_piano_preview(cx);
                     app.cancel_loop_drag(cx);
@@ -539,6 +540,8 @@ impl FoilApp {
     }
 
     fn clear_song_gestures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_global_form(window, cx);
+        self.cancel_global_drag(cx);
         self.stop_piano_preview(cx);
         self.cancel_clip_gesture(cx);
         self.cancel_replace(window, cx);
@@ -714,7 +717,9 @@ impl FoilApp {
 
     pub fn layout(&self, window: &Window) -> Layout {
         let (width, height) = window_units(window);
-        self.panels.layout(width, height)
+        let mut layout = self.panels.layout(width, height);
+        layout.globals = self.time.globals.height(layout.lane_area());
+        layout
     }
     pub fn clip_id(&self) -> Option<ClipId> {
         self.selected_clip().map(|clip| clip.id())
@@ -746,6 +751,7 @@ impl FoilApp {
 
     pub(crate) fn music_pointer_allowed(&self, cx: &App) -> bool {
         self.clip_edit.is_some()
+            && !self.time.globals.busy()
             && !self.version_pending()
             && !self.version_dialog_open()
             && !self.parameter_picker_open()
@@ -986,6 +992,7 @@ impl FoilApp {
     }
 
     fn finish_edit(&mut self, basis: EditBasis, window: &mut Window, cx: &mut Context<Self>) {
+        self.time.globals.reconcile(&self.session);
         self.stop_piano_preview(cx);
         self.invalidate_music_comparison(cx);
         self.invalidate_listening(cx);
@@ -1082,7 +1089,19 @@ impl FoilApp {
                         .map(|channel| channel.id()),
                 }
             };
+            // A timing-only edit can be made at a ruler location past the last sound.
+            let ruler_cursor = if matches!(&applied,Some(ProjectEdit::Tempo(delta)) if delta.added().is_empty())
+                && !self.transport.playing
+                && self.transport.beat > self.session.tempo().beat_at(self.session.end_time())
+            {
+                Some(self.transport.beat)
+            } else {
+                None
+            };
             let lost_channel = self.structure_changed(basis.selected_row, audio_change, window, cx);
+            if let Some(beat) = ruler_cursor {
+                self.seek(beat, cx);
+            }
             if let Some(clip) = basis
                 .import_clip_index
                 .and_then(|ix| self.session.clips().get(ix))
@@ -1226,6 +1245,7 @@ impl FoilApp {
     }
     pub(crate) fn typing(&self, w: &Window, cx: &App) -> bool {
         self.adjustments.editing()
+            || self.time.globals.modal()
             || self.mixer.filter_typing(w, cx)
             || self.mixer.name_typing(w, cx)
             || self.change_filter_typing(w, cx)
@@ -1241,6 +1261,7 @@ impl FoilApp {
     }
     pub(crate) fn composing(&self, cx: &App) -> bool {
         self.adjustments.composing(cx)
+            || self.time.globals.composing(cx)
             || self.mixer.filter_composing(cx)
             || self.mixer.name_composing(cx)
             || self.change_filter_composing(cx)
@@ -2459,6 +2480,7 @@ impl Render for FoilApp {
                 if self.mixer.overlay_open()
                     || self.adjustments.editing()
                     || self.import.modal()
+                    || self.time.globals.modal()
                     || self.audio_modal()
                     || self.document.modal()
                     || self.takes.link_open()
@@ -2543,6 +2565,8 @@ impl Render for FoilApp {
                     return;
                 }
                 if !a.dismiss_preferences(w, cx)
+                    && !a.cancel_global_form(w, cx)
+                    && !a.cancel_global_drag(cx)
                     && !a.dismiss_version_dialog(w, cx)
                     && !a.dismiss_parameter_picker(w, cx)
                     && !a.assistant_dismiss(w, cx)
@@ -2756,6 +2780,7 @@ impl Render for FoilApp {
             .children(self.mixer_overlay(window, cx))
             .children(self.fade_events(cx))
             .children(self.numeric_overlay(window, cx))
+            .children(self.global_form_overlay(window, cx))
             .children(self.piano_overlay(cx))
             .children(self.import_overlay(cx))
             .children(self.recording_overlay(cx))

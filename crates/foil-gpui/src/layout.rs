@@ -1,4 +1,11 @@
+use crate::timeline::globals::{GlobalTracks, Lane};
+
 pub(crate) const AUTOMATION_LANE_HEIGHT: f32 = 96.;
+/// Marker and signature rows of the global tracks.
+pub(crate) const GLOBAL_ROW_HEIGHT: f32 = 24.;
+/// The tempo row shrinks towards its minimum before the global rows scroll.
+pub(crate) const GLOBAL_TEMPO_HEIGHT: f32 = 96.;
+pub(crate) const GLOBAL_TEMPO_MIN_HEIGHT: f32 = 64.;
 pub(crate) const WINDOW_WIDTH: f32 = 1280.;
 pub(crate) const WINDOW_HEIGHT: f32 = 800.;
 pub(crate) const MIN_WINDOW_WIDTH: f32 = 640.;
@@ -176,6 +183,8 @@ pub(crate) struct Layout {
     pub(crate) dock_width: f32,
     pub(crate) lane: f32,
     pub(crate) overview: f32,
+    /// Height of the fixed global rows between the ruler and the channel lanes.
+    pub(crate) globals: f32,
     pub(crate) wide_axis: bool,
     pub(crate) show_dock: bool,
     pub(crate) show_side: bool,
@@ -188,7 +197,7 @@ pub(crate) struct Layout {
 
 impl Layout {
     pub(crate) fn lane_area(self) -> f32 {
-        (self.upper - self.overview - RULER_HEIGHT - ARRANGE_STRIP_HEIGHT).max(0.)
+        (self.upper - self.overview - RULER_HEIGHT - self.globals - ARRANGE_STRIP_HEIGHT).max(0.)
     }
 
     pub(crate) fn output_summary(self) -> bool {
@@ -478,6 +487,7 @@ impl Panels {
             dock,
             dock_width,
             lane: self.lane(),
+            globals: 0.,
             overview: if show_arrange
                 && upper >= RULER_HEIGHT + ARRANGE_STRIP_HEIGHT + OVERVIEW_HEIGHT
                 && self.overview.unwrap_or(false)
@@ -494,6 +504,22 @@ impl Panels {
             inspector_column,
             split_dock,
         }
+    }
+}
+
+impl GlobalTracks {
+    /// Height of the shown rows, leaving one default channel row of `available`.
+    pub(crate) fn height(&self, available: f32) -> f32 {
+        let preferred: f32 = Lane::ALL
+            .into_iter()
+            .filter(|&lane| self.visible(lane))
+            .map(|lane| match lane {
+                Lane::Tempo => GLOBAL_TEMPO_HEIGHT,
+                Lane::Markers | Lane::Signature => GLOBAL_ROW_HEIGHT,
+            })
+            .sum();
+        let channel = Panels::LANE_HEIGHTS[Panels::DEFAULT_LANE_HEIGHT_INDEX];
+        preferred.min((available - channel).max(0.))
     }
 }
 

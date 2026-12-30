@@ -133,9 +133,11 @@ pub fn target(
 ) -> String {
     let position = map.position(at);
     let (bar, beat, pulse) = (position.bar(), position.beat(), position.offset());
-    let meter = map.meters()[0];
+    // Added tracks play the timing where they land; timing alone is named from the song start.
+    let heard = if adds_tracks { at } else { 0 };
+    let meter = map.meter_at(heard);
     let (numerator, denominator) = (meter.numerator(), meter.denominator());
-    let bpm = map.initial_rate().bpm();
+    let bpm = map.bpm_at_pulse(heard);
     let rounded = format!("{bpm:.3}");
     let bpm = rounded.trim_end_matches('0').trim_end_matches('.');
     match (adds_tracks, file_timing) {
@@ -303,5 +305,33 @@ pub fn exported(locale: Locale, path: &std::path::Path, stepped: bool) -> String
         format!("{exported} · {}", CURVES_STEPPED.in_locale(locale))
     } else {
         exported
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use foil_project::time::{MeterChange, TempoMap, TempoPoint, TempoRate, Transition};
+
+    use super::*;
+
+    #[test]
+    fn tempo_map_review_target_names_the_timing_where_tracks_land() {
+        let point = |pulse, bpm| {
+            TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), Transition::Hold)
+        };
+        let map = TempoMap::new(
+            vec![point(0, 120.), point(3840, 90.)],
+            vec![
+                MeterChange::new(1, 4, 4).unwrap(),
+                MeterChange::new(2, 3, 4).unwrap(),
+            ],
+        )
+        .unwrap();
+        for file_timing in [false, true] {
+            let tracks = target(Locale::En, true, file_timing, &map, 3840);
+            assert!(tracks.ends_with("90 BPM, 3/4"), "{tracks}");
+        }
+        let timing_only = target(Locale::En, false, true, &map, 3840);
+        assert!(timing_only.ends_with("120 BPM, 4/4"), "{timing_only}");
     }
 }

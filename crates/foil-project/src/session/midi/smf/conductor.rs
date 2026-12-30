@@ -258,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn tempo_map_smf_keeps_music_when_timing_cannot_be_applied() {
+    fn tempo_map_review_smf_reports_unusable_timing_with_and_without_music() {
         use MidiFileError as E;
         // Ticks 10 and 11 at 9600 PPQ both round to pulse 1.
         type InvalidConductor = (u16, Vec<u8>, fn(&E) -> bool);
@@ -290,8 +290,9 @@ mod tests {
             }),
         ];
         for (ppq, events, expected) in cases {
+            // Without music the file is refused for the same reason, not as an empty one.
             let alone = read_smf(&bytes(ppq, std::slice::from_ref(&events)));
-            assert!(matches!(alone, Err(E::Empty)), "{events:?}");
+            assert!(expected(&alone.unwrap_err()), "{events:?}");
             let note = vec![0, 0x90, 60, 90, 1, 60, 0];
             let data = file(ppq, &[events.clone(), note]);
             assert_eq!(data.summary().note_count, 1);

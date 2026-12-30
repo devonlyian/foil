@@ -1033,3 +1033,30 @@ fn tempo_map_meter_and_marker_columns_compare_apart_from_tempo() {
     );
     assert_eq!(affected(&changes), AffectedMusic::default());
 }
+
+#[test]
+fn tempo_map_review_marker_base_change_keeps_a_location() {
+    let mut session = Session::empty();
+    let timing = |session: &mut Session, markers| {
+        let edit = TimingEdit::new(session, TimingChange::Markers(markers)).unwrap();
+        session.execute(Command::Timing(Box::new(edit))).unwrap();
+    };
+    // Pulse 0 and tick 0 are the same number, so only the base of the column differs.
+    let intro = Marker::new(Uuid::new_v4(), "Intro".into(), 0).unwrap();
+    let musical = MarkerTrack::new(MarkerBase::Musical, vec![intro]).unwrap();
+    timing(&mut session, musical.clone());
+    let before = session.song_snapshot();
+    let seconds = musical
+        .with_base(MarkerBase::Seconds, session.tempo())
+        .unwrap();
+    timing(&mut session, seconds);
+
+    let changes = compare(&before, &session.song_snapshot());
+    let [row] = changes.as_slice() else {
+        panic!("one marker column: {changes:?}")
+    };
+    assert_eq!(row.key(), MusicChangeKey::Markers);
+    for side in [row.before(), row.after()] {
+        assert_eq!(range(side).time, Time::ZERO..Time::ZERO);
+    }
+}

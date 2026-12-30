@@ -439,10 +439,12 @@ pub fn read_smf(bytes: &[u8]) -> Result<MidiImport, MidiFileError> {
         }
     }
     globals.sort();
-    import.conductor = globals.conductor(to_pulse);
-    if import.tracks.is_empty() && !matches!(import.conductor, Ok(Some(_))) {
-        return Err(MidiFileError::Empty);
-    }
+    import.conductor = match globals.conductor(to_pulse) {
+        // Without music the timing is all the file has, so say why it can't be used.
+        Ok(None) if import.tracks.is_empty() => return Err(MidiFileError::Empty),
+        Err(error) if import.tracks.is_empty() => return Err(error),
+        conductor => conductor,
+    };
     import.summary.first_bpm = globals
         .tempos
         .first()

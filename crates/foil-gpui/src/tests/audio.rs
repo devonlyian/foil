@@ -333,7 +333,7 @@ async fn picker_cancellation_and_invalid_batch_leave_the_empty_project_unchanged
         let app = view.read(cx);
         assert_eq!(app.selected, ChannelId::Master);
         assert_eq!(app.transport.beat, 0.);
-        assert_eq!(app.session.tempo().initial_rate().bpm().round() as u16, 120);
+        assert_eq!(app.session.tempo().initial_rate().bpm(), 120.);
         assert!(!app.transport.looping && !app.transport.playing);
         assert!(w.find("browser-home-instruments").visible());
         assert_eq!(w.find("play").disabled(), Some(true));
@@ -432,6 +432,7 @@ async fn external_drop_uses_ruler_add_and_existing_lane_coordinates(cx: &mut Tes
         assert_eq!(placed.time_range().unwrap().start.seconds(), 10.);
         assert!(app.session.clip(first_clip).is_some());
     });
+    editing::avoid_overlaps(cx, h).await;
     act(cx, h, |w, cx| {
         let lane = w.find(format!("timeline-lane-{track:?}")).bounds();
         let p = point(

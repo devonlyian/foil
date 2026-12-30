@@ -952,10 +952,7 @@ async fn bring_bars(cx: &mut TestAppContext, fit: bool) {
             };
             assert!((seconds - expected).abs() < 1e-3, "{audio}: {seconds}");
         }
-        assert_eq!(
-            view.read(cx).session.tempo().initial_rate().bpm().round() as u16,
-            92
-        );
+        assert_eq!(view.read(cx).session.tempo().initial_rate().bpm(), 92.);
         view.update(cx, |app, cx| app.execute(Command::Undo, w, cx));
         assert_eq!(clips(view.read(cx)).len(), 2);
     });

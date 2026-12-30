@@ -49,7 +49,7 @@ async fn midi_file_menu_cancel_and_drop_commit_one_undo(cx: &mut TestAppContext)
     act(cx, h, |w, cx| w.press("escape", cx));
     cx.update(|cx| {
         let session = &view.read(cx).session;
-        assert_eq!(session.tempo().initial_rate().bpm().round() as u16, 120);
+        assert_eq!(session.tempo().initial_rate().bpm(), 120.);
         assert!(session.clips().is_empty());
         assert!(session.history().past().is_empty());
     });
@@ -81,7 +81,7 @@ async fn midi_file_menu_cancel_and_drop_commit_one_undo(cx: &mut TestAppContext)
     cx.update(|cx| {
         let app = view.read(cx);
         let session = &app.session;
-        assert_eq!(session.tempo().initial_rate().bpm().round() as u16, 120);
+        assert_eq!(session.tempo().initial_rate().bpm(), 120.);
         assert!(session.clips().is_empty());
         assert!(session.history().past().is_empty());
         assert_eq!(session.history().future().len(), 1);

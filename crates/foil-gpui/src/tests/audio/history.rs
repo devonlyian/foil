@@ -351,38 +351,23 @@ async fn history_restore_confirms_whole_song_and_has_one_undo(cx: &mut TestAppCo
         w.press("escape", cx);
         assert!(w.try_find("history-dialog").is_none());
         assert_eq!(w.find("history-checkpoints").focused(), Some(true));
-        assert_eq!(
-            view.read(cx).session.tempo().initial_rate().bpm().round() as u16,
-            96
-        );
+        assert_eq!(view.read(cx).session.tempo().initial_rate().bpm(), 96.);
         w.press("enter", cx);
         w.click("history-dialog-confirm", cx);
     });
     cx.wait_for(h, TIMEOUT, |w, _| w.try_find("history-dialog").is_none())
         .await;
     act(cx, h, |w, cx| {
-        assert_eq!(
-            view.read(cx).session.tempo().initial_rate().bpm().round() as u16,
-            120
-        );
+        assert_eq!(view.read(cx).session.tempo().initial_rate().bpm(), 120.);
         assert_eq!(
             view.read(cx).session.versions().current().head(),
             Some(original)
         );
-        assert_eq!(
-            published(dir.path()).tempo().initial_rate().bpm().round() as u16,
-            120
-        );
+        assert_eq!(published(dir.path()).tempo().initial_rate().bpm(), 120.);
         w.click("history-undo", cx);
-        assert_eq!(
-            view.read(cx).session.tempo().initial_rate().bpm().round() as u16,
-            96
-        );
+        assert_eq!(view.read(cx).session.tempo().initial_rate().bpm(), 96.);
         w.click("history-redo", cx);
-        assert_eq!(
-            view.read(cx).session.tempo().initial_rate().bpm().round() as u16,
-            120
-        );
+        assert_eq!(view.read(cx).session.tempo().initial_rate().bpm(), 120.);
     });
 }
 
@@ -438,7 +423,7 @@ async fn history_discards_stale_completion_and_repairs_published_candidate(
             // Boundary fault injection: simulate an outside model mutation after a
             // recovery snapshot was queued, before its window callback can run.
             app.execute(Command::SetTempo(88), w, cx);
-            assert_eq!(app.session.tempo().initial_rate().bpm().round() as u16, 96);
+            assert_eq!(app.session.tempo().initial_rate().bpm(), 96.);
             app.session.execute(Command::SetTempo(72)).unwrap();
         });
     });
@@ -452,10 +437,10 @@ async fn history_discards_stale_completion_and_repairs_published_candidate(
     .await;
     cx.run_until_parked();
     assert_eq!(
-        cx.update(|cx| view.read(cx).session.tempo().initial_rate().bpm().round() as u16),
-        72
+        cx.update(|cx| view.read(cx).session.tempo().initial_rate().bpm()),
+        72.
     );
     let recovered = published(dir.path());
-    assert_eq!(recovered.tempo().initial_rate().bpm().round() as u16, 72);
+    assert_eq!(recovered.tempo().initial_rate().bpm(), 72.);
     assert_eq!(recovered.versions().checkpoints().len(), 1);
 }

@@ -1,12 +1,13 @@
 use super::*;
 use foil_audio::PreviewPhase;
 use foil_project::{
+    session::timing::{AudioTempo, TimingChange, TimingEdit},
     session::{
         DeviceId,
         midi::{MidiClipInput, MidiEdit},
         routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
     },
-    time::Time,
+    time::{TempoMap, TempoPoint, TempoRate, Time, Transition},
 };
 use std::{fs, sync::Arc};
 
@@ -45,6 +46,114 @@ pub(super) async fn browse(cx: &mut TestAppContext, h: AnyWindowHandle, root: &P
     });
     cx.wait_for(h, TIMEOUT, |w, _| w.try_find_by_label(first).is_some())
         .await;
+}
+
+fn retime(
+    cx: &mut TestAppContext,
+    h: AnyWindowHandle,
+    view: &Entity<FoilApp>,
+    change: impl FnOnce(&FoilApp) -> TimingChange,
+) {
+    act(cx, h, |w, cx| {
+        view.update(cx, |app, cx| {
+            let change = change(app);
+            let edit = TimingEdit::new(&app.session, change).unwrap();
+            app.execute(Command::Timing(Box::new(edit)), w, cx);
+        });
+    });
+    cx.run_until_parked();
+}
+
+fn offer(w: &Window, ix: usize) -> String {
+    let button = w.find(("import-tempo-use", ix));
+    button.label().unwrap().to_owned()
+}
+
+#[gpui_kit::test]
+async fn tempo_map_review_import_reads_tempo_guesses_where_files_land(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["One.wav", "Two.wav"].map(|name| wav(dir.path(), name, 48_000, 192_000));
+    let (h, view) = open(cx).await;
+    // 120 BPM for the first bar, 60 BPM from there: the second file of a sequence starts in it.
+    retime(cx, h, &view, |app| {
+        let points = [(0, 120.), (3840, 60.)].map(|(pulse, bpm)| {
+            TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), Transition::Hold)
+        });
+        let meters = app.session.tempo().meters().to_vec();
+        TimingChange::Map(TempoMap::new(points.into(), meters).unwrap())
+    });
+    act(cx, h, |w, cx| {
+        let at = ruler_at(w, 0.);
+        drop_files(w, cx, at, files.into());
+    });
+    wait_for_placement(cx, h).await;
+    act(cx, h, |w, cx| {
+        assert_eq!(offer(w, 1), "Use 120 BPM · 2 bars");
+        w.click("import-sequence", cx);
+        assert_eq!(offer(w, 0), "Use 120 BPM · 2 bars");
+        assert_eq!(offer(w, 1), "Use 60 BPM · 1 bar");
+        w.click("import-separate", cx);
+        assert_eq!(offer(w, 1), "Use 120 BPM · 2 bars");
+
+        w.click(("import-tempo-use", 1_usize), cx);
+        assert!(w.try_find(("import-tempo-unknown", 1_usize)).is_none());
+        w.click(("import-tempo-double", 1_usize), cx);
+        assert_eq!(offer(w, 1), "Use 240 BPM · adjusted");
+        assert!(w.find(("import-tempo-unknown", 1_usize)).visible());
+    });
+}
+
+#[gpui_kit::test]
+async fn tempo_map_review_import_onto_a_fixed_track_does_not_promise_following(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let bed = wav(dir.path(), "Bed.wav", 48_000, 96_000);
+    let files = ["One.wav", "Two.wav"].map(|name| wav(dir.path(), name, 48_000, 96_000));
+    let (h, view) = open(cx).await;
+    let track = import_at_start(cx, h, &view, bed).await;
+    retime(cx, h, &view, |_| {
+        TimingChange::TrackMode(track, AudioTempo::Fixed)
+    });
+    act(cx, h, |w, cx| {
+        let lane = w.find(format!("timeline-lane-{track:?}")).bounds();
+        let x = lane.left() + lane.size.width * beat_fraction(&view, cx, 8.);
+        drop_files(w, cx, point(x, lane.center().y), files.into());
+    });
+    wait_for_placement(cx, h).await;
+    act(cx, h, |w, cx| {
+        let hint = |w: &Window| {
+            let hint = w.find(("import-tempo-unknown", 0_usize));
+            hint.label().unwrap().to_owned()
+        };
+        // Separate new tracks follow the song; the chosen fixed track does not.
+        assert_eq!(hint(w), "No file tempo — only the start follows");
+        w.click("import-sequence", cx);
+        assert_eq!(
+            hint(w),
+            "No file tempo — this track does not follow the song tempo"
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn tempo_map_review_import_offers_no_tempo_the_song_would_ignore(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let bed = wav(dir.path(), "Bed.wav", 48_000, 96_000);
+    let fresh = wav(dir.path(), "Fresh.wav", 48_000, 96_000);
+    let (h, view) = open(cx).await;
+    import_at_start(cx, h, &view, bed.clone()).await;
+    act(cx, h, |w, cx| {
+        let at = ruler_at(w, 0.);
+        drop_files(w, cx, at, vec![bed, fresh.clone(), fresh]);
+    });
+    wait_for_placement(cx, h).await;
+    act(cx, h, |w, _| {
+        // Already in the song without a tempo, and repeated within this import.
+        assert!(w.try_find(("import-tempo-use", 0_usize)).is_none());
+        assert!(w.find(("import-tempo-use", 1_usize)).visible());
+        assert!(w.try_find(("import-tempo-use", 2_usize)).is_none());
+    });
 }
 
 #[gpui_kit::test]

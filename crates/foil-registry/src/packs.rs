@@ -14,6 +14,8 @@ use serde_json::error::Category;
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
+pub mod tools;
+
 /// The largest `.foil-ext` file [`Pack::read`] accepts. Callers bound their own reads with it.
 pub const MAX_ARCHIVE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -153,17 +155,15 @@ type Zip<'a> = ZipArchive<Cursor<&'a [u8]>>;
 impl Pack {
     /// Validates a whole `.foil-ext` archive; a pack with any invalid part is rejected.
     pub fn read(archive: &[u8]) -> Result<Self, PackError> {
-        if archive.len() > MAX_ARCHIVE_BYTES {
-            return Err(PackError::TooLarge);
+        let (zip, bytes, executable) = open_archive(archive)?;
+        if executable {
+            return Err(PackError::RunsCode);
         }
-        let mut zip = ZipArchive::new(Cursor::new(archive)).map_err(|_| PackError::Archive)?;
-        if zip.has_duplicate_names() {
-            return Err(PackError::Archive);
-        }
-        if zip.len() > MAX_ENTRIES {
-            return Err(PackError::TooLarge);
-        }
-        let manifest = read_manifest(&mut zip)?;
+        Self::resource(zip, &bytes)
+    }
+
+    fn resource(mut zip: Zip, bytes: &[u8]) -> Result<Self, PackError> {
+        let manifest: Manifest = parse(bytes, MANIFEST, "structure")?;
         if !valid_id(&manifest.id) {
             return Err(field(MANIFEST, "id"));
         }
@@ -187,14 +187,29 @@ impl Pack {
     }
 }
 
-fn read_manifest(zip: &mut Zip) -> Result<Manifest, PackError> {
+fn open_archive(archive: &[u8]) -> Result<(Zip<'_>, Vec<u8>, bool), PackError> {
+    if archive.len() > MAX_ARCHIVE_BYTES {
+        return Err(PackError::TooLarge);
+    }
+    let mut zip = ZipArchive::new(Cursor::new(archive)).map_err(|_| PackError::Archive)?;
+    if zip.has_duplicate_names() {
+        return Err(PackError::Archive);
+    }
+    if zip.len() > MAX_ENTRIES {
+        return Err(PackError::TooLarge);
+    }
     if zip.index_for_name(MANIFEST).is_none() {
         return Err(PackError::MissingManifest);
     }
-    let bytes = read_entry(zip, MANIFEST, MAX_MANIFEST_BYTES)?;
+    let bytes = read_entry(&mut zip, MANIFEST, MAX_MANIFEST_BYTES)?;
+    let executable = classify(&bytes)?;
+    Ok((zip, bytes, executable))
+}
+
+fn classify(bytes: &[u8]) -> Result<bool, PackError> {
     // Version and code checks come first so that a newer or runnable package is named as such
     // rather than as one with unknown fields.
-    let loose: Value = parse(&bytes, MANIFEST, "structure")?;
+    let loose: Value = parse(bytes, MANIFEST, "structure")?;
     match loose
         .get("apiVersion")
         .and_then(Value::as_u64)
@@ -205,16 +220,12 @@ fn read_manifest(zip: &mut Zip) -> Result<Manifest, PackError> {
         None => return Err(field(MANIFEST, "apiVersion")),
     }
     let contributes = loose.get("contributes");
-    if ["main", "permissions"]
+    Ok(["main", "permissions"]
         .iter()
         .any(|key| loose.get(key).is_some())
         || ["commands", "menus", "views"]
             .iter()
-            .any(|key| contributes.and_then(|value| value.get(key)).is_some())
-    {
-        return Err(PackError::RunsCode);
-    }
-    parse(&bytes, MANIFEST, "structure")
+            .any(|key| contributes.and_then(|value| value.get(key)).is_some()))
 }
 
 fn read_languages(zip: &mut Zip, entries: Vec<LanguageEntry>) -> Result<Vec<Language>, PackError> {
@@ -291,13 +302,14 @@ fn read_resource(zip: &mut Zip, path: &str) -> Result<Vec<u8>, PackError> {
 fn read_entry(zip: &mut Zip, name: &str, limit: u64) -> Result<Vec<u8>, PackError> {
     let damaged = || PackError::File { file: name.into() };
     let entry = zip.by_name(name).map_err(|_| damaged())?;
+    let declared = entry.size();
     // The size in the header is the archive's claim, so bound the bytes actually inflated.
     let mut bytes = Vec::new();
     entry
         .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| damaged())?;
-    if bytes.len() as u64 > limit {
+    if bytes.len() as u64 > limit || declared != bytes.len() as u64 {
         return Err(damaged());
     }
     Ok(bytes)
@@ -401,6 +413,18 @@ pub struct Stored {
     pub pack: Result<Pack, PackError>,
 }
 
+/// Serializes the cross-kind ID check and publication, including across app instances.
+pub fn lock_package_dir(dir: &Path) -> io::Result<File> {
+    fs::create_dir_all(dir)?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".publish.lock"))?;
+    lock.try_lock()?;
+    Ok(lock)
+}
+
 impl PackStore {
     pub fn new(dir: PathBuf) -> Self {
         Self(dir)
@@ -441,7 +465,13 @@ impl PackStore {
     /// The previous file stays as it was if this fails.
     pub fn install(&self, pack: &Pack, archive: &[u8]) -> io::Result<()> {
         let path = self.path(&pack.id)?;
-        fs::create_dir_all(&self.0)?;
+        let _guard = lock_package_dir(&self.0)?;
+        let tool = self.0.join("tools").join(format!("{}.json", pack.id));
+        match tool.symlink_metadata() {
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         let mut file = NamedTempFile::new_in(&self.0)?;
         file.write_all(archive)?;
         file.as_file().sync_all()?;

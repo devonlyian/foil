@@ -349,6 +349,77 @@ impl EditProposalBase {
         matches_checkpoint(&self.song, &self.scope, checkpoint)
     }
 
+    /// A tool may shift selected notes, never supply replacement events or widen an empty selection.
+    pub fn propose_transpose(&self, shifts: &[(EventId, i16)]) -> Result<EditProposal, EditError> {
+        validate::permission(&self.scope, ProposalOperation::EditEvents)?;
+        let request = &self.scope.request;
+        if request.tracks.len() != 1
+            || request.clips.len() != 1
+            || !(1..=256).contains(&request.notes.len())
+            || !(1..=256).contains(&shifts.len())
+        {
+            return Err(EditError::ProposalPermission);
+        }
+        let id = *request.clips.first().ok_or(EditError::ProposalPermission)?;
+        let session = self.song.open();
+        let clip = session.clip(id).ok_or(EditError::InvalidMidi)?;
+        if !request.tracks.contains(&clip.channel())
+            || !session
+                .channel(clip.channel())
+                .is_some_and(Channel::is_instrument)
+        {
+            return Err(EditError::ProposalPermission);
+        }
+        let (Some(range), Material::Midi(phrase)) = (clip.pulse_range(), clip.material()) else {
+            return Err(EditError::InvalidMidi);
+        };
+        let mut selected = BTreeMap::new();
+        for note in phrase
+            .notes()
+            .iter()
+            .filter(|note| request.notes.contains(&note.id))
+        {
+            let start = range
+                .start
+                .checked_add(note.start_pulse)
+                .ok_or(EditError::ProposalBounds)?;
+            let end = start
+                .checked_add(note.duration_pulses)
+                .ok_or(EditError::ProposalBounds)?;
+            if end > range.end || !self.scope.contains(&(start..end)) {
+                return Err(EditError::ProposalBounds);
+            }
+            selected.insert(note.id, note);
+        }
+        if selected.len() != request.notes.len() {
+            return Err(EditError::InvalidMidi);
+        }
+        let mut changes = Vec::with_capacity(shifts.len());
+        for &(event, delta) in shifts {
+            let note = selected
+                .remove(&event)
+                .ok_or(EditError::ProposalPermission)?;
+            if !matches!(delta, -127..=-1 | 1..=127) {
+                return Err(EditError::ProposalBounds);
+            }
+            let pitch = i16::from(note.pitch) + delta;
+            if !(0..=127).contains(&pitch) {
+                return Err(EditError::ProposalBounds);
+            }
+            changes.push(MidiChange::UpdateNote(
+                event,
+                midi::NoteInput::new(
+                    note.channel,
+                    pitch as u8,
+                    note.start_pulse,
+                    note.duration_pulses,
+                    note.velocity,
+                ),
+            ));
+        }
+        self.propose_midi(vec![MidiOp::Patch { clip: id, changes }])
+    }
+
     pub fn propose_midi(&self, operations: Vec<MidiOp>) -> Result<EditProposal, EditError> {
         let session = self.song.open();
         let drafts = validate::group(&session, &self.scope, operations)?;

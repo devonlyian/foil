@@ -202,7 +202,7 @@ fn rejects_tampered_or_oversized_registry_entries_without_deleting_a_valid_run()
 }
 
 #[test]
-fn tempo_map_recovery_reads_version_2_and_rejects_a_base_with_another_map() {
+fn tempo_map_review_recovery_reads_version_2_and_rejects_a_changed_base() {
     let temp = tempfile::tempdir().unwrap();
     let journal = RecordingJournal::new(temp.path().join("recovery"));
     let mut session = Session::empty();
@@ -231,6 +231,7 @@ fn tempo_map_recovery_reads_version_2_and_rejects_a_base_with_another_map() {
     let directory = store.directory().to_owned();
     let record_path = directory.with_extension("json");
     drop(store);
+    let original_base = fs::read(base_path(&directory)).unwrap();
     let current: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
     assert_eq!(current["version"], json!(3));
 
@@ -260,6 +261,9 @@ fn tempo_map_recovery_reads_version_2_and_rejects_a_base_with_another_map() {
     changed["midi"]["tempo_bpm"] = json!(120);
     assert!(check(&changed).is_err());
 
+    fs::write(&record_path, serde_json::to_vec(&current).unwrap()).unwrap();
+    let claimed = journal.leftovers().pop().unwrap().unwrap();
+    claimed.read_base().unwrap();
     session.execute(Edit::SetTempo(90)).unwrap();
     write_recovery(
         session.to_project_file().unwrap(),
@@ -267,10 +271,16 @@ fn tempo_map_recovery_reads_version_2_and_rejects_a_base_with_another_map() {
         Some(&directory),
     )
     .unwrap();
+    // A claim made before the base changed must not hand out the other map.
+    let error = claimed.read_base().unwrap_err();
+    assert!(error.to_string().contains("tempo map"), "{error}");
+    drop(claimed);
     for entry in [&current, &legacy] {
         let error = check(entry).unwrap_err();
         assert!(error.to_string().contains("tempo map"), "{error}");
     }
+    fs::write(base_path(&directory), original_base).unwrap();
+    check(&current).unwrap();
 }
 
 #[test]

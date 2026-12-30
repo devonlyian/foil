@@ -691,9 +691,17 @@ impl TransportClock {
 
     /// What a host has to be told at this frame, after it was last told `previous`.
     fn update(self, previous: Option<Self>, grid: &BeatGrid) -> Option<crate::plugin::Transport> {
+        // A loop return is a jump even when it lands at or past the frame last told, so
+        // continuing means the song ran exactly as far as was rendered.
         let continued = previous.filter(|old| {
-            let advanced = old.advance(self.sample.saturating_sub(old.sample));
-            advanced == self && self.timeline >= old.timeline
+            self.sample.checked_sub(old.sample).is_some_and(|rendered| {
+                let moved = if old.moving { rendered } else { 0 };
+                self == Self {
+                    sample: self.sample,
+                    timeline: old.timeline + moved,
+                    ..*old
+                }
+            })
         });
         if let Some(old) = continued
             && (!self.moving
@@ -2058,6 +2066,47 @@ mod transport_tests {
         assert_eq!(wrapped.cycle_frames, Some((96_000, 144_000)));
         assert_eq!(wrapped.cycle, Some((4., 6.)));
         assert!(wrapped.changed);
+    }
+
+    #[test]
+    fn tempo_map_review_loop_return_to_or_past_the_told_frame_is_a_discontinuity() {
+        let grid = grid(Transition::Hold);
+        let cycle = Some([96_000, 96_008]);
+        // Every pass of a loop shorter than the block starts on the same frame.
+        let passes = slices(&grid, clock(0, 96_000, cycle), 24, None);
+        assert_eq!(
+            passes
+                .iter()
+                .map(|(at, len, told)| {
+                    let told = told.expect("each return is told");
+                    (
+                        *at,
+                        *len,
+                        told.anchor_frame,
+                        told.timeline_frame,
+                        told.changed,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            [
+                (0, 8, 0, 96_000, true),
+                (8, 8, 8, 96_000, true),
+                (16, 8, 16, 96_000, true)
+            ]
+        );
+        // Between blocks a whole pass lands on the told frame, and more than one past it.
+        let told = clock(0, 96_002, cycle);
+        for (rendered, timeline) in [(8, 96_002), (9, 96_003)] {
+            let returned = told.advance(rendered).update(Some(told), &grid).unwrap();
+            assert_eq!(
+                (returned.anchor_frame, returned.timeline_frame),
+                (rendered, timeline)
+            );
+            assert!(returned.changed);
+        }
+        // Up to the last frame of the pass the song simply runs on.
+        assert!(told.advance(5).update(Some(told), &grid).is_none());
+        assert!(told.advance(6).update(Some(told), &grid).unwrap().changed);
     }
 
     #[test]

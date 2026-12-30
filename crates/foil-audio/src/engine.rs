@@ -5979,10 +5979,35 @@ mod tests {
         plan.tracks[0].clips.push(covering);
         plan.mix.clip_gains_db.push(0.);
         assert_eq!(validate_plan(&plan).unwrap().0, 8 * FRAME);
+    }
 
-        // MIDI clips still may not overlap.
-        plan.tracks[0].kind = crate::TrackKind::Instrument;
-        assert!(validate_plan(&plan).is_err());
+    #[test]
+    fn tempo_map_review_midi_clips_still_may_not_overlap() {
+        use foil_project::session::midi::{MidiClipInput, MidiEdit, MidiOp};
+
+        let mut session = Session::empty();
+        let part = |name, start| MidiClipInput::new(name, start, 3_840, vec![], vec![]);
+        let edit = MidiEdit::new(
+            &session,
+            vec![MidiOp::AddTrack {
+                name: "Piano".into(),
+                clips: vec![part("First", 0), part("Second", 3_840)],
+            }],
+        );
+        session
+            .execute(foil_project::session::Command::Midi(edit))
+            .unwrap();
+        let (_, mut plan, _) = SessionMix::prepare(&session).unwrap();
+        validate_plan(&plan).unwrap();
+
+        // Only the order of the ranges is wrong: both clips stay MIDI on an instrument track.
+        plan.tracks[0].clips[1].range_ticks.start -= 1;
+        assert!(matches!(
+            validate_plan(&plan),
+            Err(AudioError::Plan(
+                "Clips must have valid ordered ranges, and only WAV clips may overlap."
+            ))
+        ));
     }
 
     #[test]

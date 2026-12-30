@@ -579,6 +579,7 @@ pub(crate) struct Timeline {
     lane_geometry: Rc<Cell<Option<LaneGeometry>>>,
     ruler_bounds: Rc<Cell<Bounds<Pixels>>>,
     overview_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// How far across the overview's viewport box the pointer holds it, `0..=1`.
     grab: Option<f64>,
     loop_drag: Option<LoopDrag>,
     ruler_drag: Option<RulerDrag>,
@@ -964,9 +965,32 @@ impl Timeline {
         let Some(grab) = self.grab else { return false };
         let bounds = self.overview_bounds.get();
         let axis = self.viewport.overview_axis(bounds.size.width.into(), map);
+        let x = (position.x - bounds.left()).into();
         self.viewport
-            .pan(axis.beat_at((position.x - bounds.left()).into()) - grab)
+            .pan(first_under(&axis, x, grab, self.viewport.span))
     }
+}
+
+/// The left edge of a `span`-quarter window whose drawn box has the point `grab` of the way
+/// across it at `x`. On a time-linear axis the box widens and narrows with the tempo, so the
+/// offset cannot be counted in beats.
+fn first_under(axis: &TimeAxis, x: f32, grab: f64, span: f64) -> f64 {
+    let beat = axis.beat_at(x);
+    if axis.scale() == AxisScale::Beats || axis.map().is_constant() {
+        return beat - grab * span;
+    }
+    let x = f64::from(x);
+    let (mut low, mut high) = (beat - span, beat);
+    for _ in 0..40 {
+        let first = (low + high) * 0.5;
+        let start = f64::from(axis.x(first));
+        if start + (f64::from(axis.x(first + span)) - start) * grab < x {
+            low = first;
+        } else {
+            high = first;
+        }
+    }
+    (low + high) * 0.5
 }
 
 actions!(
@@ -2846,13 +2870,14 @@ impl FoilApp {
                         .time
                         .viewport
                         .overview_axis(bounds.size.width.into(), app.session.tempo());
-                    let beat = axis.beat_at((event.position.x - bounds.left()).into());
+                    let x = f32::from(event.position.x - bounds.left());
                     let view = app.time.viewport;
-                    let offset = beat - view.first;
-                    if (0. ..=view.span).contains(&offset) {
-                        app.time.grab = Some(offset);
+                    let left = axis.x(view.first);
+                    let right = axis.x(view.first + view.span);
+                    if (left..=right).contains(&x) && left < right {
+                        app.time.grab = Some(f64::from((x - left) / (right - left)));
                     } else {
-                        app.time.grab = Some(view.span / 2.);
+                        app.time.grab = Some(0.5);
                         if app.time.pan_pointer(event.position, app.session.tempo()) {
                             app.refresh_waveforms(window);
                             cx.notify();
@@ -5006,8 +5031,25 @@ mod tests {
     use foil_project::time::{MeterChange, TempoPoint, TempoRate, Transition};
 
     use super::{
-        AxisScale, DETAIL_END, Grid, TempoMap, TimeAxis, Viewport, seconds_ticks, wheel_zoom_steps,
+        AxisScale, DETAIL_END, Grid, TempoMap, TimeAxis, Viewport, first_under, seconds_ticks,
+        wheel_zoom_steps,
     };
+
+    #[test]
+    fn tempo_map_review_overview_box_follows_the_pointer_in_elapsed_time() {
+        let map = song(&[(0, 120.), (7680, 60.)], &[(1, 4, 4)]);
+        let axis = TimeAxis::new(0., 32., 1000., &map, AxisScale::Time);
+        // Around the change the box is narrower before it and wider after it.
+        for x in [axis.x(8.), axis.x(5.), 600.] {
+            for grab in [0.25, 0.5, 1.] {
+                let first = first_under(&axis, x, grab, 8.);
+                let left = f64::from(axis.x(first));
+                let right = f64::from(axis.x(first + 8.));
+                let held = left + (right - left) * grab;
+                assert!((held - f64::from(x)).abs() < 0.01, "{x} {grab} {held}");
+            }
+        }
+    }
 
     fn song(changes: &[(u64, f64)], meters: &[(u64, u8, u8)]) -> TempoMap {
         TempoMap::new(

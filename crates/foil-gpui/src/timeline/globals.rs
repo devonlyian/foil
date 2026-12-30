@@ -308,6 +308,17 @@ pub(crate) fn tempo_change(
     point: TempoPoint,
     linear_from_previous: bool,
 ) -> Result<TimingChange, EditError> {
+    // A point placed on the existing line subdivides it without changing the music.
+    if old.is_none()
+        && !linear_from_previous
+        && matches!(point.transition(), Transition::Ramp { bend: 0, end: None })
+        && TempoRate::from_bpm(map.bpm_at_pulse(point.pulse())) == Ok(point.rate())
+    {
+        return map
+            .split_at_pulse(point.pulse())
+            .map(TimingChange::Map)
+            .map_err(EditError::InvalidTiming);
+    }
     let mut updated = map
         .with_point(old, point)
         .map_err(EditError::InvalidTiming)?;

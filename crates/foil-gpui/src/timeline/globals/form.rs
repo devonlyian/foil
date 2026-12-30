@@ -19,6 +19,7 @@ use gpui_kit::{
 use uuid::Uuid;
 
 use super::Key;
+use super::actions::DEFAULT_BEND;
 use super::pointer::nearest_bar;
 use super::*;
 use crate::{
@@ -232,6 +233,18 @@ fn bar_fit_outcome(map: &TempoMap, fields: &Fields, cx: &App) -> Result<Outcome,
     Ok(Outcome::Timing(TimingChange::Map(map), None))
 }
 
+/// The new text of the bend field when `next` is chosen. A straight segment carries no bend,
+/// so a curve offers one instead of saving a line; leaving the curve takes the offer back,
+/// which keeps the stored values of an otherwise untouched entry.
+fn shape_bend(next: Shape, text: &str, initial: &str) -> Option<String> {
+    let offered = DEFAULT_BEND.to_string();
+    if next == Shape::Curve {
+        (text.trim().parse() == Ok(0_i8)).then_some(offered)
+    } else {
+        (initial == "0" && text == offered).then(|| initial.to_owned())
+    }
+}
+
 /// Two decimals, or three when the third carries a value.
 pub(crate) fn bpm_text(bpm: f64) -> String {
     let mut text = format!("{bpm:.3}");
@@ -335,6 +348,9 @@ fn tempo_outcome(map: &TempoMap, fields: &Fields, cx: &App) -> Result<Outcome, P
     });
     let rate = match original {
         Some(point) if bpm.unchanged(cx) => point.rate(),
+        None if pulse == *initial_pulse && bpm.unchanged(cx) => {
+            TempoRate::from_bpm(map.bpm_at_pulse(pulse)).map_err(|_| Problem::Tempo)?
+        }
         _ => parse_bpm(&bpm.text(cx)).ok_or(Problem::Tempo)?,
     };
     let transition = if !has_next(map, old, pulse) {
@@ -721,13 +737,17 @@ impl FoilApp {
         cx.notify();
     }
 
-    fn set_global_shape(&mut self, next: Shape, cx: &mut Context<Self>) {
+    fn set_global_shape(&mut self, next: Shape, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Form {
-            fields: Fields::Tempo { shape, .. },
+            fields: Fields::Tempo { shape, bend, .. },
             problem,
             ..
         }) = &mut self.time.globals.form
         {
+            if let Some(value) = shape_bend(next, &bend.text(cx), &bend.initial) {
+                bend.input
+                    .update(cx, |input, cx| input.set_value(value, window, cx));
+            }
             *shape = next;
             *problem = None;
             cx.notify();
@@ -848,8 +868,8 @@ impl FoilApp {
                                 button(id, label.text(cx))
                                     .selected(shown == next)
                                     .disabled(!ramps && next != Shape::Jump)
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        app.set_global_shape(next, cx)
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.set_global_shape(next, window, cx)
                                     }))
                             }),
                         ),
@@ -1048,5 +1068,21 @@ impl FoilApp {
                 .child(card)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Shape, shape_bend};
+
+    #[test]
+    fn tempo_map_review_choosing_a_curve_never_keeps_a_zero_bend() {
+        assert_eq!(shape_bend(Shape::Curve, "0", "0").as_deref(), Some("50"));
+        // A bend already entered stays.
+        assert_eq!(shape_bend(Shape::Curve, "-30", "0"), None);
+        // Leaving the curve restores an untouched entry, and only the offered value.
+        assert_eq!(shape_bend(Shape::Linear, "50", "0").as_deref(), Some("0"));
+        assert_eq!(shape_bend(Shape::Linear, "-30", "0"), None);
+        assert_eq!(shape_bend(Shape::Jump, "50", "50"), None);
     }
 }

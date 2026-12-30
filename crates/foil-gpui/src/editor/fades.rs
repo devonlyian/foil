@@ -1,4 +1,4 @@
-use std::{cell::Cell, ops::Range, rc::Rc};
+use std::ops::Range;
 
 use foil_project::{
     session::{
@@ -164,10 +164,9 @@ pub(crate) struct FadeDrag {
     origin: u64,
     revision: u64,
     x: Pixels,
-    /// The axis the drag started on, with the pointer's position on it.
+    /// The axis the drag started on, with the fade end's position on it.
     axis: TimeAxis,
-    anchor: f32,
-    anchor_ticks: u64,
+    end_x: f32,
     pixels_per_unit: f32,
     original: Time,
     maximum: Time,
@@ -180,6 +179,12 @@ fn ticks_at(axis: &TimeAxis, x: f32) -> u64 {
     axis.map()
         .time_at(axis.beat_at(x).max(0.))
         .map_or(u64::MAX, Time::ticks)
+}
+
+/// Song ticks the fade end at `end_x` travels when it moves `delta` along `axis`.
+/// Measured at the end itself: the handle is grabbed beside it, where the tempo may differ.
+fn end_travel(axis: &TimeAxis, end_x: f32, delta: f32) -> f64 {
+    ticks_at(axis, end_x + delta) as f64 - ticks_at(axis, end_x) as f64
 }
 
 fn crossfade_targets(session: &Session, clip: &Clip) -> [Option<FadeTarget>; 2] {
@@ -331,7 +336,7 @@ impl FoilApp {
         &mut self,
         target: FadeTarget,
         axis: TimeAxis,
-        left: Pixels,
+        end_x: f32,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -347,17 +352,14 @@ impl FoilApp {
                 self.execute(Command::EditClips(edit), window, cx);
             }
         } else {
-            let pixels_per_unit = f32::from(unit(1.).to_pixels(window.rem_size()));
-            let anchor = f32::from(event.position.x - left) / pixels_per_unit;
             self.adjustments.fade_drag = Some(FadeDrag {
                 target,
                 origin: self.session.origin(),
                 revision: self.session.revision(),
                 x: event.position.x,
-                anchor_ticks: ticks_at(&axis, anchor),
                 axis,
-                anchor,
-                pixels_per_unit,
+                end_x,
+                pixels_per_unit: f32::from(unit(1.).to_pixels(window.rem_size())),
                 original,
                 maximum,
                 value: original,
@@ -387,8 +389,11 @@ impl FoilApp {
             } else {
                 1.
             };
-            let at = drag.anchor + f32::from(delta) / drag.pixels_per_unit;
-            let moved = ticks_at(&drag.axis, at) as f64 - drag.anchor_ticks as f64;
+            let moved = end_travel(
+                &drag.axis,
+                drag.end_x,
+                f32::from(delta) / drag.pixels_per_unit,
+            );
             let ticks = (drag.original.ticks() as f64 + direction * moved)
                 .round()
                 .clamp(0., drag.maximum.ticks() as f64) as u64;
@@ -636,7 +641,6 @@ impl FoilApp {
         let visible = axis.first()..axis.last();
         // `first + span` can land an ulp short of a clip edge.
         let shown = |at: f64| at > visible.start - 1e-9 && at < visible.end + 1e-9;
-        let origin = Rc::new(Cell::new(Pixels::ZERO));
         let [left, right] = trim_insets;
         let end = width - right;
         // The edge strip still owns trimming. Keep both fade targets in the
@@ -694,15 +698,6 @@ impl FoilApp {
             div()
                 .absolute()
                 .inset_0()
-                .child({
-                    let origin = origin.clone();
-                    canvas(
-                        move |bounds, _, _| origin.set(bounds.left()),
-                        |_, _, _, _| (),
-                    )
-                    .absolute()
-                    .inset_0()
-                })
                 .children(
                     [
                         (FadeTarget::In(id), fade_in, time.start, "╱"),
@@ -720,9 +715,9 @@ impl FoilApp {
                         } else {
                             boundary.ticks() - proposed.ticks()
                         };
-                        let pivot = axis.x(beats.beat_at(Time::from_ticks(pivot)));
+                        let end_x = axis.x(beats.beat_at(Time::from_ticks(pivot)));
                         // Keep both 24-unit targets available even if the fade endpoints meet.
-                        let x = pivot - HIT_WIDTH / 2.;
+                        let x = end_x - HIT_WIDTH / 2.;
                         let x = if matches!(target, FadeTarget::In(_)) {
                             x.clamp(left, middle - HIT_WIDTH)
                         } else {
@@ -731,7 +726,6 @@ impl FoilApp {
                         let pointer = view.clone();
                         let keyboard = view.clone();
                         let arrows = view.clone();
-                        let origin = origin.clone();
                         let drag_axis = axis.clone();
                         let label = m::edit(
                             Locale::get(cx),
@@ -751,7 +745,7 @@ impl FoilApp {
                                             app.start_fade_drag(
                                                 target,
                                                 drag_axis.clone(),
-                                                origin.get(),
+                                                end_x,
                                                 event,
                                                 w,
                                                 cx,
@@ -808,5 +802,30 @@ impl FoilApp {
                 })
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use foil_project::time::{TempoMap, TempoPoint, TempoRate, Transition};
+
+    use super::{TICKS_PER_SECOND, TimeAxis, end_travel};
+    use crate::timeline::AxisScale;
+
+    #[test]
+    fn tempo_map_review_fade_drag_measures_travel_at_the_fade_end() {
+        let point =
+            |p, bpm| TempoPoint::new(p, TempoRate::from_bpm(bpm).unwrap(), Transition::Hold);
+        let map = TempoMap::new(
+            vec![point(0, 120.), point(7_680, 60.)],
+            TempoMap::audio().meters().to_vec(),
+        )
+        .unwrap();
+        // 100 units per quarter; the tempo halves at x = 800.
+        let axis = TimeAxis::new(0., 16., 1_600., &map, AxisScale::Beats);
+        let second = TICKS_PER_SECOND as f64;
+        assert_eq!(end_travel(&axis, 600., 100.), 0.5 * second);
+        assert_eq!(end_travel(&axis, 750., 100.), 0.75 * second);
+        assert_eq!(end_travel(&axis, 750., 0.), 0.);
     }
 }

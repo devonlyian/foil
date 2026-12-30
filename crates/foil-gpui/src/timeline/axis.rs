@@ -189,11 +189,34 @@ impl TimeAxis {
         }
     }
     pub(crate) fn grid_step(&self, mut step: f64, min_space: f64) -> f64 {
-        let needed = min_space * self.span / f64::from(self.width.max(1.));
+        let width = f64::from(self.width.max(1.));
+        let needed = if self.scale == AxisScale::Time && !self.map.is_constant() {
+            // The fastest visible passage packs the most beats into a unit.
+            min_space * self.extent / width * self.fastest_bpm() / 60.
+        } else {
+            min_space * self.span / width
+        };
         while step < needed {
             step *= 2.;
         }
         step
+    }
+    fn fastest_bpm(&self) -> f64 {
+        let (first, last) = (self.first, self.last());
+        let mut pieces = self
+            .map
+            .linear_segments()
+            .take_while(|&(beat, ..)| beat < last)
+            .peekable();
+        let mut fastest = 0_f64;
+        while let Some((beat, _, bpm, slope)) = pieces.next() {
+            let end = pieces.peek().map_or(last, |next| next.0);
+            if end > first {
+                let at = |quarter: f64| bpm + slope * (quarter - beat);
+                fastest = fastest.max(at(beat.max(first))).max(at(end));
+            }
+        }
+        fastest
     }
     pub(crate) fn grid_ticks(&self, step: f64) -> impl Iterator<Item = f64> + '_ {
         self.ticks(TickUnit::Notes((step * PPQ).round().max(1.) as u64), 0.)
@@ -216,16 +239,18 @@ impl TimeAxis {
             - 1;
         let mut cursor = low;
         let mut ix = first_meter;
+        let mut last_x = f32::NEG_INFINITY;
+        // Lattice spacing is measured in f32 and may fall a rounding short.
+        let crowded = min_space - 0.01;
         std::iter::from_fn(move || {
             while cursor < high {
                 let meter = map.meters()[ix];
                 let origin = map.bar_start(meter.bar()).ok()?;
-                let end = map
+                let change = map
                     .meters()
                     .get(ix + 1)
-                    .and_then(|next| map.bar_start(next.bar()).ok())
-                    .unwrap_or(high)
-                    .min(high);
+                    .and_then(|next| map.bar_start(next.bar()).ok());
+                let end = change.unwrap_or(high).min(high);
                 let bar = meter.bar_pulses();
                 let base = match unit {
                     TickUnit::Bars => bar,
@@ -250,10 +275,16 @@ impl TimeAxis {
                     };
                     origin.checked_add((cursor - origin).div_ceil(stride).checked_mul(stride)?)?
                 } else {
+                    let mut step = base;
+                    while step < bar
+                        && f64::from(self.x((cursor + step) as f64 / PPQ) - x) < min_space
+                    {
+                        step = step.saturating_mul(2);
+                    }
                     start.checked_add(
                         (cursor - start)
-                            .div_ceil(base)
-                            .saturating_mul(base)
+                            .div_ceil(step)
+                            .saturating_mul(step)
                             .min(bar),
                     )?
                 };
@@ -266,7 +297,18 @@ impl TimeAxis {
                 if cursor == end {
                     ix += 1;
                 }
-                return Some(tick as f64 / PPQ);
+                let at = tick as f64 / PPQ;
+                if min_space > 0. {
+                    let x = self.x(at);
+                    // A meter change outranks the ticks that would crowd it.
+                    let before_change = change
+                        .is_some_and(|change| f64::from(self.x(change as f64 / PPQ) - x) < crowded);
+                    if before_change || f64::from(x - last_x) < crowded {
+                        continue;
+                    }
+                    last_x = x;
+                }
+                return Some(at);
             }
             None
         })
@@ -318,6 +360,48 @@ mod tests {
             );
             assert!((axis.x(anchor) - zoom.x(anchor)).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn tempo_map_review_beat_ticks_keep_their_spacing_inside_wide_bars() {
+        let map = TempoMap::audio();
+        let axis = TimeAxis::new(0., 8., 80., &map, AxisScale::Beats);
+        assert_eq!(axis.beat_ticks(12.).collect::<Vec<_>>(), [0., 2., 4., 6.]);
+    }
+
+    #[test]
+    fn tempo_map_review_ticks_keep_their_spacing_through_a_fast_passage() {
+        let point =
+            |p, bpm| TempoPoint::new(p, TempoRate::from_bpm(bpm).unwrap(), Transition::Hold);
+        let map = TempoMap::new(
+            vec![point(0, 60.), point(7680, 480.)],
+            vec![MeterChange::new(1, 4, 4).unwrap()],
+        )
+        .unwrap();
+        // Sixteen seconds: a slow bar is 100 units wide, a fast one 12.5.
+        let axis = TimeAxis::new(0., 72., 400., &map, AxisScale::Time);
+        assert_eq!(
+            axis.bar_ticks(48.).collect::<Vec<_>>(),
+            [0., 4., 8., 32., 48., 64.]
+        );
+        let step = axis.grid_step(1., 8.);
+        let lines: Vec<_> = axis.grid_ticks(step).map(|beat| axis.x(beat)).collect();
+        assert!(lines.windows(2).all(|pair| pair[1] - pair[0] >= 8.));
+    }
+
+    #[test]
+    fn tempo_map_review_meter_changes_outrank_the_bar_labels_they_would_crowd() {
+        let map = TempoMap::new(
+            TempoMap::audio().points().to_vec(),
+            vec![
+                MeterChange::new(1, 4, 4).unwrap(),
+                MeterChange::new(6, 3, 4).unwrap(),
+            ],
+        )
+        .unwrap();
+        // Bar 5 starts 20 units before the change at bar 6.
+        let axis = TimeAxis::new(0., 40., 200., &map, AxisScale::Beats);
+        assert_eq!(axis.bar_ticks(48.).collect::<Vec<_>>(), [0., 20., 32.]);
     }
 
     #[test]

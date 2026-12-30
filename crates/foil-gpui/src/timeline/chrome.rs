@@ -30,14 +30,29 @@ const WAVEFORM_ZOOM_DB: [f32; 7] = [0., 3.5, 6., 9.5, 12., 15.5, 18.];
 const WAVEFORM_ZOOM_STEP: f32 = 12.;
 const MIN_SCROLL_THUMB_WIDTH: f32 = 30.;
 
-/// Signed quarters of the bar that a one-bar pan from `first` crosses.
+/// Signed quarters of a one-bar pan from `first`. The left edge keeps its fraction of the
+/// bar, so panning back returns to the same place across signature changes.
 pub(super) fn bar_pan_delta(map: &TempoMap, first: f64, later: bool) -> f64 {
-    let mut pulse = (first.max(0.) * MIDI_PPQ as f64).round() as u64;
-    if !later {
-        pulse = pulse.saturating_sub(1);
-    }
-    let bar = map.meter_at(pulse).bar_pulses() as f64 / MIDI_PPQ as f64;
-    if later { bar } else { -bar }
+    let ppq = MIDI_PPQ as f64;
+    let pulse = first.max(0.) * ppq;
+    // A bar line reached through floating point may sit a hair before its pulse.
+    let bar = map.position((pulse + 1e-6) as u64).bar();
+    let start_of = |bar| {
+        let start = map.bar_start(bar).ok()?;
+        Some((start as f64, map.meter_at(start).bar_pulses() as f64))
+    };
+    let target = if later {
+        bar.checked_add(1)
+    } else {
+        bar.checked_sub(1).filter(|bar| *bar > 0)
+    };
+    let (Some((start, length)), Some((target_start, target_length))) =
+        (start_of(bar), target.and_then(start_of))
+    else {
+        // Nothing lies before the first bar; the viewport stops at the song start.
+        return if later { 0. } else { -first };
+    };
+    (target_start + (pulse - start) / length * target_length - pulse) / ppq
 }
 
 #[derive(Clone, Copy)]
@@ -1085,5 +1100,29 @@ mod tests {
         assert_eq!(bar_pan_delta(&map, 8., true), 3.);
         assert_eq!(bar_pan_delta(&map, 8., false), -4.);
         assert_eq!(bar_pan_delta(&map, 11., false), -3.);
+    }
+
+    #[test]
+    fn tempo_map_review_bar_pan_returns_across_a_signature_change() {
+        let map = TempoMap::new(
+            vec![TempoPoint::new(
+                0,
+                TempoRate::from_bpm(120.).unwrap(),
+                Transition::Hold,
+            )],
+            vec![
+                MeterChange::new(1, 4, 4).unwrap(),
+                MeterChange::new(3, 3, 4).unwrap(),
+            ],
+        )
+        .unwrap();
+        // Halfway through a 4/4 bar lands halfway through the following 3/4 bar.
+        for first in [6., 7.5, 4.] {
+            let later = first + bar_pan_delta(&map, first, true);
+            let back = later + bar_pan_delta(&map, later, false);
+            assert!((back - first).abs() < 1e-9, "{first} -> {later} -> {back}");
+        }
+        assert_eq!(bar_pan_delta(&map, 6., true), 3.5);
+        assert_eq!(bar_pan_delta(&map, 2., false), -2.);
     }
 }

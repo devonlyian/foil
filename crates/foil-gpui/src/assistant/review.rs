@@ -6,7 +6,7 @@ use std::{
 };
 
 use foil_ai::{
-    coordinator::{MusicScope, Targets},
+    coordinator::{MusicScope, Targets, TimingSummary},
     tools::ToolId,
 };
 use foil_project::{
@@ -24,7 +24,9 @@ use foil_project::{
 use gpui_kit::{Context, SharedString, Window};
 
 use self::remeasure::Remeasured;
-use super::{Authority, Publishing, Route, host::MixContext, proposal_error, tools_ids};
+use super::{
+    Authority, Publishing, Route, host::MixContext, proposal_error, scope::music_at, tools_ids,
+};
 use crate::{
     arrange::FoilApp,
     comparison::ComparisonInput,
@@ -206,10 +208,14 @@ impl PendingReview {
         }
         let (tracks, clips) = tools_ids(&track_ids, &clip_ids);
         let (locked_tracks, locked_clips) = tools_ids(edit.locked_tracks(), edit.locked_clips());
+        let pulses = scope.pulses();
+        let (cursor_pulse, tempo_bpm, meter) = music_at(checked.tempo(), cursor);
         Ok(MusicScope {
-            tempo_bpm: checked.tempo().bpm(),
-            cursor_pulse: checked.tempo().pulse_at(cursor).unwrap_or(0),
-            range: scope.pulses(),
+            tempo_bpm,
+            meter,
+            timing: TimingSummary::new(checked.tempo(), pulses.start, pulses.end),
+            cursor_pulse,
+            range: pulses,
             targets: Targets::Tracks(tracks),
             clips,
             notes: scope.notes().iter().map(|id| ToolId(id.0)).collect(),

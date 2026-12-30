@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use foil_ai::{
-    coordinator::HostError,
+    coordinator::{HostError, TimingSummary},
     mcp::{
         McpCall, McpRefusal, McpRequest, ReviewState, SongClip, SongClipKind, SongReview,
         SongSummary, SongTrack, SongTrackKind,
@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Authority, Base, PendingReview, Publishing, Route};
+use super::{Authority, Base, PendingReview, Publishing, Route, scope::music_at};
 use crate::{
     arrange::FoilApp,
     layout::Side,
@@ -227,17 +227,19 @@ impl FoilApp {
                 })
             })
             .collect();
+        let map = session.tempo();
+        let (playhead_pulse, tempo_bpm, [numerator, denominator]) =
+            music_at(map, self.external_cursor().unwrap_or(Time::ZERO));
+        let end_pulse = map.pulse_at(session.end_time()).unwrap_or_default();
         SongSummary {
             project: self.project_label(cx),
             branch: book.current().name().to_owned(),
             revision: revision(session),
-            tempo_bpm: session.tempo().bpm(),
-            meter: "4/4".into(),
+            tempo_bpm,
+            meter: format!("{numerator}/{denominator}"),
+            timing: TimingSummary::new(map, 0, end_pulse.max(playhead_pulse.saturating_add(1))),
             pulses_per_quarter: MIDI_PPQ,
-            playhead_pulse: self
-                .external_cursor()
-                .and_then(|time| session.tempo().pulse_at(time).ok())
-                .unwrap_or_default(),
+            playhead_pulse,
             selected_clips,
             edits_allowed: self.external.allows(project),
             review,

@@ -145,8 +145,8 @@ catalog! { "assistant":
         "{calls} calls · {replies} replies · {input} in / {output} out · Reported {cost} · Upper bound {upper}",
         "호출 {calls}회 · 응답 {replies}개 · 입력 {input} / 출력 {output} 토큰 · 보고 비용 {cost} · 상한 {upper}";
     const SCOPE =
-        "{target} · Pulses [{start}, {end}) · 4/4 · {bpm} BPM",
-        "{target} · 펄스 [{start}, {end}) · 4/4 · {bpm} BPM";
+        "{target} · Pulses [{start}, {end}) · {meter} · {bpm} BPM",
+        "{target} · 펄스 [{start}, {end}) · {meter} · {bpm} BPM";
     const REQUESTED_KEY = "Requested musical key: {key}", "요청한 조성: {key}";
     const REVIEW_RANGE =
         "Bars {first}–{last} · Pulses [{start}, {end})",
@@ -200,6 +200,10 @@ pub const DISCLOSURE: Message = Message::new(
 pub const NEVER_SENT: Message = Message::new(
     "No project names, paths, audio, credentials, or other branches are attached.",
     "프로젝트 이름, 경로, 오디오, 자격 증명 및 다른 브랜치는 첨부하지 않습니다.",
+);
+pub const TIMING_TRUNCATED: Message = Message::new(
+    "Only the first 128 tempo and 128 meter segments of this range are sent, and the model is told that some are missing. Choose a narrower range to send all of them.",
+    "이 범위의 템포와 박자 구간은 각각 처음 128개만 전송되며, 누락이 있다고 모델에 알립니다. 모두 보내려면 범위를 좁히세요.",
 );
 pub const AUTH_CHANGED: Message = Message::new(
     "The connection or permission changed. Review a new request before applying.",
@@ -477,8 +481,18 @@ pub fn usage(locale: Locale, usage: UsageSummary) -> String {
     )
 }
 
-pub fn scope(locale: Locale, target: &str, start: u64, end: u64, bpm: u16) -> String {
-    sentence!(locale, SCOPE, target, start, end, bpm)
+pub fn scope(
+    locale: Locale,
+    target: &str,
+    start: u64,
+    end: u64,
+    [numerator, denominator]: [u8; 2],
+    bpm: f64,
+) -> String {
+    let meter = format!("{numerator}/{denominator}");
+    // Three decimals at most, without trailing zeros.
+    let bpm = (bpm * 1000.).round() / 1000.;
+    sentence!(locale, SCOPE, target, start, end, meter, bpm)
 }
 
 pub fn key(locale: Locale, key: &str) -> String {

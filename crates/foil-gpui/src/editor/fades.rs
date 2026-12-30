@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{cell::Cell, ops::Range, rc::Rc};
 
 use foil_project::{
     session::{
@@ -13,6 +13,7 @@ use crate::{
     arrange::{FoilApp, button, column, row},
     messages::{Locale, Message, adjustment as m},
     theme::{MONO, Palette, palette, unit},
+    timeline::TimeAxis,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,11 +164,22 @@ pub(crate) struct FadeDrag {
     origin: u64,
     revision: u64,
     x: Pixels,
-    ticks_per_pixel: f64,
+    /// The axis the drag started on, with the pointer's position on it.
+    axis: TimeAxis,
+    anchor: f32,
+    anchor_ticks: u64,
+    pixels_per_unit: f32,
     original: Time,
     maximum: Time,
     value: Time,
     moved: bool,
+}
+
+/// Song ticks under `x` on `axis`; before the song start reads as the start.
+fn ticks_at(axis: &TimeAxis, x: f32) -> u64 {
+    axis.map()
+        .time_at(axis.beat_at(x).max(0.))
+        .map_or(u64::MAX, Time::ticks)
 }
 
 fn crossfade_targets(session: &Session, clip: &Clip) -> [Option<FadeTarget>; 2] {
@@ -318,7 +330,8 @@ impl FoilApp {
     fn start_fade_drag(
         &mut self,
         target: FadeTarget,
-        ticks_per_unit: f64,
+        axis: TimeAxis,
+        left: Pixels,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -334,13 +347,17 @@ impl FoilApp {
                 self.execute(Command::EditClips(edit), window, cx);
             }
         } else {
+            let pixels_per_unit = f32::from(unit(1.).to_pixels(window.rem_size()));
+            let anchor = f32::from(event.position.x - left) / pixels_per_unit;
             self.adjustments.fade_drag = Some(FadeDrag {
                 target,
                 origin: self.session.origin(),
                 revision: self.session.revision(),
                 x: event.position.x,
-                ticks_per_pixel: ticks_per_unit
-                    / f64::from(f32::from(unit(1.).to_pixels(window.rem_size()))),
+                anchor_ticks: ticks_at(&axis, anchor),
+                axis,
+                anchor,
+                pixels_per_unit,
                 original,
                 maximum,
                 value: original,
@@ -370,8 +387,9 @@ impl FoilApp {
             } else {
                 1.
             };
-            let ticks = (drag.original.ticks() as f64
-                + direction * f64::from(f32::from(delta)) * drag.ticks_per_pixel)
+            let at = drag.anchor + f32::from(delta) / drag.pixels_per_unit;
+            let moved = ticks_at(&drag.axis, at) as f64 - drag.anchor_ticks as f64;
+            let ticks = (drag.original.ticks() as f64 + direction * moved)
                 .round()
                 .clamp(0., drag.maximum.ticks() as f64) as u64;
             let value = Time::from_ticks(ticks);
@@ -445,7 +463,7 @@ enum Curve {
 }
 
 struct CurveSpan {
-    beats: Range<f64>,
+    time: Range<Time>,
     curve: Curve,
 }
 
@@ -454,7 +472,6 @@ impl FoilApp {
         let Some((fade_in, fade_out)) = clip.fades() else {
             return [None, None, None, None];
         };
-        let beat = |ticks| self.session.tempo().beat_at(Time::from_ticks(ticks));
         let start = time.start.ticks();
         let end = time.end.ticks();
         let fade_in = self
@@ -465,7 +482,7 @@ impl FoilApp {
             .ticks();
         let fade = |a, b, increase| {
             (a != b).then(|| CurveSpan {
-                beats: beat(a)..beat(b),
+                time: Time::from_ticks(a)..Time::from_ticks(b),
                 curve: Curve::Linear(increase),
             })
         };
@@ -491,7 +508,8 @@ impl FoilApp {
             };
             let boundary = if incoming { start } else { end };
             Some(CurveSpan {
-                beats: beat(boundary - fade.before_ticks)..beat(boundary + fade.after_ticks),
+                time: Time::from_ticks(boundary - fade.before_ticks)
+                    ..Time::from_ticks(boundary + fade.after_ticks),
                 curve: Curve::EqualPower(incoming),
             })
         };
@@ -506,7 +524,7 @@ impl FoilApp {
     pub(crate) fn paint_clip_fades(
         &self,
         clip: &Clip,
-        visible: &Range<f64>,
+        axis: &TimeAxis,
         bounds: Bounds<Pixels>,
         p: Palette,
         window: &mut Window,
@@ -514,18 +532,18 @@ impl FoilApp {
         let Some(time) = clip.time_range() else {
             return;
         };
+        let visible = axis.first()..axis.last();
         if bounds.size.width <= Pixels::ZERO || visible.is_empty() {
             return;
         }
-        let x = |beat| {
-            bounds.left()
-                + bounds.size.width
-                    * ((beat - visible.start) / (visible.end - visible.start)) as f32
-        };
+        let local = axis.for_bounds(bounds);
+        let map = local.map();
+        let x = |beat| bounds.left() + px(local.x(beat));
         let pixel = px(1. / window.scale_factor());
         for span in self.fade_curves(clip, &time).into_iter().flatten() {
-            let first = span.beats.start.max(visible.start);
-            let end = span.beats.end.min(visible.end);
+            let beats = map.beat_at(span.time.start)..map.beat_at(span.time.end);
+            let first = beats.start.max(visible.start);
+            let end = beats.end.min(visible.end);
             if first >= end {
                 continue;
             }
@@ -542,7 +560,9 @@ impl FoilApp {
             }
             let height = bounds.size.height * 0.48;
             let mut path = PathBuilder::stroke(pixel);
-            let steps = if matches!(span.curve, Curve::Linear(_)) {
+            let constant = map.is_constant();
+            // Gains follow elapsed time, which bends a line across tempo changes.
+            let steps = if constant && matches!(span.curve, Curve::Linear(_)) {
                 1
             } else {
                 16
@@ -550,8 +570,14 @@ impl FoilApp {
             for i in 0..=steps {
                 let fraction = i as f64 / steps as f64;
                 let beat = first + (end - first) * fraction;
-                let phase =
-                    ((beat - span.beats.start) / (span.beats.end - span.beats.start)).clamp(0., 1.);
+                let phase = if constant {
+                    (beat - beats.start) / (beats.end - beats.start)
+                } else {
+                    let at = map.time_at(beat).unwrap_or(span.time.start);
+                    (at.ticks() as f64 - span.time.start.ticks() as f64)
+                        / (span.time.end.ticks() - span.time.start.ticks()) as f64
+                }
+                .clamp(0., 1.);
                 let weight = match span.curve {
                     Curve::Linear(true) => phase,
                     Curve::Linear(false) => 1. - phase,
@@ -574,7 +600,7 @@ impl FoilApp {
     pub(crate) fn fade_plot(
         &self,
         clip: &std::sync::Arc<Clip>,
-        visible: Range<f64>,
+        axis: TimeAxis,
         view: &WeakEntity<Self>,
         p: Palette,
     ) -> impl IntoElement {
@@ -585,7 +611,7 @@ impl FoilApp {
             move |bounds, _, window, cx| {
                 if let Some(view) = view.upgrade() {
                     view.read(cx)
-                        .paint_clip_fades(&clip, &visible, bounds, p, window);
+                        .paint_clip_fades(&clip, &axis, bounds, p, window);
                 }
             },
         )
@@ -596,8 +622,7 @@ impl FoilApp {
     pub(crate) fn fade_handles(
         &self,
         clip: &Clip,
-        visible: Range<f64>,
-        width: f32,
+        axis: &TimeAxis,
         trim_insets: [f32; 2],
         view: &WeakEntity<Self>,
         cx: &App,
@@ -606,7 +631,12 @@ impl FoilApp {
         let time = clip.time_range()?;
         let id = clip.id();
         let p = palette(cx);
-        let beats = self.session.tempo();
+        let beats = axis.map();
+        let width = axis.width();
+        let visible = axis.first()..axis.last();
+        // `first + span` can land an ulp short of a clip edge.
+        let shown = |at: f64| at > visible.start - 1e-9 && at < visible.end + 1e-9;
+        let origin = Rc::new(Cell::new(Pixels::ZERO));
         let [left, right] = trim_insets;
         let end = width - right;
         // The edge strip still owns trimming. Keep both fade targets in the
@@ -616,8 +646,6 @@ impl FoilApp {
             return None;
         }
         let middle = f32::midpoint(left, end);
-        let scale = f64::from(width) / (visible.end - visible.start);
-        let ticks_per_unit = 60. * TICKS_PER_SECOND as f64 / f64::from(beats.bpm()) / scale;
         // Keep the join control reachable when the Inspector is folded.
         let cross_buttons = crossfade_targets(&self.session, clip)
             .into_iter()
@@ -626,7 +654,7 @@ impl FoilApp {
             .filter_map(|(edge, (target, boundary))| {
                 let target = target?;
                 let at = beats.beat_at(boundary);
-                if at < visible.start || at > visible.end {
+                if !shown(at) {
                     return None;
                 }
                 let (value, _) = target.value(&self.session).ok()?;
@@ -666,6 +694,15 @@ impl FoilApp {
             div()
                 .absolute()
                 .inset_0()
+                .child({
+                    let origin = origin.clone();
+                    canvas(
+                        move |bounds, _, _| origin.set(bounds.left()),
+                        |_, _, _, _| (),
+                    )
+                    .absolute()
+                    .inset_0()
+                })
                 .children(
                     [
                         (FadeTarget::In(id), fade_in, time.start, "╱"),
@@ -674,7 +711,7 @@ impl FoilApp {
                     .into_iter()
                     .filter_map(|(target, value, boundary, glyph)| {
                         let at = beats.beat_at(boundary);
-                        if at < visible.start || at > visible.end {
+                        if !shown(at) {
                             return None;
                         }
                         let proposed = self.preview_fade(target, value);
@@ -683,8 +720,7 @@ impl FoilApp {
                         } else {
                             boundary.ticks() - proposed.ticks()
                         };
-                        let pivot = ((beats.beat_at(Time::from_ticks(pivot)) - visible.start)
-                            * scale) as f32;
+                        let pivot = axis.x(beats.beat_at(Time::from_ticks(pivot)));
                         // Keep both 24-unit targets available even if the fade endpoints meet.
                         let x = pivot - HIT_WIDTH / 2.;
                         let x = if matches!(target, FadeTarget::In(_)) {
@@ -695,6 +731,8 @@ impl FoilApp {
                         let pointer = view.clone();
                         let keyboard = view.clone();
                         let arrows = view.clone();
+                        let origin = origin.clone();
+                        let drag_axis = axis.clone();
                         let label = m::edit(
                             Locale::get(cx),
                             &target.caption(&self.session, cx)?,
@@ -712,7 +750,8 @@ impl FoilApp {
                                         .update(cx, |app, cx| {
                                             app.start_fade_drag(
                                                 target,
-                                                ticks_per_unit,
+                                                drag_axis.clone(),
+                                                origin.get(),
                                                 event,
                                                 w,
                                                 cx,

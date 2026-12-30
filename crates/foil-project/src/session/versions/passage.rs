@@ -38,6 +38,8 @@ pub struct Passage {
 #[non_exhaustive]
 pub struct PassagePlacement {
     pub source: Range<Time>,
+    /// The bars that are copied, in the source's pulses.
+    pub source_pulses: Range<u64>,
     /// The bars that are replaced.
     pub target_pulses: Range<u64>,
     pub target: Range<Time>,
@@ -98,6 +100,7 @@ impl Passage {
             .map_err(|_| PassageError::Position)?;
         Ok(PassagePlacement {
             source: from,
+            source_pulses: self.pulses.clone(),
             target_pulses: self.at..end,
             target: to,
             audio_end,

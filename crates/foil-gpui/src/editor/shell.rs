@@ -1,4 +1,4 @@
-use std::{cell::Cell, ops::Range, sync::Arc};
+use std::{cell::Cell, sync::Arc};
 
 use foil_project::session::{Channel, Clip, Command, Material};
 use gpui_kit::{
@@ -138,10 +138,17 @@ impl FoilApp {
             || full.clone(),
             |clip| self.audio_view.visible(clip.id(), full.clone()),
         );
+        let axis = TimeAxis::new(
+            beats.start,
+            beats.end - beats.start,
+            width,
+            self.session.tempo(),
+            viewport.scale,
+        );
         let span = audio.and_then(|clip| {
             let device_width = f64::from(unit(width).to_pixels(window.rem_size()))
                 * f64::from(window.scale_factor());
-            WaveSpan::new(clip, &full, beats.clone(), device_width)
+            WaveSpan::new(clip, &axis, beats.clone(), device_width)
         });
         let status = span
             .as_ref()
@@ -174,22 +181,21 @@ impl FoilApp {
             let wave = match span {
                 Some(span) => wav_material(
                     Arc::clone(clip),
-                    beats.clone(),
+                    axis.clone(),
                     value,
                     span,
                     self.time.waveform_zoom_db(),
                     playhead,
                     cx,
                 ),
-                None => clip_material(Arc::clone(clip), beats.clone(), value, playhead, p, None),
+                None => clip_material(Arc::clone(clip), axis.clone(), value, playhead, p, None),
             };
             let kind = if clip.is_audio() {
                 m::WAVEFORM
             } else {
                 m::PIANO_ROLL
             };
-            let handles =
-                self.fade_handles(clip, beats.clone(), width, [0.; 2], &cx.weak_entity(), cx);
+            let handles = self.fade_handles(clip, &axis, [0.; 2], &cx.weak_entity(), cx);
             Some(
                 div()
                     .id("edit-material")
@@ -206,7 +212,7 @@ impl FoilApp {
         let adjustment = adjust.map(|(clip, value)| self.editor_adjustment(clip, value, cx));
         let transport = self.transport.beat;
         let clip_is_empty = material.is_none();
-        let ruler_element = self.editor_ruler(ruler, beats.clone(), cx);
+        let ruler_element = self.editor_ruler(ruler, axis.clone(), cx);
         let navigation = (audio.is_some() && !beats.is_empty())
             .then(|| self.audio_navigation(full, beats.clone(), l.dock_width - width, window, cx));
         let strip_monitor = (audio.is_some() && !l.show_arrange).then(|| cx.weak_entity());
@@ -228,9 +234,9 @@ impl FoilApp {
                             if let Some(view) = &strip_monitor {
                                 Self::monitor_arrange_strip(window, view.clone());
                             }
-                            let axis = axis_for(&beats, bounds);
+                            let axis = axis.for_bounds(bounds);
                             let mut painter = painter(window, cx, p);
-                            painter.time_grid(bounds, axis, viewport.grid);
+                            painter.time_grid(bounds, &axis, viewport.grid);
                             if clip_is_empty && beats.contains(&transport) {
                                 painter.rect(
                                     point(bounds.left() + px(axis.x(transport)), bounds.top()),
@@ -550,7 +556,7 @@ impl FoilApp {
     fn editor_ruler(
         &self,
         ruler: Entity<Ruler>,
-        beats: Range<f64>,
+        axis: TimeAxis,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = palette(cx);
@@ -559,7 +565,7 @@ impl FoilApp {
         let focus = ruler.read(cx).focus.clone();
         let measured = ruler.clone();
         let on_press_focus = focus.clone();
-        let visible = beats.clone();
+        let visible = axis.clone();
         div()
             .id("edit-ruler")
             .test_support()
@@ -586,11 +592,12 @@ impl FoilApp {
                 cx.listener(move |app, event: &MouseDownEvent, window, cx| {
                     if app.music_pointer_allowed(cx) {
                         let bounds = ruler.read(cx).bounds.get();
-                        let at = axis_for(&visible, bounds)
+                        let at = visible
+                            .for_bounds(bounds)
                             .beat_at(f32::from(event.position.x - bounds.left()));
                         let view = app.time.viewport();
                         let at = if view.snap_enabled && !event.modifiers.alt {
-                            view.grid.snap_beat(at)
+                            view.grid.snap_beat(at, app.session.tempo())
                         } else {
                             at
                         };
@@ -613,7 +620,7 @@ impl FoilApp {
                 let view = app.time.viewport();
                 let beat = app.transport.beat;
                 let next = if view.snap_enabled {
-                    view.grid.next_beat(beat, later)
+                    view.grid.next_beat(beat, later, app.session.tempo())
                 } else {
                     beat + if later { 1. } else { -1. } / foil_project::time::MIDI_PPQ as f64
                 };
@@ -624,10 +631,10 @@ impl FoilApp {
                 canvas(
                     move |bounds, _, cx| measured.read(cx).bounds.set(bounds),
                     move |bounds, _, window, cx| {
-                        let axis = axis_for(&beats, bounds);
+                        let axis = axis.for_bounds(bounds);
                         let mut painter = painter(window, cx, p);
-                        painter.ruler_ticks(bounds, axis, grid);
-                        if beats.contains(&beat) {
+                        painter.ruler_ticks(bounds, &axis, grid);
+                        if (axis.first()..axis.last()).contains(&beat) {
                             painter.rect(
                                 point(bounds.left() + px(axis.x(beat)), bounds.top()),
                                 size(painter.pixel, bounds.size.height),
@@ -678,14 +685,6 @@ impl FoilApp {
                     ),
             )
     }
-}
-
-fn axis_for(beats: &Range<f64>, bounds: Bounds<Pixels>) -> TimeAxis {
-    TimeAxis::new(
-        beats.start,
-        beats.end - beats.start,
-        f32::from(bounds.size.width),
-    )
 }
 
 fn painter<'a>(window: &'a mut Window, cx: &'a mut App, colors: Palette) -> Painter<'a> {

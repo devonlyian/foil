@@ -30,7 +30,6 @@ mod surface;
 
 actions!(foil_piano, [ToggleKeyboardPerformance]);
 
-const BAR: u64 = MIDI_PPQ * TempoMap::BEATS_PER_BAR as u64;
 const DEFAULT_BARS: u64 = 8;
 const MIDDLE_C: u8 = 60;
 const DEFAULT_VELOCITY: u8 = 96;
@@ -650,7 +649,11 @@ impl FoilApp {
     }
 
     fn cursor_pulse(&self, beat: f64) -> u64 {
-        beat_to_pulse(self.time.viewport().snap_beat(beat, false))
+        beat_to_pulse(
+            self.time
+                .viewport()
+                .snap_beat(beat, false, self.session.tempo()),
+        )
     }
 
     pub(crate) fn add_instrument_track(
@@ -700,10 +703,12 @@ impl FoilApp {
                     .map_err(|_| EditError::ClipBounds)?;
                 (start, end - start)
             }
-            (at, _) => (
-                self.cursor_pulse(at.unwrap_or(self.transport.beat)),
-                DEFAULT_BARS * BAR,
-            ),
+            (at, _) => {
+                let start = self.cursor_pulse(at.unwrap_or(self.transport.beat));
+                let length = bars_length(self.session.tempo(), start, DEFAULT_BARS)
+                    .ok_or(EditError::ClipBounds)?;
+                (start, length)
+            }
         };
         Ok(MidiClipInput::new(
             m::MIDI_CLIP.text(cx),
@@ -891,8 +896,8 @@ impl FoilApp {
         };
         let start = if view.snap_enabled {
             let absolute = i128::from(clip_start + cursor.pulse);
-            u64::try_from(view.grid.snap_pulse(absolute) - i128::from(clip_start))
-                .map_err(|_| EditError::ClipBounds)
+            let snapped = view.grid.snap_pulse(absolute, self.session.tempo());
+            u64::try_from(snapped - i128::from(clip_start)).map_err(|_| EditError::ClipBounds)
         } else {
             Ok(cursor.pulse)
         };
@@ -975,7 +980,7 @@ impl FoilApp {
                 return Ok(None);
             };
             let absolute = i128::from(start + note.start_pulse);
-            let snapped = grid.snap_pulse(absolute);
+            let snapped = grid.snap_pulse(absolute, self.session.tempo());
             let position =
                 absolute + ((snapped - absolute) * i128::from(strength) + 50).div_euclid(100);
             let mut input = note_input(note);
@@ -986,6 +991,13 @@ impl FoilApp {
         });
         self.apply_piano_changes(changes, true, window, cx);
     }
+}
+
+/// Pulses spanned by `bars` whole bars, counted from the bar that holds `start`.
+fn bars_length(tempo: &TempoMap, start: u64, bars: u64) -> Option<u64> {
+    let first = tempo.position(start).bar();
+    let end = tempo.bar_start(first.checked_add(bars)?).ok()?;
+    Some(end - tempo.bar_start(first).ok()?)
 }
 
 fn beat_to_pulse(beat: f64) -> u64 {

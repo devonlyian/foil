@@ -9,7 +9,7 @@ use foil_project::{
         automation::Interpolation,
         versions::{PassagePlacement, SongSnapshot},
     },
-    time::{MIDI_PPQ, TempoMap, Time},
+    time::{TempoMap, TempoRate, Time, Transition},
 };
 use std::ops::Range;
 
@@ -174,6 +174,13 @@ catalog! { "changes":
     pub(super) const PLACEMENT_TO = "To", "대상";
     pub(super) const PLACEMENT_BARS_ONE = "bar {first}", "{first}마디";
     pub(super) const PLACEMENT_BARS_MANY = "bars {first}–{last}", "{first}–{last}마디";
+    pub(super) const PLACEMENT_METERS =
+        "Time signatures differ: {source} from the source, {target} here. Beats are kept, so bar lines fall elsewhere.",
+        "박자가 다릅니다: 원본 {source}, 대상 {target}. 박은 그대로 유지해 마디선 위치가 달라집니다.";
+    pub(super) const PLACEMENT_ENDS_INSIDE =
+        "The result ends at {position}, between bar lines.",
+        "결과는 마디선 사이인 {position}에서 끝납니다.";
+    pub(super) const ALIGNED_BY_TIME = "Aligned by time", "경과 시간 기준";
     pub(super) const AUDIO_ENDS_EARLY =
         "Audio keeps its length: it ends at {position}, {seconds} s before the bars do.",
         "오디오는 원래 길이를 유지해 마디 끝보다 {seconds}초 이른 {position}에서 끝납니다.";
@@ -365,13 +372,12 @@ pub(super) fn placement(
     working: &Session,
     placement: &PassagePlacement,
 ) -> Vec<String> {
-    let bar = MIDI_PPQ * u64::from(TempoMap::BEATS_PER_BAR);
-    let line = |label: Message, time: &Range<Time>, tempo: &TempoMap| {
-        // Both ends come from whole bars, so a pulse lookup recovers them exactly.
-        let edge = |time| tempo.pulse_at(time).unwrap_or_default() / bar;
-        let (first, last) = (edge(time.start) + 1, edge(time.end));
+    let line = |label: Message, pulses: &Range<u64>, time: &Range<Time>, tempo: &TempoMap| {
+        let first = tempo.position(pulses.start).bar();
+        let last = tempo.position(pulses.end - 1).bar();
         let clock = messages::mixer::elapsed;
-        let (start, end, bpm) = (clock(time.start), clock(time.end), tempo.bpm());
+        let (start, end) = (clock(time.start), clock(time.end));
+        let bpm = bpm_range(tempo, pulses);
         let label = label.in_locale(locale);
         let bars = if first == last {
             sentence!(locale, PLACEMENT_BARS_ONE, first)
@@ -380,10 +386,97 @@ pub(super) fn placement(
         };
         format!("{label}: {bars} · {start}–{end} · {bpm} BPM")
     };
-    vec![
-        line(PLACEMENT_FROM, &placement.source, source.tempo()),
-        line(PLACEMENT_TO, &placement.target, working.tempo()),
-    ]
+    let (from, to) = (source.tempo(), working.tempo());
+    let mut lines = vec![
+        line(
+            PLACEMENT_FROM,
+            &placement.source_pulses,
+            &placement.source,
+            from,
+        ),
+        line(
+            PLACEMENT_TO,
+            &placement.target_pulses,
+            &placement.target,
+            to,
+        ),
+    ];
+    let (from, to_meters) = (
+        meters(from, &placement.source_pulses),
+        meters(to, &placement.target_pulses),
+    );
+    if from != to_meters {
+        let names = |meters: &[(u64, u8, u8)]| {
+            meters
+                .iter()
+                .map(|(_, numerator, denominator)| format!("{numerator}/{denominator}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        lines.push(sentence!(
+            locale,
+            PLACEMENT_METERS,
+            source = names(&from),
+            target = names(&to_meters),
+        ));
+    }
+    let end = to.position(placement.target_pulses.end);
+    if (end.beat(), end.offset()) != (1, 0) {
+        let position = position(placement.target.end, to);
+        lines.push(sentence!(locale, PLACEMENT_ENDS_INSIDE, position));
+    }
+    lines
+}
+
+/// The slowest and fastest tempo played within `pulses`.
+fn bpm_range(tempo: &TempoMap, pulses: &Range<u64>) -> String {
+    let edges = [pulses.start, pulses.end - 1].map(|pulse| tempo.bpm_at_pulse(pulse));
+    let inner = tempo
+        .points()
+        .windows(2)
+        .filter(|pair| pulses.start < pair[1].pulse() && pair[1].pulse() <= pulses.end)
+        .flat_map(|pair| {
+            let reached = match pair[0].transition() {
+                Transition::Hold => None,
+                Transition::Ramp { end, .. } => Some(end.unwrap_or(pair[1].rate())),
+                Transition::Section { end, .. } => Some(end),
+            };
+            let next = (pair[1].pulse() < pulses.end).then(|| pair[1].rate());
+            [reached, next]
+        })
+        .flatten()
+        .map(TempoRate::bpm);
+    let (low, high) = inner
+        .chain(edges)
+        .fold((f64::MAX, f64::MIN), |(low, high), bpm| {
+            (low.min(bpm), high.max(bpm))
+        });
+    let round = |bpm: f64| (bpm * 1000.).round() / 1000.;
+    let (low, high) = (round(low), round(high));
+    if low == high {
+        low.to_string()
+    } else {
+        format!("{low}–{high}")
+    }
+}
+
+/// The time signatures within `pulses`, at their offsets from its start.
+fn meters(tempo: &TempoMap, pulses: &Range<u64>) -> Vec<(u64, u8, u8)> {
+    let first = tempo.meter_at(pulses.start);
+    let mut meters = vec![(0, first.numerator(), first.denominator())];
+    for meter in tempo.meters() {
+        let Ok(start) = tempo.bar_start(meter.bar()) else {
+            continue;
+        };
+        let signature = (meter.numerator(), meter.denominator());
+        if pulses.start < start
+            && start < pulses.end
+            && meters.last().map(|last| (last.1, last.2)) != Some(signature)
+        {
+            meters.push((start - pulses.start, signature.0, signature.1));
+        }
+    }
+    meters
 }
 
 /// Where audio ends if that is not the end of the replaced bars.
@@ -548,8 +641,7 @@ pub(super) fn progress(locale: Locale, percent: u8) -> String {
 }
 
 pub(super) fn position(time: Time, tempo: &TempoMap) -> String {
-    let steps = (tempo.beat_at(time) * 4.).round() as usize;
-    messages::transport::bar_position(steps / 16 + 1, steps / 4 % 4 + 1, steps % 4 + 1)
+    messages::transport::loop_position(tempo, tempo.beat_at(time))
 }
 
 pub(super) fn range(locale: Locale, range: &Range<Time>, tempo: &TempoMap) -> String {

@@ -1,6 +1,9 @@
 use std::cell::Cell;
 
-use foil_project::session::Session;
+use foil_project::{
+    session::Session,
+    time::{MeterChange, TempoMap, TempoPoint, TempoRate, Transition},
+};
 use serde_json::{Value, json};
 
 use super::*;
@@ -225,10 +228,27 @@ fn configure_provider(provider: ProviderId) -> (ProviderRegistry, ConnectionProf
     (registry, profile)
 }
 
+fn point(pulse: u64, bpm: f64, transition: Transition) -> TempoPoint {
+    TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), transition)
+}
+
+fn map(points: Vec<TempoPoint>, meters: &[(u64, u8, u8)]) -> TempoMap {
+    let meters = meters
+        .iter()
+        .map(|&(bar, numerator, denominator)| {
+            MeterChange::new(bar, numerator, denominator).unwrap()
+        })
+        .collect();
+    TempoMap::new(points, meters).unwrap()
+}
+
 fn context() -> MusicScope {
+    let song = map(vec![point(0, 92., Transition::Hold)], &[(1, 4, 4)]);
     MusicScope {
-        tempo_bpm: 92,
+        tempo_bpm: 92.,
         cursor_pulse: 0,
+        meter: [4, 4],
+        timing: TimingSummary::new(&song, 0, 30_720),
         range: 0..30_720,
         targets: Targets::Tracks(vec![ToolId(12)]),
         clips: vec![ToolId(39)],
@@ -330,6 +350,97 @@ fn proposal() -> Turn {
             "notes":[{"channel":0,"pitch":60,"start_pulse":1920,"duration_pulses":960,"velocity":50}],"cc":[]}),
         )],
     }
+}
+
+#[test]
+fn tempo_map_summary_covers_only_the_range_and_reports_dropped_rows() {
+    let ramp = Transition::Ramp { bend: 0, end: None };
+    let song = map(
+        vec![
+            point(0, 120., Transition::Hold),
+            point(3840, 90., ramp),
+            point(7680, 60., Transition::Hold),
+            point(15_360, 200., Transition::Hold),
+        ],
+        &[(1, 4, 4), (3, 3, 4), (5, 6, 8), (20, 2, 4)],
+    );
+    // Both ends fall inside a segment, and the next changes start at the excluded end.
+    let summary = TimingSummary::new(&song, 4800, 7680);
+    assert_eq!(
+        serde_json::to_value(&summary).unwrap(),
+        json!({
+            "from_pulse": 4800,
+            "through_pulse": 7680,
+            "tempos": [{
+                "start_pulse": 3840, "end_pulse": 7680, "bpm": 90.0,
+                "transition": "ramp", "bend": 0, "end_bpm": 60.0,
+            }],
+            "meters": [{ "bar": 1, "start_pulse": 0, "numerator": 4, "denominator": 4 }],
+            "truncated": false,
+        })
+    );
+
+    let dense = map(
+        (0..200)
+            .map(|index| point(index * 960, 120., Transition::Hold))
+            .collect(),
+        &[(1, 4, 4)],
+    );
+    let summary = TimingSummary::new(&dense, 0, 200 * 960);
+    assert_eq!(summary.tempos.len(), 128);
+    assert!(summary.truncated);
+    assert!(!TimingSummary::new(&dense, 0, 128 * 960).truncated);
+}
+
+#[test]
+fn tempo_map_request_sends_the_cursor_meter_and_refuses_timing_beyond_the_range() {
+    let song = map(vec![point(0, 92.5, Transition::Hold)], &[(1, 6, 8)]);
+    let scope = MusicScope {
+        tempo_bpm: 92.5,
+        cursor_pulse: 123_457,
+        meter: [6, 8],
+        timing: TimingSummary::new(&song, 0, 30_720),
+        ..context()
+    };
+    let mut f = Fixture::local(PermissionMode::Ask);
+    let (registry, profile) = configure_provider(ProviderId::Ollama);
+    let connection = || {
+        let generation = registry.connection_generation(profile.id).unwrap();
+        Connection::new(&profile, generation, None).unwrap()
+    };
+    f.ui.begin(PermissionMode::Ask, "What is the meter?".into(), None)
+        .unwrap();
+    for invalid in [
+        MusicScope {
+            timing: TimingSummary::new(&song, 0, 30_721),
+            ..scope.clone()
+        },
+        MusicScope {
+            tempo_bpm: f64::NAN,
+            ..scope.clone()
+        },
+        MusicScope {
+            meter: [4, 3],
+            ..scope.clone()
+        },
+    ] {
+        assert!(matches!(
+            f.ui.set_scope(f.current, invalid, connection(), Limits::default()),
+            Err(Error::InvalidScope)
+        ));
+    }
+    let id =
+        f.ui.set_scope(f.current, scope, connection(), Limits::default())
+            .unwrap()
+            .id();
+    f.approval.request_id = id;
+    let call = f.send();
+    let sent = payload(&call.request);
+    let value: Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(value["meter"], json!([6, 8]));
+    assert_eq!(value["music"]["tempo_bpm"], json!(92.5));
+    assert_eq!(value["music"]["timing"]["meters"][0]["numerator"], 6);
+    assert!(!sent.contains("123457"));
 }
 
 #[test]

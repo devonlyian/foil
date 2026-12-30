@@ -86,9 +86,11 @@ pub(crate) fn media_clip(locale: Locale, file_and_track: &str, clip: &str, start
 pub(crate) fn probe_error(locale: Locale, path: &Path, error: &dyn std::fmt::Display) -> String {
     sentence!(locale, PROBE_FAILED, file = file_name(path), error)
 }
-pub(crate) fn project_position(beat: f64) -> String {
-    let step = (beat * 4.).round() as u64;
-    format!("{}.{}.{}", step / 16 + 1, step / 4 % 4 + 1, step % 4 + 1)
+pub(crate) fn project_position(tempo: &TempoMap, beat: f64) -> String {
+    let pulse = super::transport::step_pulse(tempo, beat);
+    let position = tempo.position(pulse);
+    let subdivision = u64::from(position.offset()) * 4 / tempo.meter_at(pulse).beat_pulses() + 1;
+    format!("{}.{}.{subdivision}", position.bar(), position.beat())
 }
 pub(crate) fn drop_preview(
     locale: Locale,
@@ -97,7 +99,7 @@ pub(crate) fn drop_preview(
     count: usize,
     target: &str,
 ) -> String {
-    let position = project_position(beat);
+    let position = project_position(tempo, beat);
     let mut text = if count == 1 {
         sentence!(locale, DROP_ONE, count, target, position)
     } else {
@@ -111,6 +113,7 @@ pub(crate) fn drop_preview(
 }
 pub(crate) fn placement(
     locale: Locale,
+    tempo: &TempoMap,
     target: &str,
     at: f64,
     added: usize,
@@ -120,7 +123,7 @@ pub(crate) fn placement(
         locale,
         PLACEMENT,
         target,
-        position = project_position(at),
+        position = project_position(tempo, at),
         added,
         total
     )

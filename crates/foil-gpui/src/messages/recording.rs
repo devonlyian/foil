@@ -56,8 +56,8 @@ catalog! { "recording":
         "입력 장치를 선택한 뒤 트랙별 입력 경로를 지정하세요.";
     pub(crate) const REFRESH = "Refresh inputs", "입력 목록 새로 고침";
     pub(crate) const INVALID_POSITION =
-        "Enter a bar, beat and sixteenth as bar.beat.sixteenth (for example, 1.1.1).",
-        "녹음 범위를 확인하세요.";
+        "Enter a position as bar.beat.subdivision, with subdivision 1–4 (for example, 1.1.1).",
+        "위치를 마디.박.세분(1~4) 형식으로 입력하세요(예: 1.1.1).";
     pub(crate) const NO_ROUTE = "None", "없음";
     pub(crate) const DONE = "Done", "완료";
     pub(crate) const INPUT_DEVICE = "Input device", "입력 장치";

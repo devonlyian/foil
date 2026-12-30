@@ -733,6 +733,7 @@ impl FoilApp {
         });
         let summary = m::placement(
             crate::messages::Locale::get(cx),
+            self.session.tempo(),
             target,
             request.target.beat,
             added,

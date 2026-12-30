@@ -1,4 +1,5 @@
 use super::*;
+use foil_project::time::TempoMap;
 
 const POINT_HIT_RADIUS: f32 = 6.;
 const VALUE_INSET: f32 = 6.;
@@ -15,10 +16,21 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn plot(self, param: Param, parameter: Option<&PluginParameter>) -> Option<Plot<'_>> {
+    /// A drag keeps the axis it started with, so switching the ruler scale alone is no change.
+    fn unchanged(self, mut current: Self) -> bool {
+        current.viewport.scale = self.viewport.scale;
+        self == current
+    }
+
+    fn plot<'a>(
+        self,
+        map: &TempoMap,
+        param: Param,
+        parameter: Option<&'a PluginParameter>,
+    ) -> Option<Plot<'a>> {
         Plot::new(
             self.bounds,
-            self.viewport.axis(1.),
+            &self.viewport.axis(1., map),
             param,
             parameter,
             self.rem,
@@ -55,7 +67,7 @@ impl PointDrag {
         self.identity == (app.session.origin(), app.session.revision())
             && app.time.automation.location == Some(self.location)
             && app.time.automation.reaches(&app.session, self.location)
-            && self.geometry == app.point_geometry(window)
+            && self.geometry.unchanged(app.point_geometry(window))
             && self.focus.is_focused(window)
             && window.is_window_active()
             && app
@@ -78,10 +90,12 @@ impl PointDrag {
             }
             let param = self.location.param;
             let parameter = session.envelope(param).and_then(Envelope::parameter);
-            let plot = self.geometry.plot(param, parameter.map(Arc::as_ref))?;
+            let plot = self
+                .geometry
+                .plot(session.tempo(), param, parameter.map(Arc::as_ref))?;
             let center = plot.point_at(original);
             let pulse = if horizontal {
-                snapped_pulse(session, self.geometry.viewport, plot, center.x + dx, alt)?
+                snapped_pulse(session, self.geometry.viewport, &plot, center.x + dx, alt)?
             } else {
                 original.pulse()
             };
@@ -125,7 +139,7 @@ impl PointDrag {
 impl FoilApp {
     fn automation_plot(&self, geometry: Geometry, param: Param) -> Option<Plot<'_>> {
         let parameter = self.time.automation.parameter(&self.session, param);
-        geometry.plot(param, parameter.map(Arc::as_ref))
+        geometry.plot(self.session.tempo(), param, parameter.map(Arc::as_ref))
     }
 
     fn point_geometry(&self, window: &Window) -> Geometry {
@@ -240,7 +254,7 @@ impl FoilApp {
                     return;
                 };
                 let Some(point) =
-                    insert_candidate(&self.session, drag.geometry, plot, drag.press, drag.alt)
+                    insert_candidate(&self.session, drag.geometry, &plot, drag.press, drag.alt)
                 else {
                     self.error = Some(m::INVALID_AUTOMATION.into());
                     return;
@@ -287,14 +301,15 @@ impl FoilApp {
         insert_candidate(
             &self.session,
             geometry,
-            plot,
+            &plot,
             position,
             window.modifiers().alt,
         )
         .map(|candidate| (None, candidate))
     }
 
-    pub(super) fn automation_canvas(&self, axis: TimeAxis, cx: &App) -> AnyElement {
+    pub(super) fn automation_canvas(&self, axis: &TimeAxis, cx: &App) -> AnyElement {
+        let axis = axis.clone();
         let Some(location) = self.time.automation.location else {
             return Empty.into_any_element();
         };
@@ -321,7 +336,7 @@ impl FoilApp {
             move |bounds, _, _| measured.set(bounds),
             move |bounds, _, window, _| {
                 let parameter = parameter.as_deref();
-                let Some(plot) = Plot::new(bounds, axis, param, parameter, window.rem_size())
+                let Some(plot) = Plot::new(bounds, &axis, param, parameter, window.rem_size())
                 else {
                     return;
                 };
@@ -370,12 +385,16 @@ impl FoilApp {
 fn snapped_pulse(
     session: &Session,
     viewport: Viewport,
-    plot: Plot<'_>,
+    plot: &Plot<'_>,
     x: Pixels,
     alt: bool,
 ) -> Option<u64> {
-    let beat = viewport.snap_beat(plot.axis.beat_at((x - plot.bounds.left()).into()), alt);
     let tempo = session.tempo();
+    let beat = viewport.snap_beat(
+        plot.axis.beat_at((x - plot.bounds.left()).into()),
+        alt,
+        tempo,
+    );
     tempo
         .time_at(beat)
         .and_then(|time| tempo.pulse_at(time))
@@ -385,7 +404,7 @@ fn snapped_pulse(
 fn insert_candidate(
     session: &Session,
     geometry: Geometry,
-    plot: Plot<'_>,
+    plot: &Plot<'_>,
     position: Point<Pixels>,
     alt: bool,
 ) -> Option<AutomationPoint> {
@@ -421,7 +440,6 @@ impl Curve<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Plot<'a> {
     bounds: Bounds<Pixels>,
     axis: TimeAxis,
@@ -435,7 +453,7 @@ struct Plot<'a> {
 impl<'a> Plot<'a> {
     fn new(
         bounds: Bounds<Pixels>,
-        axis: TimeAxis,
+        axis: &TimeAxis,
         param: Param,
         parameter: Option<&'a PluginParameter>,
         rem: Pixels,
@@ -454,16 +472,16 @@ impl<'a> Plot<'a> {
         })
     }
 
-    fn unit(self, value: f32) -> Pixels {
+    fn unit(&self, value: f32) -> Pixels {
         unit(value).to_pixels(self.rem)
     }
 
-    fn y(self, value: f32) -> Pixels {
+    fn y(&self, value: f32) -> Pixels {
         let (min, max) = self.param.bounds();
         self.bounds.top() + self.inset + self.height * ((max - value) / (max - min))
     }
 
-    fn value_at(self, y: Pixels) -> f32 {
+    fn value_at(&self, y: Pixels) -> f32 {
         let (min, max) = self.param.bounds();
         let fraction = ((y - self.bounds.top() - self.inset) / self.height).clamp(0., 1.);
         let value = max - fraction * (max - min);
@@ -478,22 +496,22 @@ impl<'a> Plot<'a> {
         (value * scale).round() / scale
     }
 
-    fn x(self, pulse: u64) -> f32 {
+    fn x(&self, pulse: u64) -> f32 {
         self.axis.x(pulse as f64 / MIDI_PPQ as f64)
     }
 
-    fn pulse_at(self, x: f32) -> f64 {
+    fn pulse_at(&self, x: f32) -> f64 {
         self.axis.beat_at(x) * MIDI_PPQ as f64
     }
 
-    fn point_at(self, sample: AutomationPoint) -> Point<Pixels> {
+    fn point_at(&self, sample: AutomationPoint) -> Point<Pixels> {
         point(
             self.bounds.left() + px(self.x(sample.pulse())),
             self.y(sample.value()),
         )
     }
 
-    fn hit(self, points: &[AutomationPoint], position: Point<Pixels>) -> Option<AutomationPoint> {
+    fn hit(&self, points: &[AutomationPoint], position: Point<Pixels>) -> Option<AutomationPoint> {
         let radius = self.unit(POINT_HIT_RADIUS);
         let r = f32::from(radius);
         let x = f32::from(position.x - self.bounds.left());
@@ -517,7 +535,7 @@ impl<'a> Plot<'a> {
     }
 
     fn paint_curve(
-        self,
+        &self,
         curve: Curve<'_>,
         read: bool,
         selected: Option<u64>,
@@ -533,6 +551,8 @@ impl<'a> Plot<'a> {
         }
         let at = |x, value| point(self.bounds.left() + px(x), self.y(value));
         let stepped = self.parameter.is_some_and(PluginParameter::stepped);
+        // On a time-linear axis a tempo change bends even a straight segment.
+        let warped = self.axis.scale() == AxisScale::Time && !self.axis.map().is_constant();
         let mut left = curve.at(first.saturating_sub(1));
         let start = if first > 0 && first < curve.points.len() && !stepped {
             left.interpolate(curve.at(first), self.pulse_at(0.))
@@ -551,7 +571,7 @@ impl<'a> Plot<'a> {
             let end_x = projected.min(width);
             if stepped {
                 path.line_to(at(end_x, last_value));
-            } else if left.interpolation() == Interpolation::Smooth {
+            } else if warped || left.interpolation() == Interpolation::Smooth {
                 // Clip before sampling so very long offscreen segments cost no more than the viewport.
                 let steps = (end_x - last_x).ceil() as usize;
                 for step in 1..steps {
@@ -597,7 +617,7 @@ impl<'a> Plot<'a> {
     }
 
     fn paint_dot(
-        self,
+        &self,
         sample: AutomationPoint,
         ring: bool,
         ink: Hsla,

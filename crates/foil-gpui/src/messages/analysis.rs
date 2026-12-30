@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use foil_project::time::TempoMap;
+
 use super::{Locale, catalog, sentence, transport::loop_position};
 
 catalog! { "analysis":
@@ -70,9 +72,14 @@ pub(crate) fn masked_by(locale: Locale, name: &str) -> String {
     sentence!(locale, MASKED_BY, name)
 }
 
-pub(crate) fn masked_passage(locale: Locale, name: &str, beats: &Range<f64>) -> String {
-    let start = loop_position(beats.start);
-    let end = loop_position(beats.end);
+pub(crate) fn masked_passage(
+    locale: Locale,
+    tempo: &TempoMap,
+    name: &str,
+    beats: &Range<f64>,
+) -> String {
+    let start = loop_position(tempo, beats.start);
+    let end = loop_position(tempo, beats.end);
     sentence!(locale, MASKED_PASSAGE, name, start, end)
 }
 

@@ -19,7 +19,10 @@ use foil_dsp::{
     },
     wav::{WavError, WavReader},
 };
-use foil_project::session::{Clip, Material, MediaId, MediaSource, Session, SourceInfo};
+use foil_project::{
+    session::{Clip, Material, MediaId, MediaSource, Session, SourceInfo},
+    time::{MIDI_PPQ, TICKS_PER_SECOND, TempoMap, Time, Transition},
+};
 use gpui_kit::{
     component::{Disableable, button::Button},
     prelude::*,
@@ -30,6 +33,7 @@ use crate::{
     arrange::{FoilApp, button, row},
     messages::{Message, Notice, import as m, notice, project},
     theme::palette,
+    timeline::{AxisScale, TimeAxis},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -388,12 +392,67 @@ pub(crate) struct WaveSpan {
     frames: Range<u64>,
     clip_frames: Range<u64>,
     level: u8,
+    warp: Option<Warp>,
+}
+
+/// Columns of a beat-linear surface over a changing tempo are not evenly spaced
+/// in the source, so each column edge is located through song time.
+#[derive(Clone)]
+struct Warp {
+    map: TempoMap,
+    beats: Range<f64>,
+    time: Range<Time>,
+    source: Range<f64>,
+}
+
+impl Warp {
+    fn frame(&self, fraction: f64) -> f64 {
+        let beat = self.beats.start + (self.beats.end - self.beats.start) * fraction;
+        let time = self.map.time_at(beat).unwrap_or(self.time.start);
+        source_frame(&self.source, &self.time, time)
+    }
+}
+
+/// The source plays linearly across the song time of its clip.
+fn source_frame(source: &Range<f64>, time: &Range<Time>, at: Time) -> f64 {
+    // Multiply first: whole frames stay exact.
+    source.start
+        + (at.ticks() as f64 - time.start.ticks() as f64) * (source.end - source.start)
+            / (time.end.ticks() - time.start.ticks()) as f64
+}
+
+/// The fastest tempo shown, which packs the fewest source frames into a pixel.
+fn fastest_bpm(map: &TempoMap, beats: &Range<f64>) -> f64 {
+    let pulse = |beat: f64| (beat * MIDI_PPQ as f64).round() as u64;
+    let (start, end) = (pulse(beats.start), pulse(beats.end));
+    let points = map.points();
+    let first = points.partition_point(|point| point.pulse() <= start);
+    // Every transition is monotonic, so only its ends can be the maximum.
+    points
+        .windows(2)
+        .skip(first.saturating_sub(1))
+        .take_while(|pair| pair[1].pulse() < end)
+        .map(|pair| {
+            let arriving = match pair[0].transition() {
+                Transition::Ramp { end: Some(end), .. } | Transition::Section { end, .. } => {
+                    end.bpm()
+                }
+                Transition::Hold | Transition::Ramp { end: None, .. } => 0.,
+            };
+            arriving.max(pair[1].rate().bpm())
+        })
+        .fold(
+            map.bpm_at_pulse(start)
+                .max(map.bpm_at_pulse(end.saturating_sub(1).max(start))),
+            f64::max,
+        )
 }
 
 impl WaveSpan {
+    /// `axis` supplies the tempo map and scale; `visible` is the drawn beat range.
     pub(crate) fn new(
         clip: &Clip,
-        beats: &Range<f64>,
+        axis: &TimeAxis,
         visible: Range<f64>,
         device_width: f64,
     ) -> Option<Self> {
@@ -404,35 +463,61 @@ impl WaveSpan {
             *media,
             clip.source_frame_bounds()?,
             clip.source_frames()?,
-            beats,
+            clip.time_range()?,
+            axis,
             visible,
             device_width,
         )
     }
 
+    /// `source` plays over the song time `time`.
     pub(crate) fn from_frames(
         media: MediaId,
         source: Range<f64>,
         clip_frames: Range<u64>,
-        beats: &Range<f64>,
+        time: Range<Time>,
+        axis: &TimeAxis,
         visible: Range<f64>,
         device_width: f64,
     ) -> Option<Self> {
+        let map = axis.map();
+        let beats = map.beat_at(time.start)..map.beat_at(time.end);
         let visible = visible.start.max(beats.start)..visible.end.min(beats.end);
         if visible.is_empty() || device_width <= 0. {
             return None;
         }
-        let frames_per_beat = (source.end - source.start) / (beats.end - beats.start);
-        let start = source.start + (visible.start - beats.start) * frames_per_beat;
-        let end = source.end - (beats.end - visible.end) * frames_per_beat;
+        // Clip edges are exact; only an interior cut goes through the tempo map.
+        let first = if visible.start == beats.start {
+            time.start
+        } else {
+            map.time_at(visible.start).ok()?
+        };
+        let last = if visible.end == beats.end {
+            time.end
+        } else {
+            map.time_at(visible.end).ok()?
+        };
+        let start = source_frame(&source, &time, first);
+        let end = source_frame(&source, &time, last);
         let frames =
             (start.floor() as u64).max(clip_frames.start)..(end.ceil() as u64).min(clip_frames.end);
         if frames.is_empty() {
             return None;
         }
+        let warp = (axis.scale() == AxisScale::Beats && !map.is_constant()).then(|| Warp {
+            map: map.clone(),
+            beats: visible.clone(),
+            time: time.clone(),
+            source: source.clone(),
+        });
+        let finest = warp.as_ref().map_or(end - start, |warp| {
+            let ticks = (time.end.ticks() - time.start.ticks()) as f64;
+            let frames_per_second = (source.end - source.start) * TICKS_PER_SECOND as f64 / ticks;
+            (visible.end - visible.start) * frames_per_second * 60. / fastest_bpm(map, &warp.beats)
+        });
         // A subpixel clip still occupies one waveform column. This also keeps
         // the requested bucket within the levels built for the source.
-        let level = level_for_frames_per_pixel((end - start) / device_width.max(1.));
+        let level = level_for_frames_per_pixel(finest / device_width.max(1.));
         Some(Self {
             media,
             start,
@@ -440,7 +525,19 @@ impl WaveSpan {
             frames,
             clip_frames,
             level,
+            warp,
         })
+    }
+
+    /// The source frames under one of `columns` equal-width columns of the surface.
+    pub(crate) fn column_frames(&self, column: usize, columns: usize) -> Range<u64> {
+        let edge = |column: usize| match &self.warp {
+            Some(warp) => warp.frame(column as f64 / columns as f64),
+            None => self.start + column as f64 * ((self.end - self.start) / columns as f64),
+        };
+        let first = edge(column).floor() as u64;
+        let end = edge(column + 1).ceil() as u64;
+        first.max(self.frames.start)..end.min(self.frames.end)
     }
 
     // Only a real edit boundary invalidates a bucket. Scrolling and pixel
@@ -496,10 +593,7 @@ impl WaveSpan {
     }
 
     pub(crate) fn peak(&self, column: usize, columns: usize, waves: &Waveforms) -> Option<Peak> {
-        let advance = (self.end - self.start) / columns as f64;
-        let first = (self.start + column as f64 * advance).floor() as u64;
-        let end = (self.start + (column + 1) as f64 * advance).ceil() as u64;
-        let frames = first.max(self.frames.start)..end.min(self.frames.end);
+        let frames = self.column_frames(column, columns);
         if frames.is_empty() {
             return None;
         }

@@ -371,7 +371,11 @@ impl FoilApp {
                 PointChange::Move { later } => {
                     let view = self.time.viewport;
                     let next = if view.snap_enabled {
-                        view.arrange_grid().next_pulse(i128::from(pulse), later)
+                        view.arrange_grid().next_pulse(
+                            i128::from(pulse),
+                            later,
+                            self.session.tempo(),
+                        )
                     } else {
                         i128::from(pulse) + if later { 1 } else { -1 }
                     };

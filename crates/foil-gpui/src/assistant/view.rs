@@ -7,7 +7,7 @@ use foil_ai::{
 use foil_project::{
     review::proposal::{GroupStatus, last_onset_notes},
     session::ChannelId,
-    time::MIDI_PPQ,
+    time::Time,
 };
 use gpui_kit::{
     base::TestSupportExt,
@@ -26,7 +26,7 @@ use gpui_kit::{
 use super::{
     COMPOSE_CONTEXT, Publishing, SubmitPrompt, continuation,
     review::PendingReview,
-    scope::{Target, empty_project, target_allowed},
+    scope::{Target, music_at, replaceable_tempo, target_allowed},
 };
 use crate::{
     arrange::{FoilApp, button, column, row, text_input},
@@ -452,6 +452,9 @@ impl FoilApp {
             );
         }
         if let Ok(resolved) = scope.resolve(&self.session, self.loop_region(), state.mode, cx) {
+            let map = self.session.tempo();
+            let cursor = map.time_at(self.transport.beat).unwrap_or(Time::ZERO);
+            let (_, bpm, meter) = music_at(map, cursor);
             controls = controls.child(status(
                 "assistant-scope",
                 m::scope(
@@ -459,13 +462,14 @@ impl FoilApp {
                     &target,
                     resolved.pulses.start,
                     resolved.pulses.end,
-                    resolved.tempo.unwrap_or(self.session.tempo().bpm()),
+                    meter,
+                    resolved.tempo.map_or(bpm, f64::from),
                 ),
                 p,
             ));
         }
         if new {
-            if empty_project(&self.session) {
+            if replaceable_tempo(&self.session).is_some() {
                 controls = controls.child(field("assistant-tempo", m::TEMPO, &scope.tempo, p, cx));
             }
             controls = controls.child(field("assistant-key", m::KEY, &scope.key, p, cx));
@@ -629,10 +633,18 @@ impl FoilApp {
                     &target,
                     scope.range.start,
                     scope.range.end,
-                    request.tempo.unwrap_or(scope.tempo_bpm),
+                    scope.meter,
+                    request.tempo.map_or(scope.tempo_bpm, f64::from),
                 ),
                 p,
             ))
+            .when(scope.timing.truncated, |panel| {
+                panel.child(status(
+                    "assistant-timing-truncated",
+                    m::TIMING_TRUNCATED.text(cx),
+                    p,
+                ))
+            })
             .when_some(request.requested_key.clone(), |panel, key| {
                 panel.child(caption(m::key(locale, &key), p))
             })
@@ -708,7 +720,7 @@ impl FoilApp {
         let locale = Locale::get(cx);
         let request = review.proposal().scope().request();
         let pulses = request.pulses();
-        let bars = |pulse: u64| pulse / (4 * MIDI_PPQ) + 1;
+        let bars = |pulse: u64| self.session.tempo().position(pulse).bar();
         let mut results = column()
             .gap_1()
             .when_some(review.client(), |results, client| {
@@ -812,11 +824,13 @@ impl FoilApp {
             else {
                 continue;
             };
+            // Removed values are read with the tempo map of the song the proposal started from.
             let value = |change: &foil_project::review::music::MusicChange| {
-                change
-                    .after()
-                    .or_else(|| change.before())
-                    .map(|side| mark_label(change, side, self.session.tempo(), cx))
+                let (side, tempo) = match change.after() {
+                    Some(side) => (side, self.session.tempo()),
+                    None => (change.before()?, review.proposal().base().tempo()),
+                };
+                Some(mark_label(change, side, tempo, cx))
             };
             let current = current
                 .iter()

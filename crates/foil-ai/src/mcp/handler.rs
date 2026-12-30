@@ -45,11 +45,12 @@ const INVALID_PROPOSAL: &str = "invalid arguments for propose_edits: expected ba
 
 const INSTRUCTIONS: &str = "Read the song open in Foil and propose MIDI edits to it. Call \
 session_summary first: it lists tracks, clips, their IDs and the revision. Pulses are integers \
-measured from the start of the song (960 per quarter note, 3840 per 4/4 bar) and ends are \
-exclusive. Track, clip and event IDs are decimal strings. Channels are 0-15; pitch, controller \
-and CC value are 0-127; velocity is 1-127. propose_edits changes nothing by itself: the user \
-reviews the proposal in Foil and applies or dismisses it, which session_summary reports under \
-review.";
+measured from the start of the song (960 per quarter note; the length of a bar follows the time \
+signature in effect, listed in timing.meters) and ends are exclusive. If timing.truncated is true, \
+later tempo or time signature changes are missing. Track, clip and event IDs are decimal strings. \
+Channels are 0-15; pitch, controller and CC value are 0-127; velocity is 1-127. propose_edits \
+changes nothing by itself: the user reviews the proposal in Foil and applies or dismisses it, \
+which session_summary reports under review.";
 
 pub(super) fn service(calls: mpsc::Sender<McpCall>, stop: CancellationToken) -> Service {
     let config = StreamableHttpServerConfig::default()

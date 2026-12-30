@@ -29,26 +29,35 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn axis(self) -> TimeAxis {
-        self.viewport.axis(1.).for_bounds(self.ruler)
+    /// A drag keeps the axis it started with, so switching the ruler scale alone is no change.
+    fn unchanged(self, mut current: Self) -> bool {
+        current.viewport.scale = self.viewport.scale;
+        self == current
     }
 
-    fn hit(self, position: Point<Pixels>, rows: usize) -> Option<(usize, f64)> {
+    fn axis(self, map: &TempoMap) -> TimeAxis {
+        self.viewport.axis(self.ruler.size.width.into(), map)
+    }
+
+    fn hit(self, position: Point<Pixels>, rows: usize, map: &TempoMap) -> Option<(usize, f64)> {
         if !self.lanes.contains(&position)
             || position.x < self.ruler.left()
             || position.x >= self.right
         {
             return None;
         }
-        Some((self.row_at(position.y, rows)?, self.beat_at(position.x)))
+        Some((
+            self.row_at(position.y, rows)?,
+            self.beat_at(position.x, map),
+        ))
     }
 
     fn row_at(self, y: Pixels, rows: usize) -> Option<usize> {
         self.metrics.hit(y - self.lanes.top() - self.scroll, rows)
     }
 
-    fn beat_at(self, x: Pixels) -> f64 {
-        self.axis().beat_at((x - self.ruler.left()).into())
+    fn beat_at(self, x: Pixels, map: &TempoMap) -> f64 {
+        self.axis(map).beat_at((x - self.ruler.left()).into())
     }
 
     fn sweep_clips(
@@ -71,9 +80,9 @@ impl Geometry {
             return;
         };
         let last = self.metrics.owner(bottom - y0, rows).unwrap_or(rows - 1);
-        let axis = self.axis();
-        let origin = self.ruler.left();
         let tempo = app.session.tempo();
+        let axis = self.axis(tempo);
+        let origin = self.ruler.left();
         for (index, track) in app.time.order[first..=last].iter().enumerate() {
             let y = y0 + self.metrics.top(first + index);
             if y + self.metrics.lane <= top || y > bottom {
@@ -84,7 +93,7 @@ impl Geometry {
                 (y + self.metrics.lane).min(self.lanes.bottom()),
             );
             if let Some(track) = app.time.tracks.get(track) {
-                for clip in app.visible_clips(track, axis) {
+                for clip in app.visible_clips(track, &axis) {
                     let beats = clip.beat_range(tempo);
                     let x0 = (origin + px(axis.x(beats.start))).max(origin);
                     let x1 = (origin + px(axis.x(beats.end))).min(self.right);
@@ -106,16 +115,16 @@ impl Geometry {
 
     fn edge_at(self, time: &Range<Time>, tempo: &TempoMap, x: Pixels) -> Option<Edge> {
         let bounds = tempo.beat_at(time.start)..tempo.beat_at(time.end);
-        let axis = self.axis();
+        let axis = self.axis(tempo);
         let local = f32::from(x - self.ruler.left());
         let zone = edge_zone(
-            axis,
+            &axis,
             &bounds,
             f32::from(unit(EDGE_LIMIT).to_pixels(self.rem)),
         );
         let from = axis.x(bounds.start);
         let to = axis.x(bounds.end);
-        if bounds.start >= axis.first && (from..from + zone).contains(&local) {
+        if bounds.start >= axis.first() && (from..from + zone).contains(&local) {
             Some(Edge::Start)
         } else if bounds.end <= axis.last() && (to - zone..=to).contains(&local) {
             Some(Edge::End)
@@ -249,7 +258,7 @@ impl Gesture {
     fn still_current(&self, app: &FoilApp, window: &Window, cx: &App) -> bool {
         self.origin == app.session.origin()
             && self.revision == app.session.revision()
-            && self.geometry == app.clip_geometry(window)
+            && self.geometry.unchanged(app.clip_geometry(window))
             && self.focus == window.focused(cx)
             && app.clip_pointer_allowed(window, cx)
             && app
@@ -269,7 +278,7 @@ impl Gesture {
         let tempo = app.session.tempo();
         let time = |beat: f64, bypass| {
             tempo
-                .time_at(self.geometry.viewport.snap_beat(beat, bypass))
+                .time_at(self.geometry.viewport.snap_beat(beat, bypass, tempo))
                 .map_err(|_| EditError::ClipBounds)
         };
         let offset = |at: Time, range_edge| {
@@ -323,15 +332,23 @@ impl Gesture {
             Kind::Split(_) => Ok(Target::At(time(beat, shift)?)),
             Kind::Paint if row == self.row => {
                 let view = self.geometry.viewport;
-                let pulse = |beat| (view.snap_beat(beat, false) * MIDI_PPQ as f64).round() as u64;
+                let pulse =
+                    |beat| (view.snap_beat(beat, false, tempo) * MIDI_PPQ as f64).round() as u64;
                 let anchor = pulse(self.beat);
                 let end = if horizontal { pulse(beat) } else { anchor };
                 Ok(Target::Paint {
                     start: anchor.min(end),
                     end: if end == anchor {
-                        anchor
-                            .checked_add(view.arrange_grid().pulses())
-                            .ok_or(EditError::ClipBounds)?
+                        // A snapped cell ends early where the bar does.
+                        let grid = view.arrange_grid();
+                        if view.snap_enabled {
+                            u64::try_from(grid.next_pulse(i128::from(anchor), true, tempo))
+                                .map_err(|_| EditError::ClipBounds)?
+                        } else {
+                            anchor
+                                .checked_add(grid.pulses())
+                                .ok_or(EditError::ClipBounds)?
+                        }
                     } else {
                         anchor.max(end)
                     },
@@ -377,7 +394,9 @@ impl Gesture {
             self.retain_displayed(previous);
             return changed;
         }
-        let hit = self.geometry.hit(position, app.time.tracks().len());
+        let hit = self
+            .geometry
+            .hit(position, app.time.tracks().len(), app.session.tempo());
         let target = hit.map_or(Err(EditError::TrackBounds), |(row, beat)| {
             self.target(app, row, beat, horizontal, shift)
         });
@@ -527,9 +546,11 @@ impl FoilApp {
         position: Point<Pixels>,
         window: &Window,
     ) -> Option<(ChannelId, f64)> {
-        let (ix, beat) = self
-            .clip_geometry(window)
-            .hit(position, self.time.order.len())?;
+        let (ix, beat) = self.clip_geometry(window).hit(
+            position,
+            self.time.order.len(),
+            self.session.tempo(),
+        )?;
         Some((self.time.order[ix], beat))
     }
 
@@ -542,7 +563,11 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         let geometry = self.clip_geometry(window);
-        let Some((row, beat)) = geometry.hit(event.position, self.time.tracks().len()) else {
+        let Some((row, beat)) = geometry.hit(
+            event.position,
+            self.time.tracks().len(),
+            self.session.tempo(),
+        ) else {
             return;
         };
         if self.refuse_during_recording(cx)
@@ -801,9 +826,11 @@ impl FoilApp {
         if !gesture.still_current(self, window, cx) {
             return;
         }
-        let hit = gesture
-            .geometry
-            .hit(event.position, self.time.tracks().len());
+        let hit = gesture.geometry.hit(
+            event.position,
+            self.time.tracks().len(),
+            self.session.tempo(),
+        );
         if hit.is_none() && !matches!(gesture.kind, Kind::Paint | Kind::Erase { .. }) {
             return;
         }
@@ -962,7 +989,7 @@ impl FoilApp {
             .time
             .gesture
             .as_ref()
-            .is_some_and(|g| g.geometry != self.clip_geometry(window))
+            .is_some_and(|g| !g.geometry.unchanged(self.clip_geometry(window)))
             || self.point_drag_changed(window, cx)
         {
             self.cancel_clip_gesture(cx);
@@ -996,10 +1023,11 @@ impl FoilApp {
     }
 
     fn clip_in_view(&self, clip: &Clip, window: &Window) -> bool {
-        let beats = clip.beat_range(self.session.tempo());
+        let tempo = self.session.tempo();
+        let beats = clip.beat_range(tempo);
         self.time
             .viewport
-            .axis(1.)
+            .axis(1., tempo)
             .intersects(beats.start, beats.end)
             && self.timeline_tracks_visible(clip.channel(), clip.channel(), window)
     }
@@ -1082,14 +1110,14 @@ impl FoilApp {
     }
 }
 
-fn edge_zone(axis: TimeAxis, beats: &Range<f64>, limit: f32) -> f32 {
-    let width = axis.x(beats.end.min(axis.last())) - axis.x(beats.start.max(axis.first));
+fn edge_zone(axis: &TimeAxis, beats: &Range<f64>, limit: f32) -> f32 {
+    let width = axis.x(beats.end.min(axis.last())) - axis.x(beats.start.max(axis.first()));
     (width / 4.).clamp(0., limit)
 }
 
-pub(super) fn clip_trim_insets(beats: &Range<f64>, axis: TimeAxis) -> [f32; 2] {
+pub(super) fn clip_trim_insets(beats: &Range<f64>, axis: &TimeAxis) -> [f32; 2] {
     let zone = edge_zone(axis, beats, EDGE_LIMIT);
-    [beats.start >= axis.first, beats.end <= axis.last()]
+    [beats.start >= axis.first(), beats.end <= axis.last()]
         .map(|visible| if visible { zone } else { 0. })
 }
 
@@ -1097,7 +1125,7 @@ impl FoilApp {
     pub(super) fn clip_trim_handles(
         &self,
         time: &Range<f64>,
-        axis: TimeAxis,
+        axis: &TimeAxis,
         selected: bool,
         p: Palette,
     ) -> impl Iterator<Item = Div> + use<> {
@@ -1135,7 +1163,7 @@ impl FoilApp {
     pub(super) fn clip_lane_highlights(
         &self,
         id: ChannelId,
-        axis: TimeAxis,
+        axis: &TimeAxis,
         p: Palette,
     ) -> Vec<Div> {
         let mut layers = Vec::new();
@@ -1168,7 +1196,7 @@ impl FoilApp {
                 band = band.bg(p.selected.opacity(0.40));
                 for edge in [Edge::Start, Edge::End] {
                     let visible = if edge == Edge::Start {
-                        beats.start >= axis.first
+                        beats.start >= axis.first()
                     } else {
                         beats.end <= axis.last()
                     };
@@ -1332,9 +1360,10 @@ fn clip_preview_banner(
         .when(invalid, |d| d.cursor(CursorStyle::OperationNotAllowed))
 }
 
-fn highlight(axis: TimeAxis, beats: &Range<f64>) -> Option<Div> {
+fn highlight(axis: &TimeAxis, beats: &Range<f64>) -> Option<Div> {
     (beats.start < beats.end && axis.intersects(beats.start, beats.end)).then(|| {
-        let (left, width) = axis.interval(beats.start.max(axis.first), beats.end.min(axis.last()));
+        let (left, width) =
+            axis.interval(beats.start.max(axis.first()), beats.end.min(axis.last()));
         div().absolute().left(left).w(width).top_1().bottom_1()
     })
 }

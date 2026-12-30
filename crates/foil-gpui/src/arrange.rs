@@ -44,7 +44,7 @@ use foil_project::{
         BRANCH, ChangeId, ChannelId, Clip, ClipId, Command, DeviceId, SONG, Session,
         print::PrintEdit, versions::BranchId,
     },
-    time::{TempoMap, Time},
+    time::{MIDI_PPQ, Time},
 };
 use gpui_kit::{
     component::{
@@ -1023,6 +1023,7 @@ impl FoilApp {
                     if let Ok(time) = old.time_at(self.transport.beat) {
                         self.transport.beat = new.beat_at(time);
                     }
+                    self.disable_unfit_loop();
                 }
             }
             let delta = match &applied {
@@ -1079,10 +1080,12 @@ impl FoilApp {
                 let id = clip.id();
                 let channel = clip.channel();
                 let beat = clip.beat_range(self.session.tempo()).start;
+                let tempo = self.session.tempo();
+                let pulse = (beat * MIDI_PPQ as f64).round() as u64;
+                let bar = tempo.meter_at(pulse).bar_pulses() as f64 / MIDI_PPQ as f64;
                 self.panels.arrange();
                 self.select_clip(id, window, cx);
-                self.time
-                    .locate(beat, beat + f64::from(TempoMap::BEATS_PER_BAR));
+                self.time.locate(beat, beat + bar);
                 self.seek(beat, cx);
                 if self.adjustments.editing() || self.mixer.overlay_open() {
                     self.reveal_timeline_channel(channel, window);
@@ -1857,7 +1860,7 @@ impl FoilApp {
                     ..
                 } = &side.value
                 {
-                    let beat = point.pulse() as f64 / foil_project::time::MIDI_PPQ as f64;
+                    let beat = point.pulse() as f64 / MIDI_PPQ as f64;
                     self.time.locate(beat, beat + 1.);
                 }
                 self.show_automation_lane(Some(param), window, cx);

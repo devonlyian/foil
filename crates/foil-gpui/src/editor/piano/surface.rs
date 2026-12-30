@@ -22,7 +22,7 @@ use crate::{
         TOOLBAR_GRID_MIN_WIDTH, TOOLBAR_ICON_BUTTON_WIDTH,
     },
     theme::{BODY_SIZE, CAPTION_SIZE, Palette, TOOLBAR_ICON_SIZE, palette, unit},
-    timeline::{Grid, TimeAxis, pointer_sweeps},
+    timeline::{AxisScale, Grid, TimeAxis, pointer_sweeps},
 };
 
 fn is_accidental(pitch: u8) -> bool {
@@ -201,7 +201,7 @@ impl Viewport {
         let horizontal = if time < map.first {
             time - map.first
         } else if time >= map.first + self.span {
-            time - map.first - self.span + map.span / f64::from(map.notes.size.width)
+            time - map.first - self.span + map.beats_over(px(1.))
         } else {
             0.
         };
@@ -238,6 +238,8 @@ impl Map {
         scale: f32,
         view: &Viewport,
         pulses: Range<u64>,
+        tempo: &TempoMap,
+        scale_mode: AxisScale,
     ) -> Option<Self> {
         let row = unit(PIANO_KEY_ROW).to_pixels(rem);
         let gutter = unit(PIANO_KEY_WIDTH).to_pixels(rem);
@@ -276,11 +278,22 @@ impl Map {
             first,
             span: view.span,
             pulses: pulses.clone(),
-            axis: TimeAxis::new(pulse_to_beat(pulses.start) + first, view.span, width.into()),
+            axis: TimeAxis::new(
+                pulse_to_beat(pulses.start) + first,
+                view.span,
+                width.into(),
+                tempo,
+                scale_mode,
+            ),
             top_row: (view.center_row - rows / 2.).clamp(0., 128. - rows),
             row,
             pixel: px(1. / scale),
         })
+    }
+
+    /// Quarter notes covered by `dx` from the left edge, on either axis scale.
+    fn beats_over(&self, dx: Pixels) -> f64 {
+        self.axis.beat_at(dx.into()) - self.axis.beat_at(0.)
     }
 
     fn rows(&self) -> f32 {
@@ -313,7 +326,9 @@ impl Map {
     }
     fn relative_pulse(&self, x: Pixels, grid: Option<Grid>) -> i64 {
         let pulse = self.pulse_at(x);
-        grid.map_or(pulse, |grid| snap_relative(grid, self.pulses.start, pulse))
+        grid.map_or(pulse, |grid| {
+            snap_relative(grid, self.pulses.start, pulse, self.axis.map())
+        })
     }
 
     fn pitch_at(&self, y: Pixels) -> i16 {
@@ -496,6 +511,8 @@ impl FoilApp {
         let playhead = self.transport.beat;
         let viewport = self.time.viewport();
         let lane = self.piano.lane;
+        let tempo = self.session.tempo().clone();
+        let scale_mode = viewport.scale;
         let state = RollPaint {
             focus: self.piano.focus.clone(),
             pressed_keys: self.piano.performance.pitches()
@@ -515,17 +532,14 @@ impl FoilApp {
                 .filter_map(|change| {
                     let side = change.after().or_else(|| change.before())?;
                     let (target, event) = comparison_event(&side.value)?;
-                    let span = &side.range.as_ref()?.time;
-                    let tempo = self.session.tempo();
-                    (target == clip.id()).then(|| RollMark {
+                    if target != clip.id() {
+                        return None;
+                    }
+                    let (beats, label) = self.comparison_mark(change, side, cx)?;
+                    Some(RollMark {
                         event,
-                        beats: tempo.beat_at(span.start)..tempo.beat_at(span.end),
-                        label: crate::comparison::mark_label(
-                            change,
-                            side,
-                            self.session.tempo(),
-                            cx,
-                        ),
+                        beats,
+                        label,
                     })
                 })
                 .collect(),
@@ -585,6 +599,8 @@ impl FoilApp {
                             window.scale_factor(),
                             &view,
                             pulses,
+                            &tempo,
+                            scale_mode,
                         ) else {
                             return;
                         };
@@ -1277,6 +1293,8 @@ impl FoilApp {
             window.scale_factor(),
             &self.piano.view,
             self.piano_clip()?.pulse_range()?,
+            self.session.tempo(),
+            self.time.viewport().scale,
         )
     }
 
@@ -1306,9 +1324,10 @@ impl FoilApp {
                 |x| map.relative_beat(x),
             )
             .clamp(map.first, map.first + map.span);
-        let ratio = (anchor - map.first) / map.span;
+        let origin = pulse_to_beat(map.pulses.start);
+        let first = map.axis.zoom_first(origin + anchor, span) - origin;
         self.piano.view.span = span;
-        self.piano.view.first = (anchor - span * ratio).clamp(0., map.max_first(span));
+        self.piano.view.first = first.clamp(0., map.max_first(span));
         cx.notify();
     }
 
@@ -1336,11 +1355,11 @@ impl FoilApp {
         } else {
             (delta.x, delta.y)
         };
-        if self.piano.view.pan(
-            -f64::from(dx / map.notes.size.width) * map.span,
-            -dy / map.row,
-            &map,
-        ) {
+        if self
+            .piano
+            .view
+            .pan(map.beats_over(-dx), -dy / map.row, &map)
+        {
             cx.notify();
         }
     }
@@ -1375,7 +1394,7 @@ impl FoilApp {
                 _ => event.pulse(),
             });
         let absolute = i128::from(range.start) + i128::from(anchor);
-        (view.grid.next_pulse(absolute, later) - absolute) as i64
+        (view.grid.next_pulse(absolute, later, self.session.tempo()) - absolute) as i64
     }
 
     fn piano_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1915,7 +1934,8 @@ impl FoilApp {
             let dp = if let (Some(grid), Some(anchor)) = (grid, gesture.anchor)
                 && delta.x.abs() >= threshold
             {
-                snap_relative(grid, map.pulses.start, anchor as i64 + raw) - anchor as i64
+                snap_relative(grid, map.pulses.start, anchor as i64 + raw, map.axis.map())
+                    - anchor as i64
             } else {
                 raw
             };
@@ -2126,7 +2146,8 @@ impl FoilApp {
                 0.
             }
         };
-        let x = f64::from(step(at.x, map.notes.left(), map.notes.right())) * map.span / 50.;
+        let x = f64::from(step(at.x, map.notes.left(), map.notes.right()))
+            * map.beats_over(map.notes.size.width / 50.);
         let y = if matches!(gesture.mode, Drag::Move | Drag::Box { .. }) {
             step(at.y, map.notes.top(), map.notes.bottom()) / 2.
         } else {
@@ -2169,9 +2190,9 @@ impl FoilApp {
     }
 }
 
-fn snap_relative(grid: Grid, origin: u64, pulse: i64) -> i64 {
+fn snap_relative(grid: Grid, origin: u64, pulse: i64, tempo: &TempoMap) -> i64 {
     let origin = i128::from(origin);
-    (grid.snap_pulse(origin + i128::from(pulse)) - origin) as i64
+    (grid.snap_pulse(origin + i128::from(pulse), tempo) - origin) as i64
 }
 
 trait NearestStem: Iterator<Item = Event> + Sized {
@@ -2252,7 +2273,7 @@ impl super::super::Painter<'_> {
                     p.well,
                 );
             }
-            self.time_grid(area, map.axis, piano.grid);
+            self.time_grid(area, &map.axis, piano.grid);
             for x in [left, right] {
                 if (area.left()..area.right()).contains(&x) {
                     self.rect(
@@ -2263,7 +2284,7 @@ impl super::super::Painter<'_> {
                 }
             }
         }
-        self.ruler_ticks(map.ruler, map.axis, piano.grid);
+        self.ruler_ticks(map.ruler, &map.axis, piano.grid);
         self.piano_keys(map, piano.pressed_keys);
         self.piano_controller_scale(map);
         let visible = map.visible_pulses();
@@ -2537,8 +2558,42 @@ fn intersection(a: Bounds<Pixels>, b: Bounds<Pixels>) -> Option<Bounds<Pixels>> 
 
 #[cfg(test)]
 mod tests {
-    use super::{BAR, MidiClipInput, MidiEdit, MidiOp, NoteIndex, NoteInput, PIANO_NAME, phrase};
-    use foil_project::session::{Command, Session};
+    use super::{
+        Grid, MidiClipInput, MidiEdit, MidiOp, NoteIndex, NoteInput, PIANO_NAME, phrase,
+        snap_relative,
+    };
+    use crate::editor::piano::bars_length;
+    use foil_project::{
+        session::{Command, Session},
+        time::{MIDI_PPQ, MeterChange, TempoMap},
+    };
+
+    #[test]
+    fn tempo_map_piano_bars_and_snap_follow_meter_changes() {
+        let audio = TempoMap::audio();
+        let map = TempoMap::new(
+            audio.points().to_vec(),
+            vec![
+                MeterChange::new(1, 4, 4).unwrap(),
+                MeterChange::new(2, 7, 16).unwrap(),
+                MeterChange::new(3, 3, 4).unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(bars_length(&map, 0, 3), Some(3840 + 1680 + 2880));
+        // A start inside a bar still counts that bar's meter first.
+        assert_eq!(bars_length(&map, 4000, 2), Some(1680 + 2880));
+        assert_eq!(bars_length(&map, 0, u64::MAX), None);
+        // A clip starting mid-bar snaps to the grid restarted at bar 3 (pulse 5520).
+        assert_eq!(
+            snap_relative(Grid::Quarter, 960, 5500 - 960, &map),
+            5520 - 960
+        );
+        assert_eq!(
+            snap_relative(Grid::Quarter, 960, 6470 - 960, &map),
+            6480 - 960
+        );
+    }
 
     #[test]
     fn held_note_from_an_earlier_block_is_still_visible_after_panning() {
@@ -2551,7 +2606,7 @@ mod tests {
                 &session,
                 vec![MidiOp::AddTrack {
                     name: PIANO_NAME.into(),
-                    clips: vec![MidiClipInput::new("Test", 0, BAR, notes, vec![])],
+                    clips: vec![MidiClipInput::new("Test", 0, 4 * MIDI_PPQ, notes, vec![])],
                 }],
             )))
             .unwrap();

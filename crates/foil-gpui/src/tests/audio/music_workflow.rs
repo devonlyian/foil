@@ -417,7 +417,7 @@ async fn music_workflow_agent_compose_branch_partial_approval_and_round_trip(
     let payload: Value = serde_json::from_str(payload).unwrap();
     assert!(payload["request"].as_str().unwrap().starts_with(COMPOSE));
     assert_eq!(payload["music"]["range"]["end"], END);
-    assert_eq!(payload["music"]["tempo_bpm"], BPM);
+    assert_eq!(payload["music"]["tempo_bpm"], f64::from(BPM));
     request.reply(proposal(
         "create_instrument_clip",
         json!({

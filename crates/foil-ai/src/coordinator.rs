@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use foil_project::session::versions::BranchId;
+use foil_project::{
+    session::versions::BranchId,
+    time::{MeterChange, TempoMap, Transition},
+};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -81,11 +84,128 @@ pub enum Targets {
     Mix,
 }
 
+/// Rows of each kind that one [`TimingSummary`] may hold.
+const MAX_TIMING_ROWS: usize = 128;
+
+/// Tempo and time signature changes over `from_pulse..through_pulse`, and nothing else of the
+/// song: no markers, names or events.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TimingSummary {
+    pub from_pulse: u64,
+    pub through_pulse: u64,
+    pub tempos: Vec<TempoSegment>,
+    pub meters: Vec<MeterSegment>,
+    /// Later rows were left out; a narrower range shows them.
+    pub truncated: bool,
+}
+
+/// The stretch from one tempo point to the next. It may begin before the summarized range and
+/// end after it, so that a ramp keeps its shape.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct TempoSegment {
+    pub start_pulse: u64,
+    pub end_pulse: u64,
+    pub bpm: f64,
+    pub transition: TransitionKind,
+    pub bend: i8,
+    /// The tempo a ramp or section reaches at `end_pulse`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_bpm: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    Hold,
+    Ramp,
+    Section,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MeterSegment {
+    pub bar: u64,
+    pub start_pulse: u64,
+    pub numerator: u8,
+    pub denominator: u8,
+}
+
+impl TimingSummary {
+    pub fn new(map: &TempoMap, from_pulse: u64, through_pulse: u64) -> Self {
+        let points = map.points();
+        // The first point is at pulse 0, so one always covers `from_pulse`.
+        let first = points.partition_point(|point| point.pulse() <= from_pulse) - 1;
+        let last = points
+            .partition_point(|point| point.pulse() < through_pulse)
+            .max(first + 1);
+        let end = last.min(first + MAX_TIMING_ROWS);
+        let tempos = (first..end)
+            .map(|index| {
+                let point = points[index];
+                let next = points.get(index + 1);
+                let (transition, bend, end_bpm) = match point.transition() {
+                    Transition::Hold => (TransitionKind::Hold, 0, None),
+                    Transition::Ramp { bend, end } => (
+                        TransitionKind::Ramp,
+                        bend,
+                        end.or(next.map(|next| next.rate())).map(|rate| rate.bpm()),
+                    ),
+                    Transition::Section { bend, end, .. } => {
+                        (TransitionKind::Section, bend, Some(end.bpm()))
+                    }
+                };
+                TempoSegment {
+                    start_pulse: point.pulse(),
+                    end_pulse: next.map_or(through_pulse, |next| next.pulse()),
+                    bpm: point.rate().bpm(),
+                    transition,
+                    bend,
+                    end_bpm,
+                }
+            })
+            .collect();
+
+        let start = |meter: &MeterChange| {
+            map.bar_start(meter.bar())
+                .expect("a validated map starts every meter change")
+        };
+        let changes = map.meters();
+        let first_bar = map.position(from_pulse).bar();
+        let first_meter = changes.partition_point(|meter| meter.bar() <= first_bar) - 1;
+        let last_meter = changes
+            .partition_point(|meter| start(meter) < through_pulse)
+            .max(first_meter + 1);
+        let end_meter = last_meter.min(first_meter + MAX_TIMING_ROWS);
+        let meters = changes[first_meter..end_meter]
+            .iter()
+            .map(|meter| MeterSegment {
+                bar: meter.bar(),
+                start_pulse: start(meter),
+                numerator: meter.numerator(),
+                denominator: meter.denominator(),
+            })
+            .collect();
+
+        Self {
+            from_pulse,
+            through_pulse,
+            tempos,
+            meters,
+            truncated: end < last || end_meter < last_meter,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MusicScope {
-    pub tempo_bpm: u16,
+    /// The tempo at the cursor, in quarter notes per minute.
+    pub tempo_bpm: f64,
     #[serde(skip)]
     pub cursor_pulse: u64,
+    /// The time signature at the cursor, sent as the request's `meter`.
+    #[serde(skip)]
+    pub meter: [u8; 2],
+    /// The changes over `range`.
+    pub timing: TimingSummary,
     pub range: Range<u64>,
     pub targets: Targets,
     pub clips: Vec<ToolId>,
@@ -666,7 +786,11 @@ impl<P, C: Clock> Coordinator<P, C> {
         // A failed reconfiguration must not authorize the previous disclosure.
         draft.scope = None;
         if music.range.is_empty()
-            || music.tempo_bpm == 0
+            || !(music.tempo_bpm.is_finite() && music.tempo_bpm > 0.)
+            || MeterChange::new(1, music.meter[0], music.meter[1]).is_err()
+            // Nothing outside the disclosed range may be described.
+            || music.timing.from_pulse != music.range.start
+            || music.timing.through_pulse != music.range.end
             || matches!(music.targets, Targets::NewInstrument { tempo_bpm: Some(0) })
         {
             return Err(Error::InvalidScope);
@@ -1177,7 +1301,7 @@ fn initial_payload(
         mode: scope.mode,
         request,
         continued: continued.map(|turn| [turn.request.as_ref(), turn.text.as_ref()]),
-        meter: [4, 4],
+        meter: scope.music.meter,
         music: &scope.music,
     })
     .map_err(|_| Error::Encoding)

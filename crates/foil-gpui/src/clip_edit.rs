@@ -607,7 +607,10 @@ impl FoilApp {
         let tempo = self.session.tempo();
         if view.snap_enabled {
             tempo
-                .time_at(view.arrange_grid().next_beat(tempo.beat_at(at), later))
+                .time_at(
+                    view.arrange_grid()
+                        .next_beat(tempo.beat_at(at), later, tempo),
+                )
                 .map_err(|_| EditError::ClipBounds)
         } else if midi {
             let pulse = tempo.pulse_at(at).map_err(|_| EditError::ClipBounds)?;

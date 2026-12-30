@@ -23,6 +23,9 @@ catalog! { "transport":
     pub(crate) const LOOP_MINIMUM =
         "Choose at least one beat, or loop the whole song.",
         "한 박 이상 선택하거나 곡 전체를 반복하세요.";
+    pub(crate) const LOOP_DISABLED =
+        "Loop is off because the range no longer fits the song timing. Adjust the range or loop the whole song.",
+        "곡의 템포 정보에 루프 범위가 맞지 않아 루프를 껐습니다. 범위를 조정하거나 곡 전체를 반복하세요.";
     pub(crate) const LOOP_MARKER = "Loop range", "루프 범위";
     pub(crate) const LOOP_DRAG =
         "Drag to set a range. Use the View menu to set a boundary at the cursor.",
@@ -52,16 +55,29 @@ pub(crate) const RECORD_UNAVAILABLE: Message = Message::new(
 pub(crate) fn musical_position(tempo: &TempoMap, beat: f64) -> Option<String> {
     let time = tempo.time_at(beat).ok()?;
     let pulse = tempo.pulse_at(time).ok()?;
-    let pulses_per_step = MIDI_PPQ / 4;
-    let beats_per_bar = u64::from(TempoMap::BEATS_PER_BAR);
-    let whole_beats = pulse / MIDI_PPQ;
+    let position = tempo.position(pulse);
+    // Every denominator beat divides into four whole-pulse steps.
+    let pulses_per_step = tempo.meter_at(pulse).beat_pulses() / 4;
+    let offset = u64::from(position.offset());
     Some(format!(
         "{:05}.{:02}.{:02}.{:02}",
-        whole_beats / beats_per_bar + 1,
-        whole_beats % beats_per_bar + 1,
-        pulse % MIDI_PPQ / pulses_per_step + 1,
-        pulse % pulses_per_step,
+        position.bar(),
+        position.beat(),
+        offset / pulses_per_step + 1,
+        offset % pulses_per_step,
     ))
+}
+
+/// The pulse of the nearest quarter of a denominator beat.
+pub(super) fn step_pulse(tempo: &TempoMap, beat: f64) -> u64 {
+    let pulse = (beat * MIDI_PPQ as f64).round() as u64;
+    let step = tempo.meter_at(pulse).beat_pulses() / 4;
+    let rest = u64::from(tempo.position(pulse).offset()) % step;
+    if rest * 2 < step {
+        pulse - rest
+    } else {
+        pulse.saturating_add(step - rest)
+    }
 }
 
 pub(crate) fn bar_position(bar: usize, beat: usize, subdivision: usize) -> String {
@@ -70,7 +86,7 @@ pub(crate) fn bar_position(bar: usize, beat: usize, subdivision: usize) -> Strin
 
 pub(crate) fn subgrid_time(tempo: &TempoMap, beat: f64) -> Option<String> {
     let time = tempo.time_at(beat).ok()?;
-    let snapped = tempo.time_at((beat * 4.).round() / 4.);
+    let snapped = tempo.time_at_pulse(step_pulse(tempo, beat));
     (snapped != Ok(time)).then(|| {
         elapsed_time(Duration::from_millis(
             time.ticks() / (TICKS_PER_SECOND / 1000),
@@ -78,14 +94,20 @@ pub(crate) fn subgrid_time(tempo: &TempoMap, beat: f64) -> Option<String> {
     })
 }
 
-pub(crate) fn loop_position(beat: f64) -> String {
-    let steps = (beat * 4.).round() as usize;
-    bar_position(steps / 16 + 1, steps / 4 % 4 + 1, steps % 4 + 1)
+pub(crate) fn loop_position(tempo: &TempoMap, beat: f64) -> String {
+    let pulse = step_pulse(tempo, beat);
+    let position = tempo.position(pulse);
+    let step = tempo.meter_at(pulse).beat_pulses() / 4;
+    bar_position(
+        position.bar() as usize,
+        usize::from(position.beat()),
+        usize::from(position.offset()) / step as usize + 1,
+    )
 }
 
 pub(crate) fn loop_bounds(locale: Locale, tempo: &TempoMap, start: f64, end: f64) -> String {
     let position = |beat: f64| {
-        let base = loop_position(beat);
+        let base = loop_position(tempo, beat);
         if let Some(time) = subgrid_time(tempo, beat) {
             format!("{base} ({time})")
         } else {
@@ -119,15 +141,24 @@ pub(crate) fn elapsed_time(elapsed: Duration) -> String {
     )
 }
 
+/// Two decimals, or three when the third carries a value.
+pub(crate) fn tempo_value(bpm: f64) -> String {
+    if (bpm * 1000.).round() % 10. == 0. {
+        format!("{bpm:.2}")
+    } else {
+        format!("{bpm:.3}")
+    }
+}
+
 pub(crate) fn edit_tempo(locale: Locale, bpm: u16) -> String {
     sentence!(locale, EDIT_TEMPO, bpm)
 }
 
 #[cfg(test)]
 mod tests {
-    use foil_project::time::TempoMap;
+    use foil_project::time::{MeterChange, TempoMap, TempoPoint, TempoRate, Transition};
 
-    use super::{Locale, loop_bounds, musical_position};
+    use super::{Locale, loop_bounds, loop_position, musical_position};
 
     #[test]
     fn musical_position_preserves_pulses_at_subdivision_and_bar_boundaries() {
@@ -149,6 +180,29 @@ mod tests {
         ] {
             let beat = tempo.beat_at(tempo.time_at_pulse(pulse).unwrap());
             assert_eq!(musical_position(&tempo, beat).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn tempo_map_positions_count_denominator_beats_across_meter_changes() {
+        let rate = TempoRate::from_bpm(120.).unwrap();
+        let tempo = TempoMap::new(
+            vec![TempoPoint::new(0, rate, Transition::Hold)],
+            vec![
+                MeterChange::new(1, 4, 4).unwrap(),
+                MeterChange::new(3, 6, 8).unwrap(),
+            ],
+        )
+        .unwrap();
+        for (pulse, position, range) in [
+            (7_680, "00003.01.01.00", "003.01.01"),
+            (8_160, "00003.02.01.00", "003.02.01"),
+            (8_280, "00003.02.02.00", "003.02.02"),
+            (10_560, "00004.01.01.00", "004.01.01"),
+        ] {
+            let beat = pulse as f64 / 960.;
+            assert_eq!(musical_position(&tempo, beat).as_deref(), Some(position));
+            assert_eq!(loop_position(&tempo, beat), range);
         }
     }
 

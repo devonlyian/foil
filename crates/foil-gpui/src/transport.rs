@@ -32,7 +32,10 @@ use crate::{
     },
 };
 
-use foil_project::{session::RANGE, time::Time};
+use foil_project::{
+    session::RANGE,
+    time::{TICKS_PER_SECOND, Time},
+};
 
 const TICK: Duration = Duration::from_millis(33);
 const BEATS_PER_BAR: usize = 4;
@@ -74,6 +77,9 @@ pub(crate) struct Transport {
     pub(crate) playing: bool,
     pub(crate) looping: bool,
     loop_range: Option<Range<Time>>,
+    /// A timing change made the range impossible to loop. Its ends are kept for
+    /// the user to adjust.
+    loop_unfit: bool,
     last_tick: Option<Instant>,
 }
 
@@ -84,6 +90,7 @@ impl Default for Transport {
             playing: false,
             looping: true,
             loop_range: None,
+            loop_unfit: false,
             last_tick: None,
         }
     }
@@ -96,6 +103,7 @@ impl Transport {
             playing: false,
             looping: false,
             loop_range: None,
+            loop_unfit: false,
             last_tick: None,
         }
     }
@@ -103,13 +111,14 @@ impl Transport {
     pub(crate) fn restore_loop(&mut self, looping: bool, range: Option<Range<Time>>) {
         self.looping = looping;
         self.loop_range = range;
+        self.loop_unfit = false;
     }
 
-    fn advance(&mut self, elapsed: Duration, bpm: u16) {
+    fn advance(&mut self, elapsed: Duration, bpm: f64) {
         if !self.playing {
             return;
         }
-        let next = self.beat + elapsed.as_secs_f64() * f64::from(bpm) / 60.;
+        let next = self.beat + elapsed.as_secs_f64() * bpm / 60.;
         // Only crossing the boundary wraps. Seeking to or past it explicitly
         // allows the user to inspect the rest of the detail with the loop on.
         if self.looping && self.beat < RANGE.end && next >= RANGE.end {
@@ -123,11 +132,6 @@ impl Transport {
     fn seek(&mut self, beat: f64) {
         self.beat = beat.clamp(0., DETAIL_END);
         self.playing &= self.beat < DETAIL_END;
-    }
-
-    fn elapsed_time(&self, bpm: u16) -> String {
-        Duration::try_from_secs_f64(self.beat * 60. / f64::from(bpm))
-            .map_or_else(|_| "—".into(), m::elapsed_time)
     }
 }
 
@@ -215,8 +219,9 @@ impl FoilApp {
                             .last_tick
                             .replace(now)
                             .expect("a running transport has a clock baseline");
-                        app.transport
-                            .advance(now.duration_since(last), app.session.tempo().bpm());
+                        // Only the demo, at a single tempo, runs on this clock.
+                        let bpm = app.session.tempo().initial_rate().bpm();
+                        app.transport.advance(now.duration_since(last), bpm);
                         if !app.transport.playing {
                             app.release_clock();
                         }
@@ -339,6 +344,47 @@ impl FoilApp {
         tempo.beat_at(range.start)..tempo.beat_at(range.end)
     }
 
+    /// Where the cursor is in song time: the engine's clock while it has the song.
+    pub(crate) fn cursor_time(&self) -> Time {
+        match &self.audio {
+            Some(audio) if audio.project_ready => audio.status.position(),
+            _ => self
+                .session
+                .tempo()
+                .time_at(self.transport.beat)
+                .unwrap_or(Time::ZERO),
+        }
+    }
+
+    /// Whether the range can be looped under the current song timing.
+    fn loop_fits(&self, range: &Range<Time>) -> bool {
+        let end = self.session.end_time();
+        !range.is_empty()
+            && range.end <= end
+            && (range.start == Time::ZERO && range.end == end
+                || self
+                    .session
+                    .tempo()
+                    .minimum_loop_end(range.start)
+                    .is_ok_and(|minimum| range.end >= minimum))
+    }
+
+    /// Call after a timing change: turns Loop off instead of widening the range.
+    pub(crate) fn disable_unfit_loop(&mut self) {
+        if self
+            .transport
+            .loop_range
+            .as_ref()
+            .is_some_and(|range| !self.loop_fits(range))
+        {
+            self.transport.loop_unfit = true;
+            if self.transport.looping {
+                self.transport.looping = false;
+                self.error = Some(m::LOOP_DISABLED.into());
+            }
+        }
+    }
+
     fn publish_audio_loop(&mut self, cx: &mut Context<Self>) {
         self.stop_music_output(false);
         let range = self.audio_loop();
@@ -367,16 +413,9 @@ impl FoilApp {
             self.transport.looping = false;
         }
         if let Some(range) = &self.transport.loop_range {
-            let whole = range.start == Time::ZERO && range.end == end;
-            let valid = !range.is_empty()
-                && range.end <= end
-                && (whole
-                    || self
-                        .session
-                        .tempo()
-                        .minimum_loop_end(range.start)
-                        .is_ok_and(|minimum| range.end >= minimum));
-            if !valid {
+            if self.loop_fits(range) {
+                self.transport.loop_unfit = false;
+            } else if !self.transport.loop_unfit {
                 self.transport.loop_range = None;
             }
         }
@@ -409,6 +448,11 @@ impl FoilApp {
         if self.refuse_during_recording(cx) || self.recording_modal() {
             return;
         }
+        if !self.transport.looping && self.transport.loop_unfit {
+            self.error = Some(m::LOOP_DISABLED.into());
+            cx.notify();
+            return;
+        }
         if self.session.is_demo() || self.session.end_time() != Time::ZERO {
             self.transport.looping = !self.transport.looping;
             if !self.session.is_demo() {
@@ -425,7 +469,7 @@ impl FoilApp {
             Some(end)
         } else {
             tempo
-                .time_at(self.time.viewport().snap_beat(beat, false).max(0.))
+                .time_at(self.time.viewport().snap_beat(beat, false, tempo).max(0.))
                 .ok()
                 .map(|time| time.min(end))
         }
@@ -454,6 +498,7 @@ impl FoilApp {
         } else {
             self.error = None;
             self.transport.loop_range = Some(start..end);
+            self.transport.loop_unfit = false;
             self.publish_audio_loop(cx);
         }
         cx.notify();
@@ -476,7 +521,8 @@ impl FoilApp {
             let (start, end) = if end {
                 (range.start, at)
             } else {
-                (at, range.end)
+                // A range kept after a timing change can reach past the song.
+                (at, range.end.min(self.session.end_time()))
             };
             self.set_audio_loop_range(start, end, cx);
         }
@@ -498,6 +544,7 @@ impl FoilApp {
         }
         self.error = None;
         self.transport.loop_range = None;
+        self.transport.loop_unfit = false;
         self.publish_audio_loop(cx);
         cx.notify();
     }
@@ -513,6 +560,7 @@ impl FoilApp {
         let p = palette(cx);
         let locale = Locale::get(cx);
         let tempo = self.session.tempo();
+        let cursor_time = self.cursor_time();
         let playing = self.transport.playing || self.audition_playing();
         let recording = self.recording_busy();
         let compact = l.compact_transport();
@@ -551,7 +599,9 @@ impl FoilApp {
         let position = m::musical_position(tempo, self.transport.beat)
             .map_or_else(|| "—".into(), SharedString::from);
         let position_size = fit_position(&position, window);
-        let elapsed = SharedString::from(self.transport.elapsed_time(tempo.bpm()));
+        let elapsed = SharedString::from(m::elapsed_time(Duration::from_millis(
+            cursor_time.ticks() / (TICKS_PER_SECOND / 1000),
+        )));
         let playback_status = if let Some(audio) = &self.audio {
             if audio.status.panic_latched {
                 output::MUTED.text(cx)
@@ -835,11 +885,18 @@ impl FoilApp {
         }
         let p = palette(cx);
         let click = self.recording.click();
+        let tempo = self.session.tempo();
+        let meter = tempo.meter_at(
+            tempo
+                .pulse_at(self.cursor_time())
+                .expect("a song position has a pulse"),
+        );
+        let meter = format!("{}/{}", meter.numerator(), meter.denominator());
         Some(
             chrome_group(p)
                 .gap_2()
                 .when(l.transport_click(), |d| {
-                    d.child(footer_value_caption("4/4", m::METER.text(cx), p).px_1())
+                    d.child(footer_value_caption(meter, m::METER.text(cx), p).px_1())
                 })
                 .child(
                     column()
@@ -941,7 +998,7 @@ mod tests {
     use foil_project::time::TempoMap;
     use std::time::Duration;
 
-    const DEMO_BPM: u16 = 92;
+    const DEMO_BPM: f64 = 92.;
 
     #[test]
     fn opening_position_is_frozen_until_play() {
@@ -951,7 +1008,6 @@ mod tests {
             musical_position(&TempoMap::demo(), transport.beat).as_deref(),
             Some("00005.03.01.00")
         );
-        assert_eq!(transport.elapsed_time(DEMO_BPM), "00:11.739");
         transport.playing = true;
         transport.advance(Duration::from_secs(3), DEMO_BPM);
         assert!((transport.beat - 22.6).abs() < 1e-9);

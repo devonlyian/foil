@@ -6,7 +6,10 @@ use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 use foil_audio::{AnalysisError, AnalysisJob, AnalysisReport, ChannelAnalysis, ExportRange};
 use foil_dsp::analysis::{MixMeasurement, OCTAVES_HZ, STEPS_PER_SECOND, Spot, WINDOW_STEPS};
-use foil_project::{session::ChannelId, time::Time};
+use foil_project::{
+    session::ChannelId,
+    time::{TempoMap, Time},
+};
 use gpui_kit::{
     base::{InteractiveElementExt as _, TestSupportExt as _},
     component::{
@@ -819,7 +822,7 @@ impl FoilApp {
             .children(
                 details
                     .into_iter()
-                    .map(|detail| detail_row(detail, p, locale, cx)),
+                    .map(|detail| detail_row(detail, tempo, p, locale, cx)),
             )
     }
 
@@ -916,7 +919,7 @@ impl FoilApp {
             .collect::<Vec<_>>();
         Some(
             section
-                .child(detail_row(masked, p, locale, cx))
+                .child(detail_row(masked, self.session.tempo(), p, locale, cx))
                 .children(maskers),
         )
     }
@@ -1039,7 +1042,13 @@ fn octave_mark(mark: &'static str, p: Palette) -> Div {
         .child(mark)
 }
 
-fn detail_row(detail: Detail, p: Palette, locale: Locale, cx: &mut Context<FoilApp>) -> Div {
+fn detail_row(
+    detail: Detail,
+    tempo: &TempoMap,
+    p: Palette,
+    locale: Locale,
+    cx: &mut Context<FoilApp>,
+) -> Div {
     let name = detail.name.in_locale(locale);
     let spoken = detail
         .value
@@ -1048,7 +1057,7 @@ fn detail_row(detail: Detail, p: Palette, locale: Locale, cx: &mut Context<FoilA
     let label = choice(locale, name, spoken);
     let help = detail.help.map(|help| help.in_locale(locale));
     let go = detail.go.map(|(id, beat)| {
-        let position = transport::loop_position(beat);
+        let position = transport::loop_position(tempo, beat);
         let label = SharedString::from(m::go_to(locale, &position));
         button(id, position)
             .w_full()

@@ -227,6 +227,7 @@ impl FoilApp {
     /// `allows_document`, for the print dialog itself.
     fn allows_behind_print(&self) -> bool {
         !self.session.is_demo()
+            && !self.time.globals.busy()
             && !self.version_dialog_open()
             && !self.parameter_picker_open()
             && !self.recording_busy()

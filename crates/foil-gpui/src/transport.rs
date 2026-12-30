@@ -891,19 +891,51 @@ impl FoilApp {
                 .pulse_at(self.cursor_time())
                 .expect("a song position has a pulse"),
         );
+        let bar = meter.bar();
         let meter = format!("{}/{}", meter.numerator(), meter.denominator());
         Some(
             chrome_group(p)
                 .gap_2()
                 .when(l.transport_click(), |d| {
-                    d.child(footer_value_caption(meter, m::METER.text(cx), p).px_1())
+                    if self.session.is_demo() {
+                        return d.child(footer_value_caption(meter, m::METER.text(cx), p).px_1());
+                    }
+                    let label = SharedString::from(m::edit_meter(Locale::get(cx), &meter));
+                    d.child(
+                        column()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Button::new("meter")
+                                    .ghost()
+                                    .small()
+                                    .h_6()
+                                    .px_1()
+                                    .child(
+                                        div()
+                                            .text_size(VALUE_SIZE)
+                                            .text_color(p.value)
+                                            .child(meter),
+                                    )
+                                    .font(numeric_font())
+                                    .track_focus(self.meter_focus())
+                                    .accessibility_label(label.clone())
+                                    .tooltip(label)
+                                    .on_click(
+                                        cx.listener(move |app, _, w, cx| {
+                                            app.edit_meter(bar, w, cx)
+                                        }),
+                                    ),
+                            )
+                            .child(footer_caption(m::METER.text(cx), p)),
+                    )
                 })
                 .child(
                     column()
                         .items_center()
                         .justify_center()
                         .child(self.tempo_field(cx))
-                        .child(footer_caption(m::TEMPO_CAPTION.text(cx), p)),
+                        .child(footer_caption(self.tempo_caption(cx), p)),
                 )
                 .when(l.transport_click() && !self.session.is_demo(), |d| {
                     d.child(

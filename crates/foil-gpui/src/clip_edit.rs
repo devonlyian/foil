@@ -19,7 +19,7 @@ use crate::{
     document::PrintRequest,
     layout::Panels,
     messages::{clip_edit as m, print},
-    timeline::{Grid, RulerUnit},
+    timeline::{AxisScale, Grid, RulerUnit},
 };
 
 pub(crate) mod menu;
@@ -181,6 +181,12 @@ pub(crate) struct SetRulerUnit {
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = foil_clip, no_json)]
+pub(crate) struct SetAxisScale {
+    pub(crate) scale: AxisScale,
+}
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = foil_clip, no_json)]
 pub(crate) struct SetAdaptiveSnap {
     pub(crate) enabled: bool,
 }
@@ -231,6 +237,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-up", ExtendRangeUp, Some(RULER)),
         KeyBinding::new("shift-down", ExtendRangeDown, Some(RULER)),
     ]);
+    crate::timeline::globals::actions::bind_keys(cx);
 }
 
 #[derive(Clone, Copy)]
@@ -258,6 +265,7 @@ enum ViewIntent {
     Snap,
     Grid(Grid),
     RulerUnit(RulerUnit),
+    AxisScale(AxisScale),
     Adaptive(bool),
     Zoom(i32),
     StepHeight(bool),
@@ -298,6 +306,9 @@ impl FoilApp {
         }))
         .on_action(cx.listener(|app, action: &SetRulerUnit, w, cx| {
             app.edit_view(ViewIntent::RulerUnit(action.unit), w, cx)
+        }))
+        .on_action(cx.listener(|app, action: &SetAxisScale, w, cx| {
+            app.edit_view(ViewIntent::AxisScale(action.scale), w, cx)
         }))
         .on_action(cx.listener(|app, action: &SetAdaptiveSnap, w, cx| {
             app.edit_view(ViewIntent::Adaptive(action.enabled), w, cx)
@@ -389,6 +400,7 @@ impl FoilApp {
             ViewIntent::Snap => self.toggle_snap(cx),
             ViewIntent::Grid(grid) => self.set_grid(grid, w, cx),
             ViewIntent::RulerUnit(unit) => self.set_ruler_unit(unit, cx),
+            ViewIntent::AxisScale(scale) => self.set_axis_scale(scale, w, cx),
             ViewIntent::Adaptive(enabled) => self.set_adaptive_snap(enabled, w, cx),
             ViewIntent::Zoom(direction) => self.zoom_timeline(direction, w, cx),
             ViewIntent::StepHeight(taller) => self.step_lane_height(taller, w, cx),

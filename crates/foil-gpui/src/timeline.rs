@@ -59,6 +59,8 @@ use automation::AutomationLane;
 pub(crate) use automation::AutomationLocation;
 mod chrome;
 mod gesture;
+pub(crate) mod globals;
+use globals::GlobalTracks;
 
 /// The demo song is fixed 4/4: sixteen bars in detail, `BARS` bars in the overview.
 const DETAIL_END: f64 = 64.;
@@ -552,6 +554,7 @@ struct RulerDrag {
 }
 
 pub(crate) struct Timeline {
+    pub(crate) globals: GlobalTracks,
     automation: AutomationLane,
     viewport: Viewport,
     ruler: FocusHandle,
@@ -593,6 +596,7 @@ impl Timeline {
             } else {
                 Viewport::for_mode(wide, false, width)
             },
+            globals: GlobalTracks::new(cx),
             automation: AutomationLane::default(),
             ruler: cx.focus_handle().tab_stop(true),
             overview: cx.focus_handle().tab_stop(true),
@@ -806,7 +810,7 @@ impl Timeline {
     }
 
     pub(crate) fn gesturing(&self) -> bool {
-        self.gesture.is_some() || self.automation.drag.is_some()
+        self.gesture.is_some() || self.automation.drag.is_some() || self.globals.busy()
     }
 
     pub(crate) fn input_busy(&self) -> bool {
@@ -1231,7 +1235,11 @@ impl FoilApp {
         let position = event.position;
         let over_ruler = ruler.contains(&position);
         let over_lanes = self.lanes.bounds().contains(&position);
-        if !over_ruler && !over_lanes {
+        // Global rows share the time axis but keep the plain wheel for their own scroll.
+        let over_globals = self.time.globals.scroll.bounds().contains(&position)
+            && (ruler.left()..ruler.right()).contains(&position.x)
+            && self.layout(window).globals > 0.;
+        if !over_ruler && !over_lanes && !over_globals {
             return;
         }
         if event.modifiers.control && delta.y != Pixels::ZERO {
@@ -1240,7 +1248,7 @@ impl FoilApp {
             return;
         }
         let view = self.time.viewport;
-        if event.modifiers.shift || over_ruler && delta.x != Pixels::ZERO {
+        if event.modifiers.shift || (over_ruler || over_globals) && delta.x != Pixels::ZERO {
             let dx = if delta.x == Pixels::ZERO {
                 delta.y
             } else {
@@ -1252,7 +1260,8 @@ impl FoilApp {
             return;
         }
         if !over_ruler
-            && !(zoom_modifier(event.modifiers) && self.lane_hit(position, window).is_some())
+            && !(zoom_modifier(event.modifiers)
+                && (over_globals || self.lane_hit(position, window).is_some()))
         {
             return;
         }
@@ -2093,6 +2102,7 @@ impl FoilApp {
             })
             .read(cx)
             .clone();
+        let globals = (!demo).then(|| self.global_controls(layout, window, cx));
         let settings = toolbar_icon_button(
             "arrange-track-options",
             StudioIcon::Settings,
@@ -2133,7 +2143,7 @@ impl FoilApp {
             .justify_between()
             .px_1()
             .bg(palette(cx).header)
-            .child(settings)
+            .child(row().flex_none().gap_1().child(settings).children(globals))
             .when(!demo && layout.header >= 160., |r| {
                 let id = self.selected;
                 let enabled = self.time.track_index(id).is_some();
@@ -2440,8 +2450,7 @@ impl FoilApp {
                 }
             },
         );
-        column()
-            .id("timeline")
+        self.global_handlers(column().id("timeline"), cx)
             .relative()
             .test_support()
             .w(unit(l.header + l.timeline + LANE_SCROLL_WIDTH))
@@ -2459,6 +2468,7 @@ impl FoilApp {
                     }))
             })
             .child(time_header)
+            .children(self.global_rows(l, &axis, window, cx))
             .child(
                 div()
                     .relative()
@@ -2529,7 +2539,8 @@ impl FoilApp {
                                 * 16.)
                                 .max(0.)
                                 + l.overview
-                                + RULER_HEIGHT;
+                                + RULER_HEIGHT
+                                + l.globals;
                             let height = (l.upper - ARRANGE_STRIP_HEIGHT - y).min(l.lane);
                             d.when(height > 0., |d| {
                                 d.child(

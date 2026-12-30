@@ -11,8 +11,9 @@ use crate::{
     app_assets::StudioIcon,
     arrange::{button, chrome_group, column, row, toolbar_button, toolbar_icon_button},
     layout::{Layout, TOOLBAR_GRID_MIN_WIDTH, TOOLBAR_SNAP_BUTTON_WIDTH},
-    messages::{Locale, transport::FOLLOW},
+    messages::{Locale, globals as g, transport::FOLLOW},
     theme::{BODY_SIZE, CAPTION_SIZE, Palette, palette, unit},
+    timeline::Viewport,
 };
 
 impl FoilApp {
@@ -161,7 +162,7 @@ impl FoilApp {
                     menu
                 } else {
                     menu.submenu(m::RULER_UNIT.text(cx), w, cx, move |menu, _, cx| {
-                        ruler_menu(menu, viewport.ruler_unit, cx)
+                        ruler_menu(menu, viewport, cx)
                     })
                     .submenu(
                         m::SNAP_MODE.text(cx),
@@ -377,7 +378,7 @@ impl FoilApp {
                     cx,
                 ),
                 view.clone(),
-                |menu, app, cx| ruler_menu(menu, app.time.viewport().ruler_unit, cx),
+                |menu, app, cx| ruler_menu(menu, app.time.viewport(), cx),
             ),
             arrange_dropdown(
                 toolbar_value_trigger(
@@ -445,12 +446,24 @@ fn ruler_unit_label(unit: RulerUnit, cx: &App) -> &'static str {
     }
 }
 
-fn ruler_menu(mut menu: PopupMenu, current: RulerUnit, cx: &App) -> PopupMenu {
+/// Ruler labels, then the spacing of the time axis; the two are independent.
+fn ruler_menu(mut menu: PopupMenu, viewport: Viewport, cx: &App) -> PopupMenu {
     for unit in [RulerUnit::Bars, RulerUnit::Seconds] {
         menu = menu.menu_with_check(
             ruler_unit_label(unit, cx),
-            unit == current,
+            unit == viewport.ruler_unit,
             Box::new(SetRulerUnit { unit }),
+        );
+    }
+    menu = menu.separator();
+    for (scale, label) in [
+        (AxisScale::Beats, g::BEAT_LINEAR),
+        (AxisScale::Time, g::TIME_LINEAR),
+    ] {
+        menu = menu.menu_with_check(
+            label.text(cx),
+            scale == viewport.scale,
+            Box::new(SetAxisScale { scale }),
         );
     }
     menu

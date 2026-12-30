@@ -1,7 +1,10 @@
 use gpui_kit::{AssetSource, SharedString, assets::Assets, component::Icon};
 use std::borrow::Cow;
 
-gpui_kit::assets::icon_assets!(FoilIcons, [Power, PowerOff]);
+gpui_kit::assets::icon_assets!(
+    FoilIcons,
+    [Power, PowerOff, Bookmark, Hash, Gauge, List, Clock]
+);
 
 macro_rules! studio_icons {
     ($($name:ident => $file:literal),* $(,)?) => {

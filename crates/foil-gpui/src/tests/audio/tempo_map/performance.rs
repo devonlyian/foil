@@ -11,10 +11,15 @@ const RATE: u32 = 48_000;
 /// Accented guides mark every fourth beat louder and with a low thump, so the
 /// first downbeat is unambiguous; plain guides leave it to the user.
 fn guide(dir: &Path, name: &str, accented: bool) -> PathBuf {
+    guide_from(dir, name, 2., accented)
+}
+
+/// [`guide`] with its first click at `start` seconds.
+fn guide_from(dir: &Path, name: &str, start: f64, accented: bool) -> PathBuf {
     let mut samples = vec![0_f32; (RATE * 20) as usize];
     let beats = (0..16)
-        .map(|k| 2. + 0.5 * f64::from(k))
-        .chain((0..17).map(|k| 10. + 0.6 * f64::from(k)));
+        .map(|k| start + 0.5 * f64::from(k))
+        .chain((0..17).map(|k| start + 8. + 0.6 * f64::from(k)));
     for (index, at) in beats.enumerate() {
         let start = (at * f64::from(RATE)).round() as usize;
         let downbeat = accented && index % 4 == 0;
@@ -399,6 +404,108 @@ async fn tempo_map_context_and_keyboard_entries_open_the_same_commands(cx: &mut 
     });
     cx.run_until_parked();
     cx.update(|cx| assert_eq!(history(&view, cx), before));
+}
+
+#[gpui_kit::test]
+async fn tempo_map_review_apply_rechecks_the_file_before_committing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = guide(dir.path(), "Guide.wav", true);
+    let (h, view, _) = open_with(cx, file.clone()).await;
+    let before = cx.update(|cx| history(&view, cx));
+
+    analyze(cx, h, "Detect tempo…").await;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .write_all(&[0; 4])
+        .unwrap();
+    act(cx, h, |w, cx| w.click("tempo-apply", cx));
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert_eq!(history(&view, cx), before);
+        assert!(file_timing(&view, cx).is_none());
+        assert!(w.find("tempo-error").visible());
+        assert!(w.find("tempo-retry").visible());
+        assert!(!enabled(w, "tempo-apply"));
+    });
+}
+
+#[gpui_kit::test]
+async fn tempo_map_review_closing_while_verifying_applies_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view, _) = open_with(cx, guide(dir.path(), "Guide.wav", true)).await;
+    let before = cx.update(|cx| history(&view, cx));
+
+    analyze(cx, h, "Detect tempo…").await;
+    act(cx, h, |w, cx| {
+        w.click("tempo-apply", cx);
+        w.render_frame(cx);
+        // The file is still being checked.
+        assert!(!enabled(w, "tempo-apply"));
+        w.click("tempo-cancel", cx);
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert!(w.try_find("tempo-analysis").is_none());
+        assert_eq!(history(&view, cx), before);
+        assert!(file_timing(&view, cx).is_none());
+    });
+}
+
+#[gpui_kit::test]
+async fn tempo_map_review_refused_extract_bar_can_be_changed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    // The nearest bar to a downbeat at 0.5 s is bar 1, which cannot leave 0 s.
+    let file = guide_from(dir.path(), "Early.wav", 0.5, true);
+    let (h, view, _) = open_with(cx, file).await;
+    let before = cx.update(|cx| history(&view, cx));
+    let spans = cx.update(|cx| clip_spans(&view, cx));
+
+    open_command(cx, h, "Extract to tempo track…");
+    wait_for_review(cx, h).await;
+    let refused = act(cx, h, |w, cx| {
+        assert!(!enabled(w, "tempo-apply"));
+        assert!(w.find("tempo-error").visible());
+        let refused = label(w, "tempo-bar");
+        w.click("tempo-bar-next", cx);
+        refused
+    });
+    cx.run_until_parked();
+    act(cx, h, |w, cx| {
+        assert_ne!(label(w, "tempo-bar"), refused);
+        assert!(w.try_find("tempo-error").is_none());
+        assert!(enabled(w, "tempo-apply"));
+        w.click("tempo-apply", cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(history(&view, cx), before + 1);
+        assert_eq!(last_action(&view, cx), Some(TimingAction::Extract));
+        assert_eq!(clip_spans(&view, cx), spans);
+    });
+}
+
+#[gpui_kit::test]
+async fn tempo_map_review_extract_previews_the_songs_time_signature(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _, _) = open_with(cx, guide(dir.path(), "Guide.wav", true)).await;
+    let tempo_of = |summary: String| summary.split(" BPM").next().unwrap().to_owned();
+
+    analyze(cx, h, "Extract to tempo track…").await;
+    let song_tempo = act(cx, h, |w, _| {
+        assert!(w.try_find("tempo-meter-note").is_none());
+        tempo_of(label(w, "tempo-summary"))
+    });
+
+    // Counted in eighths the file is half as fast, but each beat still becomes a quarter.
+    choose(cx, h, "tempo-denominator", "8");
+    cx.run_until_parked();
+    wait_for_review(cx, h).await;
+    act(cx, h, |w, _| {
+        assert!(w.find("tempo-meter-note").visible());
+        assert_eq!(tempo_of(label(w, "tempo-summary")), song_tempo);
+    });
 }
 
 /// Holds `modifiers` while dragging from `from` towards `to`, without release.

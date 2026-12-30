@@ -24,6 +24,19 @@ catalog! { "tempo_analysis":
     pub(crate) const PREVIOUS_BAR = "Earlier bar", "앞 마디";
     pub(crate) const NEXT_BAR = "Later bar", "뒤 마디";
     const BAR = "First downbeat lands on bar {bar}", "첫 강박 도착 마디: {bar}";
+    const UNREACHABLE_BAR =
+        "The first downbeat can't land on bar {bar}. Choose another bar or first downbeat.",
+        "첫 강박은 {bar}마디에 놓을 수 없습니다. 다른 마디나 첫 박을 선택하세요.";
+    const DETECT_METER = "The file is counted in {file}. The song stays in {song}.",
+        "파일은 {file} 박자로 셉니다. 곡은 {song} 박자를 유지합니다.";
+    const EXTRACT_METER =
+        "The song is in {song} at bar {bar}. Extraction follows the song: each detected beat \
+         becomes one song beat, and {chosen} only guides detection.",
+        "{bar}마디의 곡 박자는 {song}입니다. 추출은 곡 박자를 따라 검출한 박 하나를 곡의 한 박으로 \
+         놓으며, 선택한 {chosen} 박자는 검출에만 씁니다.";
+    const SOURCE_CHANGED =
+        "The audio file changed after the analysis, so nothing was applied: {reason}",
+        "분석한 뒤 오디오 파일이 바뀌어 적용하지 않았습니다: {reason}";
     pub(crate) const WAVEFORM = "Waveform and detected beats", "파형과 검출한 박";
     const USES = "File tempo · Events: {events} · Tracks: {tracks}",
         "{tracks}개 트랙의 이벤트 {events}개에 파일 템포를 설정합니다.";
@@ -76,6 +89,32 @@ pub(crate) fn beat(locale: Locale, beat: usize, count: usize) -> String {
 
 pub(crate) fn bar(locale: Locale, bar: u64) -> String {
     sentence!(locale, BAR, bar)
+}
+
+pub(crate) fn unreachable_bar(locale: Locale, bar: u64) -> String {
+    sentence!(locale, UNREACHABLE_BAR, bar)
+}
+
+fn signature((numerator, denominator): (u8, u8)) -> String {
+    format!("{numerator}/{denominator}")
+}
+
+pub(crate) fn detect_meter(locale: Locale, file: (u8, u8), song: (u8, u8)) -> String {
+    let (file, song) = (signature(file), signature(song));
+    sentence!(locale, DETECT_METER, file, song)
+}
+
+pub(crate) fn extract_meter(locale: Locale, bar: u64, song: (u8, u8), chosen: (u8, u8)) -> String {
+    let (song, chosen) = (signature(song), signature(chosen));
+    sentence!(locale, EXTRACT_METER, song, bar, chosen)
+}
+
+/// Why the file of a finished review could not be applied.
+pub(crate) fn source_failure(locale: Locale, error: &foil_audio::TempoError) -> String {
+    match error {
+        foil_audio::TempoError::Source(reason) => sentence!(locale, SOURCE_CHANGED, reason),
+        error => failure(locale, error),
+    }
 }
 
 /// What applying a detected file tempo changes.

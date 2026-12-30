@@ -255,7 +255,7 @@ impl FoilApp {
             .export
             .running
             .as_ref()
-            .is_some_and(|run| !run.canceling)
+            .is_some_and(|run| !run.canceling.load(super::Relaxed))
     }
 
     pub(in crate::document) fn cancel_midi_export(&mut self, cx: &mut Context<Self>) -> bool {

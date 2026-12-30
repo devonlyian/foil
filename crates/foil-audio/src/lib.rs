@@ -117,6 +117,8 @@ pub(crate) enum ClipSource {
         channels: SourceChannels,
         source_start_ticks: u64,
         source_duration_ticks: u64,
+        /// The source is derived PCM placed on the song timeline, not a file.
+        virtual_pcm: bool,
     },
     Midi(Arc<piano::MidiScore>),
 }
@@ -269,6 +271,21 @@ pub trait SourceReader: Send {
         first_output_frame: u64,
         out: &mut [[f32; 2]],
     ) -> Result<usize, SourceError>;
+
+    /// `read_at` that gives up, returning `None`, once `cancelled` holds. Readers
+    /// that compute their samples check it between units of work. `None` is not a
+    /// failure, and the contents of `out` are then unspecified.
+    fn read_cancellable(
+        &mut self,
+        first_output_frame: u64,
+        out: &mut [[f32; 2]],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<usize>, SourceError> {
+        if cancelled() {
+            return Ok(None);
+        }
+        self.read_at(first_output_frame, out).map(Some)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

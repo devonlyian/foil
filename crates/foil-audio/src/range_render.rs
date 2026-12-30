@@ -220,11 +220,12 @@ impl RangeRender {
         if remaining == 0 {
             return Ok(None);
         }
+        let cancelled = || !wanted();
         let (skip, len) = loop {
-            if !wanted() {
+            if cancelled() {
                 return Err(RangeError::Cancelled);
             }
-            let Some(page) = self.reader.next_page().map_err(RangeError::Media)? else {
+            let Some(page) = self.reader.next_page(&cancelled)? else {
                 return Err(RangeError::Media(
                     "The offline reader ended before the requested range.".into(),
                 ));

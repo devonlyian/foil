@@ -416,12 +416,22 @@ impl ExportRun {
 
     /// Writes at least `min_frames` more frames, or up to the end. On failure everything
     /// unfinished is removed.
-    pub fn advance(mut self, min_frames: u64) -> Result<Self, ExportError> {
+    pub fn advance(self, min_frames: u64) -> Result<Self, ExportError> {
+        self.advance_cancellable(min_frames, || false)
+    }
+
+    /// `advance` that also stops inside a source read once `cancelled` holds. That is
+    /// `ExportError::Cancelled`, and removes everything unfinished like any failure.
+    pub fn advance_cancellable(
+        mut self,
+        min_frames: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, ExportError> {
         let target = self
             .done_frames()
             .saturating_add(min_frames)
             .min(self.total_frames());
-        match self.write_until(target) {
+        match self.write_until(target, &cancelled) {
             Ok(()) => Ok(self),
             Err(error) => {
                 let Self { writers, temp, .. } = self;
@@ -431,9 +441,13 @@ impl ExportRun {
         }
     }
 
-    fn write_until(&mut self, target: u64) -> Result<(), ExportError> {
+    fn write_until(
+        &mut self,
+        target: u64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), ExportError> {
         while self.done_frames() < target {
-            if self.render.next(|| true)?.is_none() {
+            if self.render.next(|| !cancelled())?.is_none() {
                 break;
             }
             for (index, writer) in self.writers.iter_mut().enumerate() {

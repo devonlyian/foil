@@ -1,8 +1,15 @@
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 
 use foil_audio::{
-    EXPORT_RATES_HZ, ExportDepth, ExportJob, ExportJournal, ExportRange, ExportSettings,
-    ExportSummary, peak_db,
+    EXPORT_RATES_HZ, ExportDepth, ExportError, ExportJob, ExportJournal, ExportRange,
+    ExportSettings, ExportSummary, peak_db,
 };
 use foil_dsp::loudness::LoudnessMeasurement;
 use foil_project::{
@@ -35,7 +42,7 @@ const DEPTHS: [ExportDepth; 3] = [ExportDepth::Pcm16, ExportDepth::Pcm24, Export
 const DEFAULT_RATE_HZ: u32 = 48_000;
 /// The choices of Auto tail, in seconds. Zero is off.
 const TAILS: [u32; 5] = [0, 2, 5, 10, 30];
-/// Audio per background step; progress and cancellation are checked between steps.
+/// Audio per background step; progress is reported between steps.
 const STEP_SECONDS: u64 = 10;
 /// Room for six and a half channels of a stem export: a list that scrolls cuts a row.
 const STEMS_HEIGHT: f32 = 122.;
@@ -75,7 +82,8 @@ struct Running {
     file: SharedString,
     done_frames: u64,
     total_frames: u64,
-    canceling: bool,
+    /// Also read by the render step in flight.
+    canceling: Arc<AtomicBool>,
     /// New, Open or Close was refused; the status says so in place of the file name.
     refused: bool,
 }
@@ -452,11 +460,12 @@ impl FoilApp {
     ) {
         let origin = self.session.origin();
         let step_frames = u64::from(job.rate_hz()) * STEP_SECONDS;
+        let canceling = Arc::new(AtomicBool::new(false));
         self.document.export.running = Some(Running {
             file: file.clone(),
             done_frames: 0,
             total_frames: job.frame_count(),
-            canceling: false,
+            canceling: Arc::clone(&canceling),
             refused: false,
         });
         self.document.export.outcome = None;
@@ -496,11 +505,22 @@ impl FoilApp {
                             };
                         }
                         Step::Continue => {
+                            let cancel = Arc::clone(&canceling);
                             match cx
-                                .background_spawn(async move { run.advance(step_frames) })
+                                .background_spawn(async move {
+                                    run.advance_cancellable(step_frames, || cancel.load(Relaxed))
+                                })
                                 .await
                             {
                                 Ok(next) => run = next,
+                                Err(ExportError::Cancelled) => {
+                                    break Outcome::Finished(m::EXPORT_CANCELED.into());
+                                }
+                                Err(error) if canceling.load(Relaxed) => {
+                                    break Outcome::Failed(
+                                        notice!(m::export_cancel_error, captured_file = file => ref, error = error => detail),
+                                    );
+                                }
                                 Err(error) => {
                                     break Outcome::Failed(
                                         notice!(m::export_file_error, captured_file = file => ref, error = error => detail),
@@ -533,7 +553,7 @@ impl FoilApp {
         let Some(running) = &mut self.document.export.running else {
             return Step::Stale;
         };
-        if running.canceling {
+        if running.canceling.load(Relaxed) {
             return Step::Cancel;
         }
         running.done_frames = done_frames;
@@ -592,9 +612,8 @@ impl FoilApp {
             return;
         }
         if let Some(running) = &mut self.document.export.running
-            && !running.canceling
+            && !running.canceling.swap(true, Relaxed)
         {
-            running.canceling = true;
             cx.notify();
         }
     }
@@ -607,7 +626,8 @@ impl FoilApp {
             return self.midi_export_feedback(stage, compact, cx);
         }
         if let Some(running) = &export.running {
-            let label: SharedString = if running.canceling {
+            let canceling = running.canceling.load(Relaxed);
+            let label: SharedString = if canceling {
                 m::EXPORT_CANCELING.text(cx).into()
             } else {
                 let progress = m::exporting(
@@ -622,7 +642,7 @@ impl FoilApp {
                     progress.into()
                 }
             };
-            let action: SharedString = if running.canceling {
+            let action: SharedString = if canceling {
                 m::EXPORT_CANCELING.text(cx).into()
             } else if running.refused {
                 m::EXPORT_BLOCKS.text(cx).into()
@@ -633,7 +653,7 @@ impl FoilApp {
             };
             // Preserve the percentage and Cancel. Filenames can truncate, but the refusal
             // explains a blocked action and must remain readable.
-            let tip: SharedString = if running.canceling || running.refused {
+            let tip: SharedString = if canceling || running.refused {
                 action.clone()
             } else {
                 m::exporting_file(crate::messages::Locale::get(cx), &running.file).into()
@@ -657,7 +677,7 @@ impl FoilApp {
                     .child(action)
                     .into_any_element(),
             ];
-            if !running.canceling {
+            if !canceling {
                 items.push(
                     div()
                         .id("export-percent")
@@ -679,7 +699,7 @@ impl FoilApp {
                 }
                 .flex_none()
                 .tab_stop(true)
-                .disabled(running.canceling)
+                .disabled(canceling)
                 .on_click(cx.listener(|app, _, _, cx| app.cancel_export(cx)))
                 .into_any_element(),
             );

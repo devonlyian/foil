@@ -157,6 +157,7 @@ mod tests {
                 channels: SourceChannels::Stereo,
                 source_start_ticks: 0,
                 source_duration_ticks: range.end - range.start,
+                virtual_pcm: false,
             },
             range_ticks: range,
             fades: FadePlan::default(),

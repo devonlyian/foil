@@ -3,6 +3,7 @@ use std::{
     fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
     io,
+    ops::Range,
     sync::Arc,
 };
 
@@ -15,8 +16,9 @@ use foil_project::{
         Channel, ChannelId, ClipId, DeviceId, Material, MediaSource, Param, PcmFormat, Session,
         SourceInfo,
         print::{PrintPart, PrintPoint},
+        timing::AudioWarp,
     },
-    time::Time,
+    time::{TICKS_PER_SECOND, Time},
 };
 
 use crate::{
@@ -26,6 +28,8 @@ use crate::{
     piano::MidiScore,
     routing::{Bus, DeviceCurves, Insert, Node, RoutingPlan, Send},
 };
+
+mod warp;
 
 pub(crate) fn structure(session: &Session) -> StructureKey {
     StructureKey {
@@ -176,11 +180,32 @@ impl SessionMix {
                         .source_time_range()
                         .filter(|range| range.start < range.end && range.end <= duration)
                         .ok_or(AudioError::Plan(INVALID_SOURCE_RANGE))?;
+                    let warp = session.audio_warp(clip)?;
+                    let mut key = media;
+                    let mut offset = range.start.ticks();
+                    let mut length = duration.ticks();
+                    let virtual_pcm = !warp.is_identity();
+                    if virtual_pcm {
+                        let source = match clip.take_id() {
+                            Some(id) => session
+                                .take(id)
+                                .ok_or(AudioError::Plan(INVALID_SOURCE_RANGE))?
+                                .source_time_range(),
+                            None => Time::ZERO..duration,
+                        };
+                        let start = clip
+                            .time_range()
+                            .ok_or(AudioError::Plan(INVALID_SOURCE_RANGE))?
+                            .start;
+                        (key, offset, length) =
+                            sources.register_warp(media, warp, source, start)?;
+                    }
                     ClipSource::Wav {
-                        media,
+                        media: key,
                         channels,
-                        source_start_ticks: range.start.ticks(),
-                        source_duration_ticks: duration.ticks(),
+                        source_start_ticks: offset,
+                        source_duration_ticks: length,
+                        virtual_pcm,
                     }
                 }
                 Material::Midi(phrase) => {
@@ -562,13 +587,70 @@ impl SessionMix {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VirtualPcm {
+    warp: AudioWarp,
+    source: Range<Time>,
+}
+
+fn virtual_bounds(warp: &AudioWarp, source: &Range<Time>) -> Result<Range<i128>, AudioError> {
+    let ticks = |at: Time| {
+        let value = (warp.song_seconds(at.seconds()) * TICKS_PER_SECOND as f64).round();
+        if !(-(u64::MAX as f64)..u64::MAX as f64).contains(&value) {
+            return Err(AudioError::Plan(INVALID_SOURCE_RANGE));
+        }
+        Ok(value as i128)
+    };
+    let bounds = ticks(source.start)?..ticks(source.end)?;
+    if bounds.is_empty() {
+        return Err(AudioError::Plan(INVALID_SOURCE_RANGE));
+    }
+    Ok(bounds)
+}
+
 #[derive(Default)]
 pub(crate) struct WavSources {
     media: HashMap<MediaKey, MediaSource>,
+    warps: HashMap<MediaKey, VirtualPcm>,
     require_online: bool,
 }
 
 impl WavSources {
+    fn register_warp(
+        &mut self,
+        original: MediaKey,
+        warp: AudioWarp,
+        source: Range<Time>,
+        start: Time,
+    ) -> Result<(MediaKey, u64, u64), AudioError> {
+        let bounds = virtual_bounds(&warp, &source)?;
+        let offset = u64::try_from(i128::from(start.ticks()) - bounds.start)
+            .map_err(|_| AudioError::Plan(INVALID_SOURCE_RANGE))?;
+        let length = u64::try_from(bounds.end - bounds.start)
+            .map_err(|_| AudioError::Plan(INVALID_SOURCE_RANGE))?;
+        let pcm = VirtualPcm { warp, source };
+        let mut hash = DefaultHasher::new();
+        (b"foil-warp-v1", original, &pcm).hash(&mut hash);
+        let key = MediaKey {
+            id: original.id,
+            fingerprint: hash.finish(),
+        };
+        if self.media.contains_key(&key) {
+            if self.warps.get(&key) != Some(&pcm) {
+                return Err(AudioError::Plan("Conflicting virtual WAV sources."));
+            }
+        } else {
+            let file = self
+                .media
+                .get(&original)
+                .ok_or(AudioError::Plan(INVALID_SOURCE_RANGE))?
+                .clone();
+            self.media.insert(key, file);
+            self.warps.insert(key, pcm);
+        }
+        Ok((key, offset, length))
+    }
+
     pub(crate) fn require_online(mut self) -> Self {
         self.require_online = true;
         self
@@ -593,7 +675,9 @@ impl WavSources {
         self.media
             .values()
             .filter(|media| media.is_offline())
-            .count()
+            .map(MediaSource::id)
+            .collect::<HashSet<_>>()
+            .len()
     }
 
     pub(crate) fn same_source(&self, other: &Self, key: MediaKey) -> bool {
@@ -601,7 +685,9 @@ impl WavSources {
             .get(&key)
             .zip(other.media.get(&key))
             .is_some_and(|(a, b)| {
-                a.fingerprint() == b.fingerprint() && a.is_offline() == b.is_offline()
+                a.fingerprint() == b.fingerprint()
+                    && a.is_offline() == b.is_offline()
+                    && self.warps.get(&key) == other.warps.get(&key)
             })
     }
 }
@@ -699,16 +785,33 @@ impl SourceOpener for WavSources {
             let frames = Time::from_frames(info.total_frames(), info.rate_hz())
                 .and_then(|duration| duration.frame_at(output_hz))
                 .map_err(|reason| media_error(source, &reason))?;
+            let frames = if let Some(pcm) = self.warps.get(&media) {
+                let bounds = virtual_bounds(&pcm.warp, &pcm.source)?;
+                (crate::signed_frame_at(bounds.end, output_hz)
+                    - crate::signed_frame_at(bounds.start, output_hz)) as u64
+            } else {
+                frames
+            };
             return Ok(Box::new(SilentReader { frames }));
         }
         let wav =
             checked_wav(source.fingerprint()).map_err(|reason| media_error(source, &reason))?;
         let reader =
             RateReader::new(wav, output_hz).map_err(|reason| media_error(source, &reason))?;
-        Ok(Box::new(WavRateReader {
+        let reader = Box::new(WavRateReader {
             reader,
             source: source.clone(),
-        }))
+        });
+        if let Some(pcm) = self.warps.get(&media) {
+            return Ok(Box::new(warp::WarpReader::new(
+                reader,
+                pcm.warp.clone(),
+                source.fingerprint().channels(),
+                output_hz,
+                pcm.source.clone(),
+            )?));
+        }
+        Ok(reader)
     }
 }
 

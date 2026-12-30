@@ -1283,6 +1283,8 @@ pub enum EditError {
     InvalidMarker,
     #[error("Too many simultaneous audio layers on {0:?}. Turn off Play overlaps or move a clip.")]
     TooManyLayers(ChannelId),
+    #[error("Clip {0:?} cannot stretch this far. Choose a closer tempo or Follow.")]
+    StretchRange(ClipId),
     #[error("The limiter at the end of mastering cannot be moved, removed or bypassed.")]
     MasteringLimiter,
     #[error("The project changed. Edit the automation again.")]

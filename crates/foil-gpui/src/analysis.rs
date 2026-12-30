@@ -2,7 +2,16 @@
 //! the channels cover each other. Results belong to the view. They are neither saved with the
 //! project nor part of Undo.
 
-use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    ops::Range,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 
 use foil_audio::{AnalysisError, AnalysisJob, AnalysisReport, ChannelAnalysis, ExportRange};
 use foil_dsp::analysis::{MixMeasurement, OCTAVES_HZ, STEPS_PER_SECOND, Spot, WINDOW_STEPS};
@@ -218,7 +227,15 @@ fn level(db: f32) -> f32 {
     (1. - db / FLOOR).clamp(0., 1.)
 }
 
-/// Measures in background steps. `progress` gets the measured frames after each step, and stops
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+/// Measures in background steps. Dropping the future stops the step in flight. `progress` gets the measured frames after each step, and stops
 /// the analysis without a result by returning `false`.
 pub(crate) async fn measure(
     job: AnalysisJob,
@@ -227,9 +244,13 @@ pub(crate) async fn measure(
 ) -> Result<Option<AnalysisReport>, AnalysisError> {
     let step_frames = u64::from(job.rate_hz()) * STEP_SECONDS;
     let mut run = cx.background_spawn(async move { job.start() }).await?;
+    let dropped = CancelOnDrop(Arc::default());
     while !run.is_complete() {
+        let cancel = Arc::clone(&dropped.0);
         run = cx
-            .background_spawn(async move { run.advance(step_frames) })
+            .background_spawn(async move {
+                run.advance_cancellable(step_frames, || cancel.load(Relaxed))
+            })
             .await?;
         if !progress(run.done_frames(), cx) {
             return Ok(None);

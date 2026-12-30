@@ -20,6 +20,7 @@ use crate::{
     frame_at,
     instrument::{EventKind, EventLayer, InstrumentScore, SourceEvent},
     piano::PreparedScore,
+    range_render::RangeError,
     render::{Coefficients, Gate, RenderPipe, Signals},
     signed_frame_at,
 };
@@ -396,17 +397,25 @@ impl Prepared {
                         channels,
                         source_start_ticks,
                         source_duration_ticks,
+                        virtual_pcm,
                     } => {
                         // Adjacent slices round the same source origin, so their
                         // boundary selects the same source frame on either side.
-                        let origin = signed_frame_at(
-                            i128::from(clip.range_ticks.start) - i128::from(*source_start_ticks),
-                            rate_hz,
-                        );
+                        let origin_ticks =
+                            i128::from(clip.range_ticks.start) - i128::from(*source_start_ticks);
+                        let origin = signed_frame_at(origin_ticks, rate_hz);
+                        // Virtual PCM ends on the rounded song frame of its end, so
+                        // its length is the difference of the two absolute frames.
+                        let duration = if *virtual_pcm {
+                            let end = origin_ticks + i128::from(*source_duration_ticks);
+                            (signed_frame_at(end, rate_hz) - origin) as u64
+                        } else {
+                            frame_at(*source_duration_ticks, rate_hz)
+                        };
                         PreparedSource::Wav(Wav {
                             pcm: Pcm {
                                 origin,
-                                duration: frame_at(*source_duration_ticks, rate_hz),
+                                duration,
                                 media: *media,
                                 mono: *channels == SourceChannels::Mono,
                             },
@@ -564,9 +573,9 @@ impl Cursor {
         &mut self,
         page: &mut Page,
         cache: &mut Cache,
-        signals: &Signals,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(), ReadFailure> {
-        self.fill_limit(page, cache, signals, PAGE_FRAMES)
+        self.fill_limit(page, cache, cancelled, PAGE_FRAMES)
     }
 
     fn audible_at(&self) -> u64 {
@@ -591,27 +600,28 @@ impl Cursor {
         signals: &Signals,
         prime: bool,
     ) -> Result<(), ReadFailure> {
+        let epoch = self.request.epoch;
+        let generation = self.request.plan.controls.layout.id;
+        let cancelled =
+            || !signals.can_read(epoch) || signals.arrangement.load(Acquire) != generation;
         // Advance the new graph's delay lines before publishing its first audible page.
         // The callback must not repeat the guide while the new instrument starts.
         if prime && let Some(mut graphs) = self.request.routing.take() {
             let mut remaining = graphs.latency();
             while remaining != 0 {
-                if signals.arrangement.load(Acquire) != self.request.plan.controls.layout.id {
+                if cancelled() {
                     return Err(ReadFailure::Superseded);
                 }
                 self.fill_limit(
                     page,
                     cache,
-                    signals,
+                    &cancelled,
                     remaining.min(PAGE_FRAMES as u64) as usize,
                 )?;
                 if page.len == 0 {
                     break;
                 }
-                if !graphs.prime(page, self.request.plan.rate_hz, || {
-                    signals.can_read(self.request.epoch)
-                        && signals.arrangement.load(Acquire) == self.request.plan.controls.layout.id
-                }) {
+                if !graphs.prime(page, self.request.plan.rate_hz, || !cancelled()) {
                     self.request.routing = Some(graphs);
                     return Err(ReadFailure::Superseded);
                 }
@@ -619,14 +629,14 @@ impl Cursor {
             }
             self.request.routing = Some(graphs);
         }
-        self.fill(page, cache, signals)
+        self.fill(page, cache, &cancelled)
     }
 
     fn fill_limit(
         &mut self,
         page: &mut Page,
         cache: &mut Cache,
-        signals: &Signals,
+        cancelled: &dyn Fn() -> bool,
         max_frames: usize,
     ) -> Result<(), ReadFailure> {
         let req = &self.request;
@@ -689,7 +699,7 @@ impl Cursor {
             page.instrument_starts[track] = page.instrument_events.len();
             page.recovery_starts[track] = page.recovery_events.len();
             if let Some(Some(score)) = req.plan.instruments.get(track) {
-                if !signals.can_read(req.epoch) {
+                if cancelled() {
                     return Err(ReadFailure::Superseded);
                 }
                 let chase = self.chase[track]
@@ -716,8 +726,7 @@ impl Cursor {
                 scanned_until: &mut self.scanned_until[track],
                 cache,
                 opener: req.opener.as_ref(),
-                signals,
-                epoch: req.epoch,
+                cancelled,
                 rate_hz: req.plan.rate_hz,
             };
             read.fill(self.at, 0, first_len)?;
@@ -787,8 +796,7 @@ struct TrackPage<'a> {
     scanned_until: &'a mut u64,
     cache: &'a mut Cache,
     opener: &'a dyn SourceOpener,
-    signals: &'a Signals,
-    epoch: u64,
+    cancelled: &'a dyn Fn() -> bool,
     rate_hz: u32,
 }
 
@@ -848,7 +856,7 @@ impl TrackPage<'_> {
                         self.rate_hz,
                         range.start,
                         samples,
-                        (self.signals, self.epoch),
+                        self.cancelled,
                     )?;
                     let Some(blend) = voice.blend else {
                         fade(samples, &clip.output, wav, range.clone());
@@ -867,7 +875,7 @@ impl TrackPage<'_> {
                         self.rate_hz,
                         range.start,
                         samples,
-                        (self.signals, self.epoch),
+                        self.cancelled,
                     )?;
                     crossfade(samples, blend, !blend.left, range.start);
                 }
@@ -1083,10 +1091,9 @@ impl Cache {
         &mut self,
         opener: &dyn SourceOpener,
         media: MediaKey,
-        signals: &Signals,
-        epoch: u64,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(), ReadFailure> {
-        if !signals.can_read(epoch) {
+        if cancelled() {
             return Err(ReadFailure::Superseded);
         }
         if self.checked.insert(media) {
@@ -1105,9 +1112,9 @@ impl Cache {
         rate_hz: u32,
         first: u64,
         out: &mut [[f32; 2]],
-        (signals, epoch): (&Signals, u64),
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(), ReadFailure> {
-        self.check(opener, pcm.media, signals, epoch)?;
+        self.check(opener, pcm.media, cancelled)?;
         let source_at = (i128::from(first) - pcm.origin) as u64;
         let valid = (out.len() as u64).min(pcm.duration.saturating_sub(source_at)) as usize;
         self.copy(
@@ -1115,8 +1122,7 @@ impl Cache {
             ReaderKey(pcm.media, rate_hz),
             source_at..pcm.duration,
             &mut out[..valid],
-            signals,
-            epoch,
+            cancelled,
         )
     }
 
@@ -1126,13 +1132,12 @@ impl Cache {
         reader_key: ReaderKey,
         source: Range<u64>,
         mut out: &mut [[f32; 2]],
-        signals: &Signals,
-        epoch: u64,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(), ReadFailure> {
         let ReaderKey(media, rate_hz) = reader_key;
         let mut at = source.start;
         while !out.is_empty() {
-            if !signals.can_read(epoch) {
+            if cancelled() {
                 return Err(ReadFailure::Superseded);
             }
             let page_index = at / PAGE_FRAMES as u64;
@@ -1156,8 +1161,9 @@ impl Cache {
                 let first = page_index * PAGE_FRAMES as u64;
                 let capacity = (source.end - first).min(PAGE_FRAMES as u64) as usize;
                 let len = reader
-                    .read_at(first, &mut frames[..capacity])
-                    .map_err(|error| read_failure(media, error))?;
+                    .read_cancellable(first, &mut frames[..capacity], cancelled)
+                    .map_err(|error| read_failure(media, error))?
+                    .ok_or(ReadFailure::Superseded)?;
                 if len > capacity {
                     return Err(read_failure(media, "invalid source frame count"));
                 }
@@ -1371,7 +1377,8 @@ impl DiskPump {
             } else if !cursor.at_end
                 && let Some(mut page) = pipe.free.pop_front()
             {
-                match cursor.fill(&mut page, &mut self.cache, &self.signals) {
+                let signals = &self.signals;
+                match cursor.fill(&mut page, &mut self.cache, &|| !signals.can_read(epoch)) {
                     Ok(()) if self.signals.can_read(epoch) => Some(page),
                     Ok(()) | Err(ReadFailure::Superseded) => {
                         pipe.free.push_back(page);
@@ -1422,15 +1429,11 @@ impl DiskPump {
 pub(crate) struct PageReader {
     cursor: Cursor,
     cache: Cache,
-    signals: Signals,
     page: Box<Page>,
 }
 
 impl PageReader {
     pub fn range(plan: Arc<Prepared>, opener: Arc<dyn SourceOpener>, frames: Range<u64>) -> Self {
-        // This reader owns its gate, so nothing else can supersede or stop the epoch.
-        let signals = Signals::default();
-        signals.request(1, Gate::Running);
         let mut cursor = Cursor::new(ReadRequest {
             epoch: 1,
             end: ReadEnd::Until(frames.end),
@@ -1445,28 +1448,22 @@ impl PageReader {
         Self {
             cursor,
             cache: Cache::new(),
-            signals,
             page: Box::new(Page::new()),
         }
     }
 
     /// Returns `None` once the cursor reaches the end of the requested range or song.
-    pub fn next_page(&mut self) -> Result<Option<&Page>, String> {
+    pub fn next_page(&mut self, cancelled: &dyn Fn() -> bool) -> Result<Option<&Page>, RangeError> {
         let ReadEnd::Until(end) = self.cursor.request.end else {
             unreachable!()
         };
         if self.cursor.at >= end {
             return Ok(None);
         }
-        match self
-            .cursor
-            .fill(&mut self.page, &mut self.cache, &self.signals)
-        {
+        match self.cursor.fill(&mut self.page, &mut self.cache, cancelled) {
             Ok(()) => Ok(Some(&self.page)),
-            Err(ReadFailure::Media(_, message)) => Err(message),
-            Err(ReadFailure::Superseded) => {
-                Err("Offline rendering was interrupted while reading media.".into())
-            }
+            Err(ReadFailure::Media(_, message)) => Err(RangeError::Media(message)),
+            Err(ReadFailure::Superseded) => Err(RangeError::Cancelled),
         }
     }
 }
@@ -1584,7 +1581,7 @@ mod tests {
             ],
         )]);
         let mut reader = PageReader::range(Arc::clone(&prepared), Arc::new(Silence), 1000..4000);
-        let first = reader.next_page().unwrap().unwrap();
+        let first = reader.next_page(&|| false).unwrap().unwrap();
         assert!(
             first.spans.is_empty(),
             "the AU track must not render piano PCM"
@@ -1614,7 +1611,7 @@ mod tests {
         assert!(events.contains(&(0, Some([0x91, 65, 92]))));
         assert!(!events.contains(&(0, Some([0x81, 65, 0]))));
         assert!(events.contains(&(500, Some([0x81, 65, 0]))));
-        let second = reader.next_page().unwrap().unwrap();
+        let second = reader.next_page(&|| false).unwrap().unwrap();
         assert_eq!(second.first, 3048);
         assert_eq!(
             event_bytes(second.instrument_events(0).unwrap()),
@@ -1653,12 +1650,10 @@ mod tests {
             ],
             vec![CcInput::new(0, 74, 2, 37)],
         )]);
-        let signals = Signals::default();
-        signals.request(1, Gate::Running);
         let mut page = Page::new();
         let mut cache = Cache::new();
         let mut cursor = Cursor::new(instrument_request(Arc::clone(&prepared), 0, Some(100..300)));
-        assert!(cursor.fill(&mut page, &mut cache, &signals).is_ok());
+        assert!(cursor.fill(&mut page, &mut cache, &|| false).is_ok());
         assert_eq!((page.first, page.len, page.next), (0, 300, 100));
         assert_eq!(
             event_bytes(page.instrument_events(0).unwrap()),
@@ -1670,7 +1665,7 @@ mod tests {
             ]
         );
 
-        assert!(cursor.fill(&mut page, &mut cache, &signals).is_ok());
+        assert!(cursor.fill(&mut page, &mut cache, &|| false).is_ok());
         assert_eq!((page.first, page.len, page.next), (100, PAGE_FRAMES, 148));
         assert!(page.instrument_recovery(0).unwrap().is_empty());
         let events = event_bytes(page.instrument_events(0).unwrap());
@@ -1695,7 +1690,7 @@ mod tests {
         }
         assert!(events.is_empty());
 
-        assert!(cursor.fill(&mut page, &mut cache, &signals).is_ok());
+        assert!(cursor.fill(&mut page, &mut cache, &|| false).is_ok());
         let events = event_bytes(page.instrument_events(0).unwrap());
         assert_eq!(events[0], (52, Some([0x80, 62, 0])));
         assert_eq!(events[1], (152, None));
@@ -1710,13 +1705,13 @@ mod tests {
         );
 
         let mut exact = Cursor::new(instrument_request(prepared, 100, Some(100..356)));
-        assert!(exact.fill(&mut page, &mut cache, &signals).is_ok());
+        assert!(exact.fill(&mut page, &mut cache, &|| false).is_ok());
         assert_eq!(page.next, 100);
         assert_eq!(
             event_bytes(page.instrument_events(0).unwrap())[0],
             (0, Some([0xb0, 74, 37]))
         );
-        assert!(exact.fill(&mut page, &mut cache, &signals).is_ok());
+        assert!(exact.fill(&mut page, &mut cache, &|| false).is_ok());
         assert_eq!(
             event_bytes(page.instrument_events(0).unwrap())[0],
             (0, None)
@@ -1740,22 +1735,20 @@ mod tests {
         let mut cursor = Cursor::new(instrument_request(Arc::clone(&prepared), 1, Some(1..2)));
         let mut page = Page::new();
         let mut cache = Cache::new();
-        let signals = Signals::default();
-        signals.request(1, Gate::Running);
-        assert!(cursor.fill(&mut page, &mut cache, &signals).is_ok());
+        assert!(cursor.fill(&mut page, &mut cache, &|| false).is_ok());
         assert!(page.instrument_events(0).is_none());
         let first = page.instrument_events(1).unwrap();
         assert_eq!(first.len(), MAX_INSTRUMENT_PAGE_EVENTS - 1);
         assert_eq!(event_bytes(&first[..1]), [(0, Some([0xb0, 20, 90]))]);
 
-        assert!(cursor.fill(&mut page, &mut cache, &signals).is_ok());
+        assert!(cursor.fill(&mut page, &mut cache, &|| false).is_ok());
         assert!(page.instrument_events(0).is_none());
         let next = page.instrument_events(1).unwrap();
         assert_eq!(next.len(), MAX_INSTRUMENT_PAGE_EVENTS);
         assert_eq!(event_bytes(&next[..1]), [(0, None)]);
 
         let mut straight = Cursor::new(instrument_request(prepared, 0, None));
-        assert!(straight.fill(&mut page, &mut cache, &signals).is_ok());
+        assert!(straight.fill(&mut page, &mut cache, &|| false).is_ok());
         let first = page.instrument_events(0).unwrap();
         assert_eq!(first.len(), 16);
         assert_eq!(event_bytes(&first[..1]), [(0, Some([0xb0, 20, 90]))]);
@@ -1810,6 +1803,7 @@ mod tests {
                         channels: SourceChannels::Stereo,
                         source_start_ticks: 0,
                         source_duration_ticks: TICKS_PER_SECOND,
+                        virtual_pcm: false,
                     },
                 }],
             })
@@ -1903,6 +1897,7 @@ mod tests {
                 channels: SourceChannels::Stereo,
                 source_start_ticks: 0,
                 source_duration_ticks: (range.end - range.start) * frame,
+                virtual_pcm: false,
             },
         };
         let prepare = |play_overlaps| {
@@ -1923,14 +1918,12 @@ mod tests {
                 Arc::new(Coefficients::new(&mix, RATE)),
             ))
         };
-        let signals = Signals::default();
-        signals.request(1, Gate::Running);
         for play_overlaps in [false, true] {
             let mut request = instrument_request(prepare(play_overlaps), 50, Some(50..250));
             request.opener = Arc::new(Counting);
             let mut cursor = Cursor::new(request);
             let mut page = Page::new();
-            assert!(cursor.fill(&mut page, &mut Cache::new(), &signals).is_ok());
+            assert!(cursor.fill(&mut page, &mut Cache::new(), &|| false).is_ok());
             let mut covered = 0;
             for span in &page.spans {
                 assert_eq!(span.start, covered);
@@ -1964,5 +1957,140 @@ mod tests {
                 if play_overlaps { 50 } else { 0 }
             );
         }
+    }
+
+    /// Runs `interrupt` in the middle of each read, like a seek during a long tile.
+    struct Tiles(Arc<dyn Fn() + Send + Sync>);
+
+    impl SourceOpener for Tiles {
+        fn validate(&self, _: MediaKey) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn open(&self, _: MediaKey, _: u32) -> Result<Box<dyn SourceReader>, SourceError> {
+            Ok(Box::new(Self(Arc::clone(&self.0))))
+        }
+    }
+
+    impl SourceReader for Tiles {
+        fn read_at(&mut self, _: u64, out: &mut [[f32; 2]]) -> Result<usize, SourceError> {
+            out.fill([0.5; 2]);
+            Ok(out.len())
+        }
+
+        fn read_cancellable(
+            &mut self,
+            first: u64,
+            out: &mut [[f32; 2]],
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<Option<usize>, SourceError> {
+            (self.0)();
+            if cancelled() {
+                return Ok(None);
+            }
+            self.read_at(first, out).map(Some)
+        }
+    }
+
+    fn wav_plan(
+        start: u64,
+        source_start_ticks: u64,
+        source_duration_ticks: u64,
+        virtual_pcm: bool,
+    ) -> Arc<Prepared> {
+        let end = start - source_start_ticks + source_duration_ticks;
+        let tracks = [TrackPlan {
+            id: 1,
+            kind: crate::TrackKind::Audio,
+            play_overlaps: false,
+            clips: vec![ClipPlan {
+                id: 1,
+                layer: 0,
+                range_ticks: start..end,
+                fades: crate::FadePlan::default(),
+                source: ClipSource::Wav {
+                    media: MediaKey {
+                        id: 1,
+                        fingerprint: 1,
+                    },
+                    channels: SourceChannels::Stereo,
+                    source_start_ticks,
+                    source_duration_ticks,
+                    virtual_pcm,
+                },
+            }],
+        }];
+        let mix = MixState {
+            tracks: vec![TrackMix::default()],
+            clip_gains_db: vec![0.0],
+            ..MixState::default()
+        };
+        Arc::new(Prepared::new(
+            &tracks,
+            RATE,
+            Arc::new(Coefficients::new(&mix, RATE)),
+        ))
+    }
+
+    #[test]
+    fn tempo_map_a_read_cancelled_inside_a_tile_is_not_a_media_failure() {
+        use std::sync::atomic::AtomicBool;
+
+        let prepared = wav_plan(0, 0, TICKS_PER_SECOND, false);
+        let signals = Arc::new(Signals::default());
+        let seek = Arc::new(AtomicBool::new(true));
+        let opener = Arc::new(Tiles(Arc::new({
+            let (signals, seek) = (Arc::clone(&signals), Arc::clone(&seek));
+            move || {
+                if seek.swap(false, Acquire) {
+                    signals.request(2, Gate::Waiting);
+                }
+            }
+        })));
+        let (pipe, mut render) = pipes();
+        let mut disk = DiskPump::new(Arc::clone(&signals));
+        disk.set_pipe(Some(pipe));
+        let request = |epoch| ReadRequest {
+            epoch,
+            opener: opener.clone(),
+            ..instrument_request(Arc::clone(&prepared), 0, None)
+        };
+        signals.request(1, Gate::Waiting);
+        disk.set_request(Some(request(1)));
+        assert_eq!(disk.pump(), Ok(false));
+        assert!(render.ready.pop().is_err());
+
+        // The abandoned read must not have been cached as the source's samples.
+        disk.set_request(Some(request(2)));
+        assert_eq!(disk.pump(), Ok(true));
+        assert_eq!(render.ready.pop().unwrap().samples[0], [0.5; 2]);
+    }
+
+    #[test]
+    fn tempo_map_offline_cancellation_reaches_a_running_read() {
+        use std::sync::atomic::{AtomicBool, Ordering::Release};
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let opener = Tiles(Arc::new({
+            let cancel = Arc::clone(&cancel);
+            move || cancel.store(true, Release)
+        }));
+        let prepared = wav_plan(0, 0, TICKS_PER_SECOND, false);
+        let mut reader = PageReader::range(prepared, Arc::new(opener), 0..PAGE_FRAMES as u64);
+        assert!(matches!(
+            reader.next_page(&|| cancel.load(Acquire)),
+            Err(RangeError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn tempo_map_virtual_pcm_ends_on_the_rounded_song_frame() {
+        // The source starts 0.4 frames into the song and ends 10.8 frames into it.
+        let frame = TICKS_PER_SECOND / u64::from(RATE);
+        let origin = frame * 2 / 5;
+        let prepared = wav_plan(frame, frame - origin, frame * 52 / 5, true);
+        let mut reader = PageReader::range(prepared, Arc::new(Counting), 0..11);
+        let page = reader.next_page(&|| false).unwrap().unwrap();
+        assert_eq!(page.samples[10], [1., 10.]);
     }
 }

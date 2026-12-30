@@ -107,6 +107,14 @@ impl TempoJob {
         self.source.rate_hz()
     }
 
+    /// Checks that the file is still the one an analysis read, before its result is applied.
+    /// This reads the file system.
+    pub fn verify_source(source: &SourceInfo) -> Result<(), TempoError> {
+        checked_wav(source)
+            .map(drop)
+            .map_err(|error| failure(source, &error))
+    }
+
     /// Reads and analyzes the source. The frames of the estimate are positions in the file.
     /// `progress` rises from 0 to 1. Nothing is returned if the file changed in the meantime.
     pub fn run(
@@ -132,7 +140,7 @@ impl TempoJob {
             }
         };
         check()?;
-        let mut wav = checked_wav(&self.source).map_err(|error| self.failure(&error))?;
+        let mut wav = checked_wav(&self.source).map_err(|error| failure(&self.source, &error))?;
         let mut detector =
             BeatDetector::new(self.source.rate_hz(), self.numerator, self.denominator)?
                 .with_reference_bpm(self.reference_bpm)?;
@@ -146,7 +154,7 @@ impl TempoJob {
             let count = (self.frames.end - next).min(CHUNK_FRAMES as u64) as usize;
             let read = wav
                 .read_at(next, &mut samples[..count * channels])
-                .map_err(|error| self.failure(&error))?;
+                .map_err(|error| failure(&self.source, &error))?;
             if read != count {
                 return Err(TempoError::Source(format!(
                     "{}: the file ended early",
@@ -167,19 +175,19 @@ impl TempoJob {
         }
         check()?;
         let estimate = detector.finish()?.shifted(self.frames.start)?;
-        checked_wav(&self.source).map_err(|error| self.failure(&error))?;
+        Self::verify_source(&self.source)?;
         check()?;
         progress(1.);
         Ok(estimate)
     }
+}
 
-    /// Tells a file that is gone from one that cannot be read as it was.
-    fn failure(&self, error: &dyn std::fmt::Display) -> TempoError {
-        if matches!(self.source.path().try_exists(), Ok(false)) {
-            TempoError::Missing
-        } else {
-            TempoError::Source(format!("{}: {error}", self.source.path().display()))
-        }
+/// Tells a file that is gone from one that cannot be read as it was.
+fn failure(source: &SourceInfo, error: &dyn std::fmt::Display) -> TempoError {
+    if matches!(source.path().try_exists(), Ok(false)) {
+        TempoError::Missing
+    } else {
+        TempoError::Source(format!("{}: {error}", source.path().display()))
     }
 }
 

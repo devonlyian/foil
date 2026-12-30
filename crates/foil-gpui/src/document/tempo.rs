@@ -1,6 +1,7 @@
 //! The review of a detected or extracted tempo.
 //!
-//! Nothing reaches the song before Apply, which commits the exact draft that was previewed.
+//! Nothing reaches the song before Apply, which checks off the UI thread that the file is still
+//! the analyzed one and then commits the exact draft that was previewed.
 //! Closing the dialog drops the draft and cancels the job through its token.
 
 use std::{cell::Cell, collections::BTreeSet, ops::Range, rc::Rc, time::Instant};
@@ -12,7 +13,7 @@ use foil_project::{
         timing::{BeatAnchor, FileTiming, TimingChange, TimingEdit},
         versions::BranchId,
     },
-    time::{MeterChange, TempoPoint, Time},
+    time::{MIDI_PPQ, MeterChange, TempoPoint, Time, TimeError},
 };
 use gpui_kit::{
     base::FocusTrapElement as _,
@@ -89,8 +90,27 @@ struct Overview {
 struct Draft {
     edit: TimingEdit,
     impact: Notice,
-    /// The bar the first downbeat lands on, when extracting.
+}
+
+/// How the reviewed beats sit in bars.
+#[derive(Default)]
+struct Layout {
+    /// Indices of the beats that start a bar, in order: a bar of the song when extracting,
+    /// of the file when detecting.
+    downbeats: Arc<[usize]>,
+    /// Extraction only.
+    landing: Option<Landing>,
+    /// Which time signature counts, where the song's differs from the chosen one.
+    note: Option<Notice>,
+}
+
+/// Where extraction puts the beats, whether or not the draft can be made.
+#[derive(Clone, Copy)]
+struct Landing {
+    /// The bar the first downbeat lands on.
     bar: u64,
+    /// Typical quarter-note tempo the song would get.
+    bpm: f64,
 }
 
 enum Stage {
@@ -98,6 +118,7 @@ enum Stage {
     Reviewing {
         estimate: BeatEstimate,
         beats: Arc<[u64]>,
+        layout: Layout,
         draft: Result<Box<Draft>, Notice>,
     },
     Failed(Notice),
@@ -116,6 +137,8 @@ struct Dialog {
     overview: Option<Overview>,
     stage: Stage,
     token: Arc<AtomicBool>,
+    /// The check of the file that Apply waits for. Dropping it cancels that Apply.
+    verifying: Option<Task<()>>,
     wave_focus: FocusHandle,
     wave_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
@@ -184,6 +207,18 @@ fn failure(error: TempoError) -> Notice {
     Notice::formatted(move |locale| tm::failure(locale, &error))
 }
 
+fn timing(error: TimeError) -> Notice {
+    refused(EditError::InvalidTiming(error))
+}
+
+fn median(mut values: Vec<f64>) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let middle = values.len() / 2;
+    Some(*values.select_nth_unstable_by(middle, f64::total_cmp).1)
+}
+
 impl FoilApp {
     pub(crate) fn show_tempo_analysis(
         &mut self,
@@ -238,6 +273,7 @@ impl FoilApp {
             overview: None,
             stage: Stage::Analyzing(0),
             token: Arc::default(),
+            verifying: None,
             wave_focus: cx.focus_handle().tab_stop(true),
             wave_bounds: Rc::default(),
         }));
@@ -300,6 +336,7 @@ impl FoilApp {
         };
         dialog.token.store(true, Ordering::Relaxed);
         dialog.token = Arc::default();
+        dialog.verifying = None;
         cx.notify();
         let clip = dialog.pin.clip;
         let prepared = self
@@ -394,20 +431,48 @@ impl FoilApp {
     }
 
     fn review_tempo(&self, dialog: &mut Dialog, estimate: BeatEstimate) {
-        let draft = match dialog.operation {
-            TempoOperation::Detect => self.detect_draft(dialog, &estimate),
-            TempoOperation::Extract => self.extract_draft(dialog, &estimate),
+        dialog.verifying = None;
+        let (layout, draft) = match dialog.operation {
+            TempoOperation::Detect => (
+                self.detect_layout(dialog, &estimate),
+                self.detect_draft(dialog, &estimate),
+            ),
+            TempoOperation::Extract => self.extract_review(dialog, &estimate),
         };
         dialog.stage = Stage::Reviewing {
             beats: estimate.frames().into(),
             estimate,
+            layout,
             draft: draft.map(Box::new),
         };
     }
 
+    /// The file's own bars, counted in the chosen time signature.
+    fn detect_layout(&self, dialog: &Dialog, estimate: &BeatEstimate) -> Layout {
+        let downbeats = (estimate.first_downbeat()..estimate.frames().len())
+            .step_by(usize::from(dialog.meter.0))
+            .collect();
+        let tempo = self.session.tempo();
+        let song = self
+            .session
+            .clip(dialog.pin.clip)
+            .and_then(|clip| clip.time_range())
+            .and_then(|time| tempo.pulse_at(time.start).ok())
+            .map(|pulse| tempo.meter_at(pulse))
+            .map(|meter| (meter.numerator(), meter.denominator()));
+        let file = dialog.meter;
+        Layout {
+            downbeats,
+            landing: None,
+            note: song
+                .filter(|&song| song != file)
+                .map(|song| Notice::formatted(move |locale| tm::detect_meter(locale, file, song))),
+        }
+    }
+
     fn detect_draft(&self, dialog: &Dialog, estimate: &BeatEstimate) -> Result<Draft, Notice> {
         let beat_pulses = MeterChange::new(1, dialog.meter.0, dialog.meter.1)
-            .map_err(|error| refused(EditError::InvalidTiming(error)))?
+            .map_err(timing)?
             .beat_pulses();
         let anchors = estimate.frames()[estimate.first_downbeat()..]
             .iter()
@@ -417,7 +482,7 @@ impl FoilApp {
                     .map(|source| BeatAnchor::new(source, index * beat_pulses))
             })
             .collect::<Result<Arc<[_]>, _>>()
-            .map_err(|error| refused(EditError::InvalidTiming(error)))?;
+            .map_err(timing)?;
         let Pin { clip, media, .. } = dialog.pin;
         let edit = TimingEdit::new(
             &self.session,
@@ -453,26 +518,55 @@ impl FoilApp {
         Ok(Draft {
             edit,
             impact: Notice::formatted(move |locale| tm::detect_impact(locale, impact)),
-            bar: 0,
         })
     }
 
-    fn extract_draft(&self, dialog: &Dialog, estimate: &BeatEstimate) -> Result<Draft, Notice> {
-        let id = dialog.pin.clip;
+    /// The layout survives a refused draft, so that another bar or downbeat can be chosen.
+    fn extract_review(
+        &self,
+        dialog: &Dialog,
+        estimate: &BeatEstimate,
+    ) -> (Layout, Result<Draft, Notice>) {
+        let prepared = self.heard_beats(dialog, estimate).and_then(|beats| {
+            let layout = self.extract_layout(dialog, estimate, &beats)?;
+            Ok((beats, layout))
+        });
+        match prepared {
+            Ok((beats, layout)) => {
+                let draft = match layout.landing {
+                    Some(landing) => self.extract_draft(dialog.pin.clip, landing.bar, &beats),
+                    None => Err(failure(TempoError::Unmeasurable)),
+                };
+                (layout, draft)
+            }
+            Err(notice) => (Layout::default(), Err(notice)),
+        }
+    }
+
+    /// The song times at which the clip plays the beats now, from the first downbeat on.
+    fn heard_beats(&self, dialog: &Dialog, estimate: &BeatEstimate) -> Result<Vec<Time>, Notice> {
         let warp = self
             .session
-            .clip(id)
+            .clip(dialog.pin.clip)
             .and_then(|clip| clip.audio_warp())
             .ok_or_else(|| refused(EditError::ClipBounds))?;
-        let timing = |error| refused(EditError::InvalidTiming(error));
-        // The beats sound where the clip plays them now.
-        let beats = estimate.frames()[estimate.first_downbeat()..]
+        estimate.frames()[estimate.first_downbeat()..]
             .iter()
             .map(|&frame| {
                 Time::from_frames(frame, dialog.rate_hz).and_then(|source| warp.song_at(source))
             })
             .collect::<Result<Vec<_>, _>>()
-            .map_err(timing)?;
+            .map_err(timing)
+    }
+
+    /// Where extraction puts `beats`: one beat of the song's time signature each, whatever
+    /// time signature grouped the analysis.
+    fn extract_layout(
+        &self,
+        dialog: &Dialog,
+        estimate: &BeatEstimate,
+        beats: &[Time],
+    ) -> Result<Layout, Notice> {
         let first = *beats
             .first()
             .ok_or_else(|| failure(TempoError::Unmeasurable))?;
@@ -494,8 +588,51 @@ impl FoilApp {
                 }
             }
         };
-        let edit = TimingEdit::extract(&self.session, id, bar, &beats).map_err(refused)?;
+        let mut pulse = tempo.bar_start(bar).map_err(timing)?;
+        let mut downbeats = Vec::new();
+        let mut tempos = Vec::with_capacity(beats.len() - 1);
+        let mut differs = None;
+        for (index, &time) in beats.iter().enumerate() {
+            let meter = tempo.meter_at(pulse);
+            let position = tempo.position(pulse);
+            if position.beat() == 1 {
+                downbeats.push(estimate.first_downbeat() + index);
+            }
+            if differs.is_none() && (meter.numerator(), meter.denominator()) != dialog.meter {
+                differs = Some((position.bar(), (meter.numerator(), meter.denominator())));
+            }
+            let Some(&next) = beats.get(index + 1) else {
+                break;
+            };
+            let quarters = meter.beat_pulses() as f64 / MIDI_PPQ as f64;
+            tempos.push(60. * quarters / (next.seconds() - time.seconds()));
+            pulse = pulse
+                .checked_add(meter.beat_pulses())
+                .ok_or_else(|| timing(TimeError::Overflow))?;
+        }
+        let chosen = dialog.meter;
+        Ok(Layout {
+            downbeats: downbeats.into(),
+            landing: Some(Landing {
+                bar,
+                bpm: median(tempos).unwrap_or_else(|| estimate.bpm()),
+            }),
+            note: differs.map(|(bar, song)| {
+                Notice::formatted(move |locale| tm::extract_meter(locale, bar, song, chosen))
+            }),
+        })
+    }
 
+    fn extract_draft(&self, id: ClipId, bar: u64, beats: &[Time]) -> Result<Draft, Notice> {
+        let edit =
+            TimingEdit::extract(&self.session, id, bar, beats).map_err(|error| match error {
+                EditError::InvalidTiming(TimeError::InvalidTempo) => {
+                    Notice::formatted(move |locale| tm::unreachable_bar(locale, bar))
+                }
+                error => refused(error),
+            })?;
+
+        let tempo = self.session.tempo();
         let after = edit.song().tempo();
         let replaced = tempo
             .points()
@@ -522,7 +659,6 @@ impl FoilApp {
             impact: Notice::formatted(move |locale| {
                 tm::extract_impact(locale, replaced, total, shift, others)
             }),
-            bar,
         })
     }
 
@@ -650,15 +786,12 @@ impl FoilApp {
             return;
         };
         let Stage::Reviewing {
-            estimate, draft, ..
+            estimate, layout, ..
         } = &dialog.stage
         else {
             return;
         };
-        let shown = dialog
-            .bar
-            .or_else(|| draft.as_ref().ok().map(|draft| draft.bar));
-        let Some(shown) = shown else {
+        let Some(Landing { bar: shown, .. }) = layout.landing else {
             return;
         };
         dialog.bar = Some(if forward {
@@ -677,19 +810,69 @@ impl FoilApp {
         cx.notify();
         let ready = matches!(&dialog.stage, Stage::Reviewing { estimate, draft: Ok(_), .. }
             if estimate.downbeat_certain());
-        if !ready || window.window_handle() != self.window {
-            self.document.tempo.dialog = Some(dialog);
-            return;
+        if ready
+            && dialog.verifying.is_none()
+            && window.window_handle() == self.window
+            && self.tempo_applicable(&mut dialog)
+        {
+            let token = Arc::clone(&dialog.token);
+            let source = dialog.pin.source.clone();
+            let check = cx.background_spawn(async move { TempoJob::verify_source(&source) });
+            dialog.verifying = Some(cx.spawn_in(window, async move |view, cx| {
+                let verified = check.await;
+                view.update_in(cx, |app, window, cx| {
+                    app.commit_tempo_analysis(&token, verified, window, cx);
+                })
+                .ok();
+            }));
         }
+        self.document.tempo.dialog = Some(dialog);
+    }
+
+    /// Reports on the dialog why the reviewed draft can no longer be applied.
+    fn tempo_applicable(&self, dialog: &mut Dialog) -> bool {
         if !self.tempo_current(&dialog.pin) {
             dialog.stage = Stage::Failed(tm::CHANGED.into());
         } else if self.tempo_conflict() {
             if let Stage::Reviewing { draft, .. } = &mut dialog.stage {
                 *draft = Err(print_copy::BUSY.into());
             }
-        } else if let Stage::Reviewing {
-            draft: Ok(draft), ..
-        } = &dialog.stage
+        } else {
+            return true;
+        }
+        false
+    }
+
+    /// Commits the reviewed draft once the file has proved to be the analyzed one.
+    fn commit_tempo_analysis(
+        &mut self,
+        token: &Arc<AtomicBool>,
+        verified: Result<(), TempoError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut dialog) = self
+            .document
+            .tempo
+            .dialog
+            .take_if(|dialog| Arc::ptr_eq(&dialog.token, token))
+        else {
+            return;
+        };
+        cx.notify();
+        // This is the running task; it ends here.
+        if let Some(task) = dialog.verifying.take() {
+            task.detach();
+        }
+        if let Err(error) = verified {
+            dialog.stage = Stage::Failed(Notice::formatted(move |locale| {
+                tm::source_failure(locale, &error)
+            }));
+            self.document.trap.focus(window, cx);
+        } else if self.tempo_applicable(&mut dialog)
+            && let Stage::Reviewing {
+                draft: Ok(draft), ..
+            } = &dialog.stage
         {
             let edit = draft.edit.clone();
             // The dialog is out of the way while the edit updates the view behind it.
@@ -746,6 +929,7 @@ impl FoilApp {
             .overflow_y_scroll()
             .gap_2();
         let mut can_apply = false;
+        let verifying = dialog.verifying.is_some();
         let body = match &dialog.stage {
             Stage::Analyzing(percent) => body.child(line(
                 "tempo-progress",
@@ -767,9 +951,13 @@ impl FoilApp {
             Stage::Reviewing {
                 estimate,
                 beats,
+                layout,
                 draft,
             } => {
-                can_apply = draft.is_ok() && estimate.downbeat_certain();
+                can_apply = !verifying && draft.is_ok() && estimate.downbeat_certain();
+                let bpm = layout
+                    .landing
+                    .map_or_else(|| estimate.bpm(), |landing| landing.bpm);
                 let first = estimate.first_downbeat();
                 let meter = dialog.meter;
                 let mut numerators: Vec<u8> = (1..=NUMERATORS).collect();
@@ -787,14 +975,12 @@ impl FoilApp {
                 body.child(line(
                     "tempo-summary",
                     Role::Status,
-                    tm::summary(locale, estimate.bpm(), estimate.confidence()).into(),
+                    tm::summary(locale, bpm, estimate.confidence()).into(),
                 ))
-                .children(
-                    dialog
-                        .overview
-                        .as_ref()
-                        .map(|overview| self.tempo_waveform(dialog, overview, beats, first, p, cx)),
-                )
+                .children(dialog.overview.as_ref().map(|overview| {
+                    let marks = (first, Arc::clone(&layout.downbeats));
+                    self.tempo_waveform(dialog, overview, beats, marks, p, cx)
+                }))
                 .child(
                     row()
                         .gap_2()
@@ -867,31 +1053,26 @@ impl FoilApp {
                     pick_denominator,
                     cx,
                 ))
-                .children(
-                    (dialog.operation == TempoOperation::Extract)
-                        .then(|| {
-                            dialog
-                                .bar
-                                .or_else(|| draft.as_ref().ok().map(|draft| draft.bar))
-                        })
-                        .flatten()
-                        .map(|bar| {
-                            row()
-                                .gap_2()
-                                .child(
-                                    action("tempo-bar-previous", tm::PREVIOUS_BAR.text(cx))
-                                        .on_click(cx.listener(|app, _, _, cx| {
-                                            app.step_tempo_bar(false, cx);
-                                        })),
-                                )
-                                .child(line("tempo-bar", Role::Status, tm::bar(locale, bar).into()))
-                                .child(action("tempo-bar-next", tm::NEXT_BAR.text(cx)).on_click(
-                                    cx.listener(|app, _, _, cx| {
-                                        app.step_tempo_bar(true, cx);
-                                    }),
-                                ))
-                        }),
-                )
+                .children(layout.landing.map(|Landing { bar, .. }| {
+                    row()
+                        .gap_2()
+                        .child(
+                            action("tempo-bar-previous", tm::PREVIOUS_BAR.text(cx)).on_click(
+                                cx.listener(|app, _, _, cx| {
+                                    app.step_tempo_bar(false, cx);
+                                }),
+                            ),
+                        )
+                        .child(line("tempo-bar", Role::Status, tm::bar(locale, bar).into()))
+                        .child(action("tempo-bar-next", tm::NEXT_BAR.text(cx)).on_click(
+                            cx.listener(|app, _, _, cx| {
+                                app.step_tempo_bar(true, cx);
+                            }),
+                        ))
+                }))
+                .children(layout.note.as_ref().map(|note| {
+                    line("tempo-meter-note", Role::Status, note.render(cx)).text_color(p.warn)
+                }))
                 .child(match draft {
                     Ok(draft) => line("tempo-impact", Role::Status, draft.impact.render(cx))
                         .text_color(p.secondary),
@@ -942,6 +1123,7 @@ impl FoilApp {
                                 .child(
                                     action("tempo-apply", tm::APPLY.text(cx))
                                         .primary()
+                                        .loading(verifying)
                                         .disabled(!can_apply)
                                         .on_click(cx.listener(|app, _, window, cx| {
                                             app.apply_tempo_analysis(window, cx);
@@ -959,13 +1141,12 @@ impl FoilApp {
         dialog: &Dialog,
         overview: &Overview,
         beats: &Arc<[u64]>,
-        first: usize,
+        (first, downbeats): (usize, Arc<[usize]>),
         p: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let overview = overview.clone();
         let beats = Arc::clone(beats);
-        let numerator = usize::from(dialog.meter.0);
         let clip = (dialog.operation == TempoOperation::Detect).then(|| dialog.clip_frames.clone());
         let stored = Rc::clone(&dialog.wave_bounds);
         div()
@@ -1003,7 +1184,7 @@ impl FoilApp {
                             bounds,
                             &overview,
                             &beats,
-                            (first, numerator),
+                            (first, &downbeats),
                             clip.as_ref(),
                             p,
                         );
@@ -1019,7 +1200,7 @@ fn paint_overview(
     bounds: Bounds<Pixels>,
     overview: &Overview,
     beats: &[u64],
-    (first, numerator): (usize, usize),
+    (first, downbeats): (usize, &[usize]),
     clip: Option<&Range<u64>>,
     p: Palette,
 ) {
@@ -1054,10 +1235,9 @@ fn paint_overview(
         ));
     }
     for (index, &beat) in beats.iter().enumerate() {
-        let downbeat = index >= first && (index - first).is_multiple_of(numerator);
         let (height, width, color) = if index == first {
             (bounds.size.height, pixel * 2., p.accent)
-        } else if downbeat {
+        } else if downbeats.binary_search(&index).is_ok() {
             (bounds.size.height, pixel, p.value)
         } else {
             (bounds.size.height / 4., pixel, p.value)

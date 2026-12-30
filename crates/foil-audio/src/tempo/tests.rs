@@ -118,6 +118,27 @@ fn tempo_map_analysis_stops_when_cancelled() {
 }
 
 #[test]
+fn tempo_map_review_source_check_tells_changed_from_missing() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("click.wav");
+    let (session, _) = song(&path);
+    let source = session.media_sources()[0].fingerprint().clone();
+    assert_eq!(TempoJob::verify_source(&source), Ok(()));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&[0; 4])
+        .unwrap();
+    assert!(matches!(
+        TempoJob::verify_source(&source),
+        Err(TempoError::Source(_))
+    ));
+    fs::remove_file(&path).unwrap();
+    assert_eq!(TempoJob::verify_source(&source), Err(TempoError::Missing));
+}
+
+#[test]
 fn tempo_map_analysis_reports_a_missing_file() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("click.wav");

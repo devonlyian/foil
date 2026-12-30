@@ -35,6 +35,10 @@ catalog! { "import":
     pub(crate) const UNKNOWN_TEMPO =
         "No file tempo — only the start follows",
         "파일 템포가 없어 시작 위치만 따라갑니다";
+    pub(crate) const UNKNOWN_TEMPO_FIXED =
+        "No file tempo — this track does not follow the song tempo",
+        "파일 템포가 없으며, 이 트랙은 곡 템포를 따라가지 않습니다";
+    const ADJUSTED_TEMPO = "Use {bpm} BPM · adjusted", "{bpm} BPM 사용 · 조정한 값";
     const METADATA_TEMPO = "{bpm} BPM · from the file", "{bpm} BPM · 파일 정보";
     const NAMED_TEMPO = "Use {bpm} BPM · from the file name", "{bpm} BPM 사용 · 파일 이름";
     const ONE_BAR_TEMPO = "Use {bpm} BPM · {bars} bar", "{bpm} BPM 사용 · {bars}마디";
@@ -165,6 +169,9 @@ pub(crate) fn use_tempo(locale: Locale, bpm: f64, bars: Option<u8>) -> String {
         Some(bars @ 1) => sentence!(locale, ONE_BAR_TEMPO, bpm, bars),
         Some(bars) => sentence!(locale, BARS_TEMPO, bpm, bars),
     }
+}
+pub(crate) fn adjusted_tempo(locale: Locale, bpm: f64) -> String {
+    sentence!(locale, ADJUSTED_TEMPO, bpm = rounded(bpm))
 }
 pub(crate) fn position_error(locale: Locale, error: &impl std::fmt::Display) -> String {
     sentence!(locale, POSITION_FAILED, error)

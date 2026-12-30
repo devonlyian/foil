@@ -10,7 +10,7 @@ use foil_project::{
         timing::{AudioPlacement, AudioTempo, FileTiming, Marker, MarkerBase},
         versions::{PassagePlacement, SongSnapshot},
     },
-    time::{TempoMap, TempoRate, Time, Transition},
+    time::{MIDI_PPQ, MeterChange, TempoMap, TempoPoint, TempoRate, Time, Transition},
 };
 use std::ops::Range;
 
@@ -327,6 +327,9 @@ catalog! { "changes":
     pub(super) const NO_FILE_TEMPO = "No file tempo", "파일 템포 없음";
     pub(super) const DETECTED_BEATS = "Detected beats · {count}", "감지한 박 · {count}개";
     pub(super) const RECORDED_TEMPO = "Recorded tempo map", "녹음 템포 맵";
+    pub(super) const RECORDED_ANCHOR =
+        "{label} · source {source}s at song {song}s",
+        "{label} · 원본 {source}초 = 곡 {song}초";
     pub(super) const STRETCH_NEW_TRACKS =
         "Stretch audio files to song tempo",
         "새 트랙의 오디오를 곡 템포에 맞추기";
@@ -877,19 +880,129 @@ fn source_label(source: ClipSource) -> String {
     }
 }
 
-fn file_timing_label(locale: Locale, timing: Option<&FileTiming>) -> String {
+/// A tempo point with the shape of its segment. Curves name their bend, and cut curves their
+/// slice, so two different ones don't read alike.
+fn point_label(locale: Locale, point: Option<&TempoPoint>) -> String {
+    let Some(point) = point else {
+        return NO_TEMPO_POINT.in_locale(locale).into();
+    };
+    let bpm = round_bpm(point.rate().bpm());
+    let (bend, end, slice) = match point.transition() {
+        Transition::Hold => return format!("{bpm} BPM"),
+        Transition::Ramp { bend, end } => (bend, end, None),
+        Transition::Section {
+            bend,
+            from_ppb,
+            to_ppb,
+            end,
+        } => (bend, Some(end), Some([from_ppb, to_ppb])),
+    };
+    let shape = match (
+        bend,
+        slice.map(|slice| slice.map(|ppb| f64::from(ppb) / 1e7)),
+    ) {
+        (0, _) => LINEAR.in_locale(locale).to_owned(),
+        (_, None) => format!("{} {bend:+}", CURVE.in_locale(locale)),
+        (_, Some([from, to])) => {
+            format!("{} {bend:+} ({from}–{to}%)", CURVE.in_locale(locale))
+        }
+    };
+    match end {
+        Some(end) => format!("{bpm} → {} BPM · {shape}", round_bpm(end.bpm())),
+        None => format!("{bpm} BPM · {shape}"),
+    }
+}
+
+fn meter_label(locale: Locale, meter: Option<&MeterChange>) -> String {
+    meter.map_or_else(
+        || NO_METER_CHANGE.in_locale(locale).into(),
+        |meter| format!("{}/{}", meter.numerator(), meter.denominator()),
+    )
+}
+
+/// The first tempo point, or else time signature, where `map` differs from `other`.
+fn map_difference(locale: Locale, map: &TempoMap, other: &TempoMap) -> Option<String> {
+    let (first, differing) = differences(map.points(), other.points(), |point| point.pulse());
+    if let Some(pulse) = first {
+        let point = map.points().iter().find(|point| point.pulse() == pulse);
+        let at = messages::transport::loop_position(map, pulse as f64 / MIDI_PPQ as f64);
+        let value = format!("{at} {}", point_label(locale, point));
+        return Some(with_more(locale, value, differing));
+    }
+    let (first, differing) = differences(map.meters(), other.meters(), |meter| meter.bar());
+    let bar = first?;
+    let meter = map.meters().iter().find(|meter| meter.bar() == bar);
+    let value = format!("{bar}.1 {}", meter_label(locale, meter));
+    Some(with_more(locale, value, differing))
+}
+
+/// Names a file clock. Detected beats and recorded maps are too long to list, so one that
+/// differs from `other` of its kind also names the first difference.
+fn file_timing_label(
+    locale: Locale,
+    timing: Option<&FileTiming>,
+    other: Option<&FileTiming>,
+) -> String {
     match timing {
         None => NO_FILE_TEMPO.in_locale(locale).into(),
         Some(FileTiming::Constant(rate)) => format!("{} BPM", round_bpm(rate.bpm())),
         Some(FileTiming::Grid(beats)) => {
             let count = beats.len();
-            sentence!(locale, DETECTED_BEATS, count)
+            let label = sentence!(locale, DETECTED_BEATS, count);
+            let Some(FileTiming::Grid(others)) = other else {
+                return label;
+            };
+            let mut differing =
+                (0..beats.len().max(others.len())).filter(|&ix| beats.get(ix) != others.get(ix));
+            let Some((ix, beat)) = differing.next().and_then(|ix| Some((ix, beats.get(ix)?)))
+            else {
+                return label;
+            };
+            let value = format!(
+                "{label} · #{} {:.5}s = {}♩",
+                ix + 1,
+                beat.source().seconds(),
+                beat.pulse() as f64 / MIDI_PPQ as f64
+            );
+            with_more(locale, value, 1 + differing.count())
         }
-        Some(FileTiming::Recorded { .. }) => RECORDED_TEMPO.in_locale(locale).into(),
+        Some(FileTiming::Recorded {
+            map,
+            song_start,
+            source_start,
+        }) => {
+            let mut label = RECORDED_TEMPO.in_locale(locale).to_owned();
+            let Some(FileTiming::Recorded {
+                map: other_map,
+                song_start: other_song,
+                source_start: other_source,
+            }) = other
+            else {
+                return label;
+            };
+            if (song_start, source_start) != (other_song, other_source) {
+                let [source, song] = [source_start, song_start].map(|time| time.seconds());
+                label = sentence!(
+                    locale,
+                    RECORDED_ANCHOR,
+                    label,
+                    source = format_args!("{source:.5}"),
+                    song = format_args!("{song:.5}"),
+                );
+            }
+            match map_difference(locale, map, other_map) {
+                Some(difference) => format!("{label} · {difference}"),
+                None => label,
+            }
+        }
     }
 }
 
-fn placement_label(locale: Locale, placement: &AudioPlacement) -> String {
+fn placement_label(
+    locale: Locale,
+    placement: &AudioPlacement,
+    other: Option<&AudioPlacement>,
+) -> String {
     let source = placement.source();
     let mut label = format!(
         "{:.3}–{:.3}s · {}×",
@@ -899,7 +1012,8 @@ fn placement_label(locale: Locale, placement: &AudioPlacement) -> String {
     );
     if let Some(timing) = placement.take_timing() {
         label.push_str(" · ");
-        label.push_str(&file_timing_label(locale, Some(timing)));
+        let other = other.and_then(AudioPlacement::take_timing);
+        label.push_str(&file_timing_label(locale, Some(timing), other));
     }
     label
 }
@@ -919,39 +1033,22 @@ pub(super) fn value(
     locale: Locale,
 ) -> String {
     let key = change.key();
+    // The other side's value, for what is only told apart by its difference.
+    let other = [change.before(), change.after()]
+        .into_iter()
+        .flatten()
+        .map(|other| &other.value)
+        .find(|value| **value != side.value);
     match &side.value {
         MusicValue::Tempo(points) => {
             let (first, differing) = first_difference(change);
             let point = first.and_then(|pulse| points.iter().find(|point| point.pulse() == pulse));
-            let value = point.map_or_else(
-                || NO_TEMPO_POINT.in_locale(locale).to_owned(),
-                |point| {
-                    let bpm = round_bpm(point.rate().bpm());
-                    let (bend, end) = match point.transition() {
-                        Transition::Hold => return format!("{bpm} BPM"),
-                        Transition::Ramp { bend, end } => (bend, end),
-                        Transition::Section { bend, end, .. } => (bend, Some(end)),
-                    };
-                    let shape = if bend == 0 { LINEAR } else { CURVE }.in_locale(locale);
-                    match end {
-                        Some(end) => {
-                            format!("{bpm} → {} BPM · {shape}", round_bpm(end.bpm()))
-                        }
-                        None => format!("{bpm} BPM · {shape}"),
-                    }
-                },
-            );
-            with_more(locale, value, differing)
+            with_more(locale, point_label(locale, point), differing)
         }
         MusicValue::Meter(meters) => {
             let (first, differing) = first_difference(change);
-            let value = first
-                .and_then(|bar| meters.iter().find(|meter| meter.bar() == bar))
-                .map_or_else(
-                    || NO_METER_CHANGE.in_locale(locale).to_owned(),
-                    |meter| format!("{}/{}", meter.numerator(), meter.denominator()),
-                );
-            with_more(locale, value, differing)
+            let meter = first.and_then(|bar| meters.iter().find(|meter| meter.bar() == bar));
+            with_more(locale, meter_label(locale, meter), differing)
         }
         MusicValue::Markers(markers) => {
             let (first, differing) = first_difference(change);
@@ -1141,8 +1238,20 @@ pub(super) fn value(
         }
         .in_locale(locale)
         .into(),
-        MusicValue::FileTiming(timing) => file_timing_label(locale, timing.as_ref()),
-        MusicValue::Placement(placement) => placement_label(locale, placement),
+        MusicValue::FileTiming(timing) => {
+            let other = match other {
+                Some(MusicValue::FileTiming(other)) => other.as_ref(),
+                _ => None,
+            };
+            file_timing_label(locale, timing.as_ref(), other)
+        }
+        MusicValue::Placement(placement) => {
+            let other = match other {
+                Some(MusicValue::Placement(other)) => Some(other),
+                _ => None,
+            };
+            placement_label(locale, placement, other)
+        }
         MusicValue::Position => side.range.as_ref().map_or_else(
             || "—".into(),
             |span| {
@@ -1201,5 +1310,76 @@ pub(super) fn value(
             MusicChangeKey::Cc(_, CcProperty::Value) => point.value.to_string(),
             _ => format!("CC{} · {}", point.controller, point.value),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use foil_project::session::timing::BeatAnchor;
+
+    use super::*;
+
+    fn rate(bpm: f64) -> TempoRate {
+        TempoRate::from_bpm(bpm).unwrap()
+    }
+
+    #[test]
+    fn tempo_map_review_compare_labels_separate_bends_and_sections() {
+        let ramp = |bend| Transition::Ramp {
+            bend,
+            end: Some(rate(60.)),
+        };
+        let section = |from_ppb, to_ppb| Transition::Section {
+            bend: 30,
+            from_ppb,
+            to_ppb,
+            end: rate(60.),
+        };
+        let labels = [
+            ramp(0),
+            ramp(30),
+            ramp(-30),
+            ramp(70),
+            section(0, 500_000_000),
+            section(500_000_000, 1_000_000_000),
+        ]
+        .map(|transition| {
+            let point = TempoPoint::new(0, rate(120.), transition);
+            point_label(Locale::En, Some(&point))
+        });
+        let distinct: HashSet<_> = labels.iter().collect();
+        assert_eq!(distinct.len(), labels.len(), "{labels:?}");
+    }
+
+    #[test]
+    fn tempo_map_review_compare_labels_separate_file_clocks() {
+        let grid = |ticks| {
+            FileTiming::Grid(
+                [
+                    BeatAnchor::new(Time::ZERO, 0),
+                    BeatAnchor::new(Time::from_ticks(ticks), MIDI_PPQ),
+                ]
+                .into(),
+            )
+        };
+        let recorded = |bpm, ticks| FileTiming::Recorded {
+            map: TempoMap::new(
+                vec![TempoPoint::new(0, rate(bpm), Transition::Hold)],
+                vec![MeterChange::new(1, 4, 4).unwrap()],
+            )
+            .unwrap(),
+            song_start: Time::from_ticks(ticks),
+            source_start: Time::ZERO,
+        };
+        for (before, after) in [
+            (grid(14_112_000), grid(28_224_000)),
+            (recorded(120., 0), recorded(90., 0)),
+            (recorded(120., 0), recorded(120., 28_224_000)),
+        ] {
+            let label = |timing, other| file_timing_label(Locale::En, Some(timing), Some(other));
+            assert_ne!(label(&before, &after), label(&after, &before));
+        }
     }
 }

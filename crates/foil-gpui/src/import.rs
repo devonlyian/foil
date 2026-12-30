@@ -8,7 +8,7 @@ use std::{
 };
 
 use foil_project::{
-    session::{ChannelId, Command, ImportBatch, Placement, SourceInfo},
+    session::{ChannelId, Command, ImportBatch, Placement, SourceInfo, timing::AudioTempo},
     time::{TempoRate, Time},
 };
 use gpui_kit::{
@@ -111,7 +111,7 @@ struct CheckedFile {
     source: SourceInfo,
     /// Read from the file's own metadata.
     tempo: Option<TempoRate>,
-    /// Offered when neither the file nor the project knows the tempo.
+    /// Offered for a file new to the song that states no tempo.
     suggestion: Option<Suggestion>,
 }
 
@@ -130,7 +130,9 @@ impl CheckedFile {
 struct Suggestion {
     candidates: Vec<TempoCandidate>,
     index: usize,
-    /// The shown candidate after any halving or doubling.
+    /// Doublings of the shown candidate, negative for halvings.
+    octave: i32,
+    /// The shown candidate after `octave`.
     rate: TempoRate,
     approved: bool,
 }
@@ -141,19 +143,45 @@ impl Suggestion {
         Some(Self {
             candidates,
             index: 0,
+            octave: 0,
             rate,
             approved: false,
         })
     }
 
-    fn scaled(&self, factor: f64) -> Option<TempoRate> {
-        TempoRate::from_bpm(self.rate.bpm() * factor).ok()
+    /// The shown candidate after `octave` doublings, if that is still a tempo.
+    fn rate_at(&self, octave: i32) -> Option<TempoRate> {
+        TempoRate::from_bpm(self.candidates[self.index].rate.bpm() * 2_f64.powi(octave)).ok()
+    }
+
+    /// Offers another tempo, which needs its own approval.
+    fn offer(&mut self, octave: i32, rate: TempoRate) {
+        self.octave = octave;
+        self.rate = rate;
+        self.approved = false;
     }
 
     fn next(&mut self) {
         self.index = (self.index + 1) % self.candidates.len();
-        self.rate = self.candidates[self.index].rate;
-        self.approved = false;
+        self.offer(0, self.candidates[self.index].rate);
+    }
+
+    /// Takes the guesses for another position, keeping a reading the user picked.
+    fn reread(&mut self, candidates: Vec<TempoCandidate>) {
+        if candidates.is_empty() || candidates == self.candidates {
+            return;
+        }
+        let bars = self.candidates[self.index].bars;
+        let picked = self.index != 0 || self.octave != 0;
+        self.index = candidates
+            .iter()
+            .position(|candidate| picked && candidate.bars == bars)
+            .unwrap_or(0);
+        self.candidates = candidates;
+        match self.rate_at(self.octave) {
+            Some(rate) => self.rate = rate,
+            None => self.offer(0, self.candidates[self.index].rate),
+        }
     }
 }
 
@@ -527,16 +555,20 @@ impl FoilApp {
                     .time_at(request.target.beat)
                     .and_then(|at| map.pulse_at(at))
                     .unwrap_or(0); // An unreachable position is reported on submit.
-                for file in &mut files {
-                    let known = self.session.media_sources().iter().any(|media| {
-                        !media.is_offline()
-                            && media.file_timing().is_some()
-                            && *media.fingerprint() == file.source
-                    });
+                for ix in 0..files.len() {
+                    let (before, rest) = files.split_at_mut(ix);
+                    let file = &mut rest[0];
+                    let known =
+                        self.session.media_sources().iter().any(|media| {
+                            !media.is_offline() && *media.fingerprint() == file.source
+                        });
                     if known {
-                        // The tempo already set for this media applies to every use of it.
+                        // A file already in the song keeps the tempo it has there, even none:
+                        // the import would ignore another one.
                         file.tempo = None;
                     } else if file.tempo.is_none()
+                        // A repeated file takes the tempo approved on its first row.
+                        && !before.iter().any(|first| first.source == file.source)
                         && let Ok(length) =
                             Time::from_frames(file.source.total_frames(), file.source.rate_hz())
                     {
@@ -561,6 +593,7 @@ impl FoilApp {
                     }
                     .or_else(|| Some(self.focus.clone()));
                     self.import.trap.focus(window, cx);
+                    self.refresh_suggestions();
                     cx.notify();
                 } else {
                     self.confirm_import(window, cx);
@@ -658,11 +691,48 @@ impl FoilApp {
                 .and_then(|file| file.suggestion.as_mut())
         {
             edit(suggestion);
+            self.refresh_suggestions();
             cx.notify();
         }
     }
 
-    fn file_tempo_row(&self, ix: usize, file: &CheckedFile, cx: &mut Context<Self>) -> Div {
+    /// Reads each unapproved guess where its file would start: in a sequence, at the
+    /// projected end of the one before it.
+    fn refresh_suggestions(&mut self) {
+        let Some((request, ImportStage::Placing(dialog))) = &self.import.pending else {
+            return;
+        };
+        // A batch that cannot be placed keeps the guesses it has.
+        let Some(ranges) = self
+            .import_batch(request, dialog)
+            .ok()
+            .and_then(|batch| self.session.import_ranges(&batch).ok())
+        else {
+            return;
+        };
+        let map = self.session.tempo();
+        let Some((_, ImportStage::Placing(dialog))) = &mut self.import.pending else {
+            return;
+        };
+        for (file, range) in dialog.files.iter_mut().zip(ranges) {
+            if let Some(suggestion) = file.suggestion.as_mut().filter(|s| !s.approved)
+                && let Ok(pulse) = map.pulse_at(range.start)
+                && let Ok(length) =
+                    Time::from_frames(file.source.total_frames(), file.source.rate_hz())
+            {
+                suggestion.reread(tempo_candidates(&file.name, length.seconds(), map, pulse));
+            }
+        }
+    }
+
+    /// `fixed` is whether the file lands on a track that ignores the song tempo.
+    fn file_tempo_row(
+        &self,
+        ix: usize,
+        file: &CheckedFile,
+        fixed: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let locale = crate::messages::Locale::get(cx);
         let secondary = palette(cx).secondary;
         if let Some(rate) = file.tempo {
@@ -675,31 +745,41 @@ impl FoilApp {
         let Some(suggestion) = &file.suggestion else {
             return row();
         };
-        let bars = suggestion.candidates[suggestion.index].bars;
-        let scale = |id: &'static str, label: &'static str, factor: f64| {
-            let scaled = suggestion.scaled(factor);
+        let bpm = suggestion.rate.bpm();
+        // A halved or doubled guess is no longer what the name or the length says.
+        let offer = if suggestion.octave == 0 {
+            m::use_tempo(locale, bpm, suggestion.candidates[suggestion.index].bars)
+        } else {
+            m::adjusted_tempo(locale, bpm)
+        };
+        let scale = |id: &'static str, label: &'static str, step: i32| {
+            let octave = suggestion.octave + step;
+            let scaled = suggestion.rate_at(octave);
             button((id, ix), label)
                 .disabled(scaled.is_none())
                 .on_click(cx.listener(move |app, _, _, cx| {
                     if let Some(rate) = scaled {
-                        app.edit_suggestion(ix, |s| s.rate = rate, cx);
+                        app.edit_suggestion(ix, |s| s.offer(octave, rate), cx);
                     }
                 }))
         };
-        let halve = scale("import-tempo-half", "½×", 0.5);
-        let double = scale("import-tempo-double", "2×", 2.);
+        let halve = scale("import-tempo-half", "½×", -1);
+        let double = scale("import-tempo-double", "2×", 1);
+        let unknown = if fixed {
+            m::UNKNOWN_TEMPO_FIXED
+        } else {
+            m::UNKNOWN_TEMPO
+        }
+        .text(cx);
         row()
             .flex_wrap()
             .gap_1()
             .child(
-                button(
-                    ("import-tempo-use", ix),
-                    m::use_tempo(locale, suggestion.rate.bpm(), bars),
-                )
-                .selected(suggestion.approved)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.edit_suggestion(ix, |s| s.approved = !s.approved, cx);
-                })),
+                button(("import-tempo-use", ix), offer)
+                    .selected(suggestion.approved)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.edit_suggestion(ix, |s| s.approved = !s.approved, cx);
+                    })),
             )
             .child(halve)
             .child(double)
@@ -713,7 +793,15 @@ impl FoilApp {
                 )
             })
             .when(!suggestion.approved, |d| {
-                d.child(div().text_color(secondary).child(m::UNKNOWN_TEMPO.text(cx)))
+                d.child(
+                    div()
+                        .id(("import-tempo-unknown", ix))
+                        .test_support()
+                        .role(Role::Label)
+                        .aria_label(unknown)
+                        .text_color(secondary)
+                        .child(unknown),
+                )
             })
     }
 
@@ -871,6 +959,13 @@ impl FoilApp {
         } else {
             request.target.caption(&self.session, cx)
         };
+        // New tracks always follow the song; only a chosen track can be fixed.
+        let fixed = !dialog.separate
+            && request
+                .target
+                .channel
+                .and_then(|id| self.session.channel(id))
+                .is_some_and(|channel| channel.tempo_mode() == AudioTempo::Fixed);
         let locale = crate::messages::Locale::get(cx);
         let preview = self.import_batch(request, dialog).and_then(|batch| {
             self.session.import_ranges(&batch).map_err(|error| {
@@ -908,7 +1003,7 @@ impl FoilApp {
                             .aria_label(label.clone())
                             .child(label),
                     )
-                    .child(self.file_tempo_row(ix, file, cx))
+                    .child(self.file_tempo_row(ix, file, fixed, cx))
             })
             .collect::<Vec<_>>();
         let summary = m::placement(
@@ -956,6 +1051,7 @@ impl FoilApp {
                                                         &mut app.import.pending
                                                     {
                                                         dialog.separate = separate;
+                                                        app.refresh_suggestions();
                                                         cx.notify();
                                                     }
                                                 }))
@@ -1016,17 +1112,63 @@ impl FoilApp {
 
 #[cfg(test)]
 mod tests {
-    use foil_project::time::TempoMap;
+    use foil_project::time::{TempoMap, TempoPoint, TempoRate, Transition};
 
     use super::{Suggestion, tempo_candidates};
 
+    fn guess(seconds: f64, map: &TempoMap) -> Suggestion {
+        Suggestion::new(tempo_candidates("Bed.wav", seconds, map, 0)).unwrap()
+    }
+
+    fn offered(suggestion: &Suggestion) -> (f64, Option<u8>) {
+        let bars = suggestion.candidates[suggestion.index].bars;
+        (suggestion.rate.bpm(), bars)
+    }
+
     #[test]
     fn tempo_map_guessed_tempo_needs_approval_again_after_changing_the_guess() {
-        let mut suggestion =
-            Suggestion::new(tempo_candidates("Bed.wav", 8., &TempoMap::audio(), 0)).unwrap();
+        let mut suggestion = guess(8., &TempoMap::audio());
         assert!(!suggestion.approved);
         suggestion.approved = true;
         suggestion.next();
         assert!(!suggestion.approved);
+    }
+
+    #[test]
+    fn tempo_map_review_doubling_back_restores_the_exact_guess() {
+        // 4 × 4 × 60 / 7.3 does not halve evenly at nano-BPM precision.
+        let mut suggestion = guess(7.3, &TempoMap::audio());
+        let first = suggestion.rate;
+        for step in [-1, 1] {
+            suggestion.approved = true;
+            let octave = suggestion.octave + step;
+            suggestion.offer(octave, suggestion.rate_at(octave).unwrap());
+            assert!(!suggestion.approved);
+        }
+        assert_eq!(suggestion.rate, first);
+        assert_eq!(suggestion.octave, 0);
+    }
+
+    #[test]
+    fn tempo_map_review_new_position_keeps_only_a_picked_reading() {
+        let rate = TempoRate::from_bpm(60.).unwrap();
+        let slow = TempoMap::new(
+            vec![TempoPoint::new(0, rate, Transition::Hold)],
+            TempoMap::audio().meters().to_vec(),
+        )
+        .unwrap();
+        let reread = tempo_candidates("Bed.wav", 8., &slow, 0);
+
+        let mut untouched = guess(8., &TempoMap::audio());
+        assert_eq!(offered(&untouched), (120., Some(4)));
+        untouched.reread(reread.clone());
+        assert_eq!(offered(&untouched), (60., Some(2)));
+
+        let mut picked = guess(8., &TempoMap::audio());
+        picked.next();
+        picked.next();
+        assert_eq!(offered(&picked), (30., Some(1)));
+        picked.reread(reread);
+        assert_eq!(offered(&picked), (30., Some(1)));
     }
 }

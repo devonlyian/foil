@@ -1099,7 +1099,12 @@ fn compare_timing(songs: [&SongSnapshot; 2], changes: &mut Vec<MusicChange>) {
 
     let markers = songs.map(SongSnapshot::markers);
     if markers[0] != markers[1] {
-        let ix = first_difference(markers.map(MarkerTrack::items));
+        // Another time base changes the whole column, even where every position reads alike.
+        let ix = if markers[0].base() == markers[1].base() {
+            first_difference(markers.map(MarkerTrack::items))
+        } else {
+            0
+        };
         let locations = std::array::from_fn(|side| {
             let position = markers
                 .iter()

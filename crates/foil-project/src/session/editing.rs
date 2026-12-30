@@ -324,17 +324,17 @@ impl Span {
     }
 }
 
-fn pulse(tempo: TempoMap, time: Time) -> Result<u64, EditError> {
+fn pulse(tempo: &TempoMap, time: Time) -> Result<u64, EditError> {
     tempo.pulse_at(time).map_err(|_| EditError::ClipBounds)
 }
 
-fn pulse_time(tempo: TempoMap, pulse: u64) -> Result<Time, EditError> {
+fn pulse_time(tempo: &TempoMap, pulse: u64) -> Result<Time, EditError> {
     tempo
         .time_at_pulse(pulse)
         .map_err(|_| EditError::ClipBounds)
 }
 
-fn pulse_span(tempo: TempoMap, start: u64, end: u64) -> Result<Span, EditError> {
+fn pulse_span(tempo: &TempoMap, start: u64, end: u64) -> Result<Span, EditError> {
     Span::new(pulse_time(tempo, start)?, pulse_time(tempo, end)?)
 }
 
@@ -394,7 +394,7 @@ struct Piece<'a> {
 }
 
 impl Piece<'_> {
-    fn slice(mut self, time: Span, tempo: TempoMap) -> Result<Self, EditError> {
+    fn slice(mut self, time: Span, tempo: &TempoMap) -> Result<Self, EditError> {
         match &mut self.sound.kind {
             SoundKind::Wav {
                 source_start,
@@ -431,7 +431,7 @@ impl Piece<'_> {
             fades: [fade_in, fade_out],
         } = self.sound.kind
         else {
-            let tempo = *sources.session.tempo();
+            let tempo = sources.session.tempo();
             return (pulse(tempo, self.time.start)? < pulse(tempo, self.time.end)?)
                 .then_some(())
                 .ok_or(EditError::ClipBounds);
@@ -558,7 +558,7 @@ impl Session {
         EditBasis {
             origin: self.origin(),
             revision: self.revision(),
-            tempo: self.tempo,
+            tempo: self.tempo.clone(),
             rows,
             tracks,
             ids,
@@ -576,13 +576,13 @@ impl Session {
         for hit in hits {
             let piece = basis
                 .piece(self, hit.position)?
-                .slice(hit.time, basis.tempo)?;
+                .slice(hit.time, &basis.tempo)?;
             piece.validate(&sources)?;
             let (offset, length) = if piece.sound.kind.is_midi() {
-                let start = pulse(basis.tempo, piece.time.start)?;
+                let start = pulse(&basis.tempo, piece.time.start)?;
                 (
-                    start - pulse(basis.tempo, layout.time.start)?,
-                    pulse(basis.tempo, piece.time.end)? - start,
+                    start - pulse(&basis.tempo, layout.time.start)?,
+                    pulse(&basis.tempo, piece.time.end)? - start,
                 )
             } else {
                 (
@@ -606,7 +606,7 @@ impl Session {
             .map(|row| row.instrument)
             .collect();
         let midi_width = if layout.rectangular && instrument_rows.contains(&true) {
-            Some(pulse(basis.tempo, layout.time.end)? - pulse(basis.tempo, layout.time.start)?)
+            Some(pulse(&basis.tempo, layout.time.end)? - pulse(&basis.tempo, layout.time.start)?)
         } else {
             None
         };
@@ -780,15 +780,15 @@ impl EditBasis {
 
     fn snap_span(&self, span: Span) -> Result<Span, EditError> {
         pulse_span(
-            self.tempo,
-            pulse(self.tempo, span.start)?,
-            pulse(self.tempo, span.end)?,
+            &self.tempo,
+            pulse(&self.tempo, span.start)?,
+            pulse(&self.tempo, span.end)?,
         )
     }
 
     fn snap_at(&self, row: usize, time: Time) -> Result<Time, EditError> {
         if self.rows[row].instrument {
-            pulse_time(self.tempo, pulse(self.tempo, time)?)
+            pulse_time(&self.tempo, pulse(&self.tempo, time)?)
         } else {
             Ok(time)
         }
@@ -1064,7 +1064,7 @@ impl<'a> Plan<'a> {
             {
                 if start < left {
                     self.outputs.push(Output {
-                        piece: piece.slice(Span { start, end: left }, basis.tempo)?,
+                        piece: piece.slice(Span { start, end: left }, &basis.tempo)?,
                         keep_id: retain_id,
                         result: false,
                     });
@@ -1231,8 +1231,8 @@ impl<'a> Plan<'a> {
                     muted: part_muted,
                 } => {
                     muted = part_muted;
-                    let start = pulse(basis.tempo, time.start)?;
-                    let length = pulse(basis.tempo, time.end)? - start;
+                    let start = pulse(&basis.tempo, time.start)?;
+                    let length = pulse(&basis.tempo, time.end)? - start;
                     let phrase = if output.keep_id && source_start == 0 && original_length == length
                     {
                         Arc::clone(phrase)
@@ -1245,7 +1245,7 @@ impl<'a> Plan<'a> {
                         )?)
                     };
                     (
-                        midi::span(basis.tempo, start, length)?,
+                        midi::span(&basis.tempo, start, length)?,
                         Material::Midi(phrase),
                         velocity,
                     )
@@ -1468,16 +1468,16 @@ impl EditBasis {
             return Err(EditError::TrackBounds);
         }
         let pulse_delta = if source_rows.iter().any(|row| row.instrument) {
-            i128::from(pulse(self.tempo, to.time.start)?)
-                - i128::from(pulse(self.tempo, layout.time.start)?)
+            i128::from(pulse(&self.tempo, to.time.start)?)
+                - i128::from(pulse(&self.tempo, layout.time.start)?)
         } else {
             0
         };
         let shift = |time: Span| {
             pulse_span(
-                self.tempo,
-                shift_pulse(pulse(self.tempo, time.start)?, pulse_delta)?,
-                shift_pulse(pulse(self.tempo, time.end)?, pulse_delta)?,
+                &self.tempo,
+                shift_pulse(pulse(&self.tempo, time.start)?, pulse_delta)?,
+                shift_pulse(pulse(&self.tempo, time.end)?, pulse_delta)?,
             )
         };
         let midi_time = if layout.rectangular && source_rows.iter().any(|row| row.instrument) {
@@ -1495,7 +1495,7 @@ impl EditBasis {
         for hit in &hits {
             let mut piece = self
                 .piece(session, hit.position)?
-                .slice(hit.time, self.tempo)?;
+                .slice(hit.time, &self.tempo)?;
             plan.input_ids.push(piece.sound.id);
             piece.row = to.top + (piece.row - layout.top);
             if self.rows[piece.row].instrument != piece.sound.kind.is_midi() {
@@ -1564,12 +1564,12 @@ impl EditBasis {
                 if !content.matches_rows(|row| self.rows[layout.top + row].instrument) {
                     return Err(EditError::TrackBounds);
                 }
-                let midi_at = pulse(self.tempo, *at)?;
+                let midi_at = pulse(&self.tempo, *at)?;
                 let midi_time = content
                     .midi_width
                     .map(|width| {
                         pulse_span(
-                            self.tempo,
+                            &self.tempo,
                             midi_at,
                             shift_pulse(midi_at, i128::from(width))?,
                         )
@@ -1581,7 +1581,7 @@ impl EditBasis {
                     let time = if copied.sound.kind.is_midi() {
                         let start = shift_pulse(midi_at, i128::from(copied.offset))?;
                         pulse_span(
-                            self.tempo,
+                            &self.tempo,
                             start,
                             shift_pulse(start, i128::from(copied.length))?,
                         )?
@@ -1694,7 +1694,7 @@ impl EditBasis {
                 };
                 if time != old {
                     plan.input_ids.push(*clip);
-                    plan.add(piece.slice(time, self.tempo)?, true, true);
+                    plan.add(piece.slice(time, &self.tempo)?, true, true);
                     let extension = match edge {
                         Edge::Start if time.start < old.start => Some(Span {
                             start: time.start,
@@ -1738,7 +1738,7 @@ impl EditBasis {
                                     start: hit.time.start,
                                     end: cut,
                                 },
-                                self.tempo,
+                                &self.tempo,
                             )?,
                             true,
                             false,
@@ -1749,7 +1749,7 @@ impl EditBasis {
                                     start: cut,
                                     end: hit.time.end,
                                 },
-                                self.tempo,
+                                &self.tempo,
                             )?,
                             false,
                             true,
@@ -1780,13 +1780,13 @@ impl EditBasis {
                                     start: old.start,
                                     end: hit.time.start,
                                 },
-                                self.tempo,
+                                &self.tempo,
                             )?,
                             true,
                             false,
                         );
                     }
-                    plan.add(piece.slice(hit.time, self.tempo)?, !left, true);
+                    plan.add(piece.slice(hit.time, &self.tempo)?, !left, true);
                     if hit.time.end < old.end {
                         plan.add(
                             piece.slice(
@@ -1794,7 +1794,7 @@ impl EditBasis {
                                     start: hit.time.end,
                                     end: old.end,
                                 },
-                                self.tempo,
+                                &self.tempo,
                             )?,
                             false,
                             false,
@@ -1885,7 +1885,7 @@ impl Session {
                                     start,
                                     end: overlap.start,
                                 },
-                                basis.tempo,
+                                &basis.tempo,
                             )?,
                             false,
                             true,
@@ -1901,7 +1901,7 @@ impl Session {
                             start,
                             end: time.end,
                         },
-                        basis.tempo,
+                        &basis.tempo,
                     )?,
                     false,
                     true,
@@ -1920,7 +1920,7 @@ impl Session {
         let mut originals = Vec::new();
         for &(position, time) in &plan.replaced {
             let clip = &self.clips[basis.entry(position).clip_index];
-            let piece = basis.piece(self, position)?.slice(time, basis.tempo)?;
+            let piece = basis.piece(self, position)?.slice(time, &basis.tempo)?;
             let SoundKind::Wav {
                 media,
                 source_start,

@@ -206,7 +206,7 @@ fn music_added_instrument_includes_clip_and_notes_and_pure_tempo_edit_is_global(
     );
     assert_eq!(
         row.after().unwrap().value,
-        MusicValue::Tempo(*session.tempo())
+        MusicValue::Tempo(session.tempo().clone())
     );
     assert_eq!(range(row.before()).time, Time::ZERO..seconds(1));
     assert_eq!(range(row.after()).time, Time::ZERO..seconds(2));

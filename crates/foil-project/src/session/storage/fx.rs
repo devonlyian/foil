@@ -569,7 +569,7 @@ impl FxWire {
         channels: &mut Vec<Channel>,
         mix: &mut Mix,
         ids: &mut HashSet<Uuid>,
-        tempo: TempoMap,
+        tempo: &TempoMap,
         device_curves: &mut Vec<(ChannelId, DeviceEnvelopeEntry)>,
     ) -> Result<(), StorageError> {
         const INVALID_RETURN: StorageError = StorageError::Invalid("invalid FX return");

@@ -1,5 +1,16 @@
 use thiserror::Error;
 
+mod meter;
+mod tempo;
+
+pub use meter::{MeterChange, MusicalPosition};
+use std::{
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
+use tempo::Segment;
+pub use tempo::{TempoPoint, TempoRate, Transition};
+
 pub const TICKS_PER_SECOND: u64 = 28_224_000;
 pub const MIDI_PPQ: u64 = 960;
 pub const SUPPORTED_SAMPLE_RATES_HZ: [u32; 13] = [
@@ -16,6 +27,12 @@ pub enum TimeError {
     InvalidRate(u32),
     #[error("Beat must be finite and non-negative")]
     InvalidBeat,
+    #[error("Invalid tempo point or transition")]
+    InvalidTempo,
+    #[error("Invalid time signature or musical position")]
+    InvalidMeter,
+    #[error("Too many timing events or ramp segments")]
+    MapLimit,
     #[error("Position exceeds the supported time range")]
     Overflow,
 }
@@ -67,56 +84,141 @@ fn validate_rate(rate_hz: u32) -> Result<(), TimeError> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct TempoMap {
-    bpm: u16,
+#[derive(Debug, Clone)]
+pub struct TempoMap(Arc<Map>);
+
+#[derive(Debug)]
+struct Map {
+    points: Vec<TempoPoint>,
+    meters: Vec<MeterChange>,
+    meter_index: meter::MeterIndex,
+    segments: Vec<Segment>,
+    integer_bpm: Option<u16>,
+}
+
+impl PartialEq for TempoMap {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.points() == other.points() && self.meters() == other.meters())
+    }
+}
+
+impl Eq for TempoMap {}
+
+impl Hash for TempoMap {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.points().hash(state);
+        self.meters().hash(state);
+    }
 }
 
 impl TempoMap {
     pub const BEATS_PER_BAR: u8 = 4;
 
-    pub const fn audio() -> Self {
+    pub fn audio() -> Self {
         Self::with_bpm(120)
     }
 
-    pub const fn demo() -> Self {
+    pub fn demo() -> Self {
         Self::with_bpm(92)
     }
 
-    pub(crate) const fn with_bpm(bpm: u16) -> Self {
-        Self { bpm }
+    pub(crate) fn with_bpm(bpm: u16) -> Self {
+        let rate = TempoRate::from_bpm(f64::from(bpm)).expect("validated integer tempo");
+        Self::new(
+            vec![TempoPoint::new(0, rate, Transition::Hold)],
+            vec![MeterChange::new(1, 4, 4).expect("common time")],
+        )
+        .expect("single constant tempo")
     }
 
-    pub const fn bpm(&self) -> u16 {
-        self.bpm
+    pub fn new(points: Vec<TempoPoint>, meters: Vec<MeterChange>) -> Result<Self, TimeError> {
+        if points.len() > 65_536 || meters.len() > 65_536 {
+            return Err(TimeError::MapLimit);
+        }
+        let meter_index = meter::MeterIndex::new(&meters)?;
+        let segments = tempo::compile(&points)?;
+        let rate = points[0].rate().bpm();
+        let integer_bpm = (points.len() == 1 && rate.fract() == 0.).then_some(rate as u16);
+        Ok(Self(Arc::new(Map {
+            points,
+            meters,
+            meter_index,
+            segments,
+            integer_bpm,
+        })))
+    }
+
+    pub fn points(&self) -> &[TempoPoint] {
+        &self.0.points
+    }
+    pub fn meters(&self) -> &[MeterChange] {
+        &self.0.meters
+    }
+    pub fn is_constant(&self) -> bool {
+        self.points().len() == 1
+    }
+    pub fn initial_rate(&self) -> TempoRate {
+        self.points()[0].rate()
+    }
+    pub fn bpm(&self) -> u16 {
+        self.initial_rate().bpm().round() as u16
     }
 
     pub fn time_at_pulse(&self, pulse: u64) -> Result<Time, TimeError> {
-        let numerator = u128::from(pulse) * 60 * u128::from(TICKS_PER_SECOND);
-        let denominator = u128::from(MIDI_PPQ) * u128::from(self.bpm);
-        round_ratio(numerator, denominator).map(Time::from_ticks)
+        if let Some(bpm) = self.0.integer_bpm {
+            let numerator = u128::from(pulse) * 60 * u128::from(TICKS_PER_SECOND);
+            let denominator = u128::from(MIDI_PPQ) * u128::from(bpm);
+            return round_ratio(numerator, denominator).map(Time::from_ticks);
+        }
+        let beat = pulse as f64 / MIDI_PPQ as f64;
+        if (beat * MIDI_PPQ as f64).round() as u64 != pulse {
+            return Err(TimeError::Overflow);
+        }
+        self.time_at(beat)
     }
 
     pub fn pulse_at(&self, time: Time) -> Result<u64, TimeError> {
-        let numerator = u128::from(time.ticks()) * u128::from(MIDI_PPQ) * u128::from(self.bpm);
-        round_ratio(numerator, 60 * u128::from(TICKS_PER_SECOND))
+        if let Some(bpm) = self.0.integer_bpm {
+            let numerator = u128::from(time.ticks()) * u128::from(MIDI_PPQ) * u128::from(bpm);
+            return round_ratio(numerator, 60 * u128::from(TICKS_PER_SECOND));
+        }
+        Ok((self.beat_at(time) * MIDI_PPQ as f64).round() as u64)
     }
 
     pub fn time_at(&self, beat: f64) -> Result<Time, TimeError> {
         if !beat.is_finite() || beat < 0. {
             return Err(TimeError::InvalidBeat);
         }
-        let ticks = (beat * (60. * TICKS_PER_SECOND as f64 / f64::from(self.bpm))).round();
-        // u64::MAX is itself rounded to 2^64 as an f64.
-        if ticks >= u64::MAX as f64 {
-            return Err(TimeError::Overflow);
+        if let Some(bpm) = self.0.integer_bpm {
+            return tempo::ticks(beat * (60. * TICKS_PER_SECOND as f64 / f64::from(bpm)));
         }
-        Ok(Time::from_ticks(ticks as u64))
+        self.by_beat(beat).time_at(beat)
+    }
+
+    fn by_beat(&self, beat: f64) -> &Segment {
+        &self.0.segments[self.0.segments.partition_point(|s| s.beat <= beat) - 1]
+    }
+
+    fn by_time(&self, time: Time) -> &Segment {
+        &self.0.segments[self.0.segments.partition_point(|s| s.time <= time) - 1]
     }
 
     pub fn beat_at(&self, time: Time) -> f64 {
-        time.seconds() * f64::from(self.bpm) / 60.
+        if let Some(bpm) = self.0.integer_bpm {
+            return time.seconds() * f64::from(bpm) / 60.;
+        }
+        self.by_time(time).beat_at(time)
+    }
+
+    pub fn bpm_at(&self, time: Time) -> f64 {
+        let segment = self.by_time(time);
+        segment.bpm_at(segment.beat_at(time))
+    }
+
+    pub fn bpm_at_pulse(&self, pulse: u64) -> f64 {
+        let beat = pulse as f64 / MIDI_PPQ as f64;
+        self.by_beat(beat).bpm_at(beat)
     }
 }
 
@@ -127,6 +229,158 @@ fn round_ratio(numerator: u128, denominator: u128) -> Result<u64, TimeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn point(pulse: u64, bpm: f64, transition: Transition) -> TempoPoint {
+        TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), transition)
+    }
+
+    #[test]
+    fn tempo_map_changes_meter_without_retiming_pulses() {
+        let map = TempoMap::new(
+            vec![
+                point(0, 120., Transition::Hold),
+                point(7680, 60., Transition::Hold),
+            ],
+            vec![
+                MeterChange::new(1, 4, 4).unwrap(),
+                MeterChange::new(3, 3, 4).unwrap(),
+                MeterChange::new(5, 6, 8).unwrap(),
+            ],
+        )
+        .unwrap();
+        for (bar, beat, pulse, seconds) in [
+            (3, 1, 7680, 4.),
+            (4, 1, 10560, 7.),
+            (5, 1, 13440, 10.),
+            (5, 2, 13920, 10.5),
+        ] {
+            assert_eq!(map.pulse_for(bar, beat, 0), Ok(pulse));
+            let pos = map.position(pulse);
+            assert_eq!((pos.bar(), pos.beat(), pos.offset()), (bar, beat, 0));
+            let time = map.time_at_pulse(pulse).unwrap();
+            assert_eq!(time.seconds(), seconds);
+            assert_eq!(map.pulse_at(time), Ok(pulse));
+        }
+        assert_eq!(map.pulse_for(5, 7, 0), Err(TimeError::InvalidMeter));
+        let boundary = 4 * TICKS_PER_SECOND;
+        assert_eq!(map.bpm_at(Time(boundary - 1)), 120.);
+        assert_eq!(map.bpm_at(Time(boundary)), 60.);
+        assert_eq!(map.bpm_at(Time(boundary + 1)), 60.);
+    }
+
+    #[test]
+    fn tempo_map_integrates_both_directions_and_inverts_boundaries() {
+        for (a, b) in [(120., 60.), (60., 120.)] {
+            for bend in [0, 100, -100] {
+                let map = TempoMap::new(
+                    vec![
+                        point(0, a, Transition::Ramp { bend, end: None }),
+                        point(3840, b, Transition::Hold),
+                    ],
+                    TempoMap::audio().meters().to_vec(),
+                )
+                .unwrap();
+                let middle = map.bpm_at_pulse(1920);
+                let end = map.time_at_pulse(3840).unwrap();
+                if bend == 0 {
+                    assert_eq!(middle, 90.);
+                    assert!(
+                        (end.seconds() - 4. * std::f64::consts::LN_2).abs()
+                            <= 0.5 / TICKS_PER_SECOND as f64
+                    );
+                } else {
+                    assert!((middle - 90.) * (b - a) * f64::from(bend) > 0.);
+                }
+                let mut previous = Time::ZERO;
+                for pulse in (1..=3841).chain([9_000_000_000]) {
+                    let time = map.time_at_pulse(pulse).unwrap();
+                    assert!(time > previous);
+                    assert_eq!(map.pulse_at(time), Ok(pulse));
+                    previous = time;
+                }
+                for tick in end.ticks() - 1..=end.ticks() + 1 {
+                    assert_eq!(map.time_at(map.beat_at(Time(tick))), Ok(Time(tick)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tempo_map_bounds_events_before_expanding_curves() {
+        for rate in [0., -1., 65536., f64::NAN, f64::INFINITY] {
+            assert_eq!(TempoRate::from_bpm(rate), Err(TimeError::InvalidTempo));
+        }
+        let make = |events| TempoMap::new(events, vec![MeterChange::new(1, 4, 4).unwrap()]);
+        let a = point(0, 120., Transition::Hold);
+        let b = point(1, 90., Transition::Hold);
+        for events in [
+            vec![],
+            vec![b],
+            vec![a, a],
+            vec![a, b, a],
+            vec![
+                point(
+                    0,
+                    120.,
+                    Transition::Ramp {
+                        bend: 101,
+                        end: None,
+                    },
+                ),
+                b,
+            ],
+        ] {
+            assert_eq!(make(events), Err(TimeError::InvalidTempo));
+        }
+        assert_eq!(make(vec![a; 65_537]), Err(TimeError::MapLimit));
+        let mut curves: Vec<_> = (0..4096)
+            .map(|i| point(i, 120., Transition::Ramp { bend: 1, end: None }))
+            .collect();
+        curves.push(point(4096, 90., Transition::Hold));
+        assert_eq!(make(curves), Err(TimeError::MapLimit));
+    }
+
+    #[test]
+    fn tempo_map_section_preserves_knots_and_detached_end() {
+        let make = |transition| {
+            TempoMap::new(
+                vec![
+                    point(0, 60., transition),
+                    point(3840, 93., Transition::Hold),
+                ],
+                vec![MeterChange::new(1, 4, 4).unwrap()],
+            )
+        };
+        let end = TempoRate::from_bpm(120.).unwrap();
+        let section = make(Transition::Section {
+            bend: -100,
+            from_ppb: 0,
+            to_ppb: 500_000_000,
+            end,
+        })
+        .unwrap();
+        assert_eq!(section.bpm_at_pulse(1920), 60. + 60. / 256.);
+        let time = section.time_at_pulse(3840).unwrap();
+        assert!((section.bpm_at(Time(time.ticks() - 1)) - 120.).abs() < 0.001);
+        assert_eq!(section.bpm_at(time), 93.);
+        for (from_ppb, to_ppb) in [(10, 10), (11, 10), (0, 1_000_000_001)] {
+            assert_eq!(
+                make(Transition::Section {
+                    bend: 50,
+                    from_ppb,
+                    to_ppb,
+                    end
+                }),
+                Err(TimeError::InvalidTempo)
+            );
+        }
+        assert_eq!(
+            TempoRate::from_bpm(60_000_000. / 650_000.)
+                .unwrap()
+                .nano_bpm(),
+            92_307_692_308
+        );
+    }
 
     #[test]
     fn midi_time_rounds_half_up_and_reports_overflow() {

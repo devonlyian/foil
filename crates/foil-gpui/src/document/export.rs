@@ -212,7 +212,7 @@ impl FoilApp {
                 vec![(whole, true, Some(false)), (none, false, None)],
             );
         };
-        let tempo = *self.session.tempo();
+        let tempo = self.session.tempo();
         let bounds = transport::loop_bounds(
             crate::messages::Locale::get(cx),
             tempo,

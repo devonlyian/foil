@@ -1628,7 +1628,7 @@ impl FoilApp {
                     .child(inspector_value(
                         "inspector-clip-start",
                         m::CLIP_START.text(cx),
-                        messages::transport::musical_position(*self.session.tempo(), beats.start)
+                        messages::transport::musical_position(self.session.tempo(), beats.start)
                             .unwrap_or_else(|| m::EMPTY.text(cx).into()),
                         colors,
                         true,
@@ -1636,7 +1636,7 @@ impl FoilApp {
                     .child(inspector_value(
                         "inspector-clip-end",
                         m::CLIP_END.text(cx),
-                        messages::transport::musical_position(*self.session.tempo(), beats.end)
+                        messages::transport::musical_position(self.session.tempo(), beats.end)
                             .unwrap_or_else(|| m::EMPTY.text(cx).into()),
                         colors,
                         true,

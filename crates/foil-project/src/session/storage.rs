@@ -493,7 +493,7 @@ impl EnvelopeEntry {
         self,
         param: Param,
         parameter: Option<Arc<PluginParameter>>,
-        tempo: TempoMap,
+        tempo: &TempoMap,
     ) -> Result<Envelope, StorageError> {
         let points = self
             .points
@@ -552,7 +552,7 @@ impl DeviceEnvelopeEntry {
         track: ChannelId,
         channels: &[Channel],
         mix: &mut Mix,
-        tempo: TempoMap,
+        tempo: &TempoMap,
     ) -> Result<(), StorageError> {
         const INVALID: StorageError = StorageError::Invalid("invalid plug-in automation");
         let param = Param::Plugin {
@@ -858,7 +858,7 @@ impl MidiTakeEntry {
 
     fn into_take(
         self,
-        tempo: TempoMap,
+        tempo: &TempoMap,
         next_clip: u64,
         next_event: u64,
     ) -> Result<MidiTake, StorageError> {
@@ -1473,7 +1473,7 @@ impl ProjectWire {
         }
 
         let mut session = Session::empty();
-        session.tempo = tempo;
+        session.tempo = tempo.clone();
         session.next_channel = file.next_track_id;
         session.next_clip = file.next_clip_id;
         session.next_media = file.next_media_id;
@@ -1496,7 +1496,7 @@ impl ProjectWire {
         session.midi_takes = Arc::new(
             midi_takes
                 .into_iter()
-                .map(|take| take.into_take(tempo, file.next_clip_id, next_event))
+                .map(|take| take.into_take(&tempo, file.next_clip_id, next_event))
                 .collect::<Result<_, _>>()?,
         );
         let channels = Arc::make_mut(&mut session.channels);
@@ -1513,7 +1513,7 @@ impl ProjectWire {
             channel.output = track.output.map_or(ChannelId::Master, ChannelId::Group);
             channels.insert(ix, channel);
             mix.restore_channel(id, track.gain_db, track.pan, track.muted);
-            mix.restore_fader_curves(id, track.gain_automation, track.pan_automation, tempo)?;
+            mix.restore_fader_curves(id, track.gain_automation, track.pan_automation, &tempo)?;
             device_curves.extend(track.device_automation.into_iter().map(|entry| (id, entry)));
             if track.solo {
                 mix.solo.insert(id);
@@ -1530,10 +1530,10 @@ impl ProjectWire {
             file.master.muted,
         );
         if let Some(fx) = file.fx.take() {
-            fx.restore(channels, mix, &mut device_ids, tempo, &mut device_curves)?;
+            fx.restore(channels, mix, &mut device_ids, &tempo, &mut device_curves)?;
         }
         for (track, entry) in device_curves {
-            entry.restore(track, channels, mix, tempo)?;
+            entry.restore(track, channels, mix, &tempo)?;
         }
         if channels.iter().any(|channel| {
             channel.output.is_group() && !channels.iter().any(|group| group.id == channel.output)
@@ -1569,7 +1569,7 @@ impl ProjectWire {
             mix.values.insert(Param::ClipGain(id), clip.gain_db);
         }
         for clip in midi_clips {
-            let span = midi::span(tempo, clip.start_pulse, clip.length_pulses)
+            let span = midi::span(&tempo, clip.start_pulse, clip.length_pulses)
                 .map_err(|_| StorageError::Invalid("invalid MIDI clip bounds"))?;
             let phrase = MidiPhrase::from_ordered(clip.notes, clip.cc, clip.length_pulses)
                 .map_err(|_| StorageError::Invalid("invalid MIDI events"))?;
@@ -1743,7 +1743,7 @@ impl Mix {
         id: ChannelId,
         gain: Option<EnvelopeEntry>,
         pan: Option<EnvelopeEntry>,
-        tempo: TempoMap,
+        tempo: &TempoMap,
     ) -> Result<(), StorageError> {
         for (param, entry) in [(Param::Gain(id), gain), (Param::Pan(id), pan)] {
             if let Some(entry) = entry {

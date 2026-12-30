@@ -790,7 +790,7 @@ impl Timeline {
                     .sort_unstable_by_key(|id| (clips[id].clip.time_range().unwrap().start, *id));
             }
             track.overview_detail =
-                overview_detail(track.clips.iter().map(|id| clips[id].clip.as_ref()), *tempo);
+                overview_detail(track.clips.iter().map(|id| clips[id].clip.as_ref()), tempo);
         }
         if !session.is_demo() {
             self.viewport.play_end = tempo.beat_at(session.end_time());
@@ -2576,7 +2576,7 @@ impl FoilApp {
                     );
                     let text = import_copy::drop_preview(
                         crate::messages::Locale::get(cx),
-                        *self.session.tempo(),
+                        self.session.tempo(),
                         beat,
                         preview.count,
                         target,
@@ -2813,7 +2813,7 @@ impl FoilApp {
         let summary = if enabled {
             crate::messages::transport::loop_bounds(
                 crate::messages::Locale::get(cx),
-                *self.session.tempo(),
+                self.session.tempo(),
                 range.start,
                 range.end,
             )
@@ -3009,7 +3009,8 @@ impl FoilApp {
                     .child(title)
             });
         let demo = self.session.is_demo();
-        let tempo = *self.session.tempo();
+        let tempo = self.session.tempo();
+        let painted_tempo = tempo.clone();
         let seconds = self.time.viewport.ruler_unit == RulerUnit::Seconds;
         let step = axis.bar_step(demo);
         let leading_bar = (axis.first / step).floor() * step;
@@ -3081,7 +3082,7 @@ impl FoilApp {
         let focus = self.time.ruler.clone();
         let loop_beats = self.loop_beats();
         let beat = self.transport.beat;
-        let position = crate::messages::transport::musical_position(*self.session.tempo(), beat)
+        let position = crate::messages::transport::musical_position(self.session.tempo(), beat)
             .map_or_else(|| "—".into(), SharedString::from);
         let view = self.time.viewport;
         let position = if seconds {
@@ -3165,7 +3166,7 @@ impl FoilApp {
                                 let painted_axis = axis.for_bounds(bounds);
                                 let h = f32::from(bounds.size.height);
                                 if seconds {
-                                    for (tick, _, _) in seconds_ticks(axis, tempo) {
+                                    for (tick, _, _) in seconds_ticks(axis, &painted_tempo) {
                                         rect(
                                             window,
                                             bounds,
@@ -4552,7 +4553,7 @@ fn rect(window: &mut Window, bounds: Bounds<Pixels>, x: f32, y: f32, w: f32, h: 
 }
 
 /// Tick labels and paint share the same zero-based clock grid.
-fn seconds_ticks(axis: TimeAxis, tempo: TempoMap) -> impl Iterator<Item = (f64, f64, u64)> {
+fn seconds_ticks(axis: TimeAxis, tempo: &TempoMap) -> impl Iterator<Item = (f64, f64, u64)> {
     const TICKS_PER_MILLISECOND: u64 = TICKS_PER_SECOND / 1000;
     const MIN_TIME_TICK_SPACING: f64 = 80.;
 
@@ -4660,7 +4661,7 @@ fn paint_grid(
 
 fn overview_detail<'a>(
     clips: impl Iterator<Item = &'a Clip>,
-    tempo: foil_project::time::TempoMap,
+    tempo: &foil_project::time::TempoMap,
 ) -> Vec<(f64, f64)> {
     let mut spans: Vec<(f64, f64)> = Vec::new();
     // At overview scale a sixteenth-note gap is too small to read. Preserve
@@ -4678,7 +4679,7 @@ fn overview_detail<'a>(
     for clip in clips {
         match clip.material() {
             Material::Audio(peaks) => {
-                let beats = clip.beat_range(&tempo);
+                let beats = clip.beat_range(tempo);
                 let bin = (beats.end - beats.start) / peaks.len() as f64;
                 let mut onset = None;
                 let active = peaks.iter().map(|&(low, high)| low != 0. || high != 0.);
@@ -4943,20 +4944,20 @@ mod tests {
     fn clock_ticks_are_anchored_to_zero_and_exclude_the_right_edge() {
         let tempo = TempoMap::audio();
         let axis = TimeAxis::new(1.5, 4.5, 225.);
-        let ticks: Vec<_> = seconds_ticks(axis, tempo)
+        let ticks: Vec<_> = seconds_ticks(axis, &tempo)
             .map(|(beat, _, millis)| (beat, millis))
             .collect();
         assert_eq!(ticks, [(2., 1000), (4., 2000)]);
         assert_eq!(axis.x(ticks[0].0), 25.);
         let narrow = TimeAxis::new(1.5, 4.5, 100.);
-        assert_eq!(seconds_ticks(narrow, tempo).next(), Some((4., 8., 2000)));
+        assert_eq!(seconds_ticks(narrow, &tempo).next(), Some((4., 8., 2000)));
         let zoomed = TimeAxis::new(0., 0.004, 1600.);
-        assert_eq!(seconds_ticks(zoomed, tempo).count(), 2);
+        assert_eq!(seconds_ticks(zoomed, &tempo).count(), 2);
         for axis in [
             TimeAxis::new(1.5, 4.5, 0.),
             TimeAxis::new(f64::MAX, 1., 200.),
         ] {
-            assert!(seconds_ticks(axis, tempo).next().is_none());
+            assert!(seconds_ticks(axis, &tempo).next().is_none());
         }
     }
 

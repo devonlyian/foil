@@ -41,11 +41,8 @@ impl FoilApp {
         let position: String = point.map_or_else(
             || m::AUTOMATION_BASE.text(cx).into(),
             |point| {
-                musical_position(
-                    *self.session.tempo(),
-                    point.pulse() as f64 / MIDI_PPQ as f64,
-                )
-                .unwrap_or_else(|| m::automation_pulse(Locale::get(cx), point.pulse()))
+                musical_position(self.session.tempo(), point.pulse() as f64 / MIDI_PPQ as f64)
+                    .unwrap_or_else(|| m::automation_pulse(Locale::get(cx), point.pulse()))
             },
         );
         let shape = point

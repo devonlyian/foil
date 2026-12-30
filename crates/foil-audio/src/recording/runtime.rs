@@ -119,7 +119,7 @@ impl RecordingPlan {
         destination: RecordingDestination,
         tracks: Vec<(usize, RecordingTrack)>,
     ) -> Result<Self, AudioError> {
-        let tempo = *session.tempo();
+        let tempo = session.tempo().clone();
         schedule.validate(&tempo)?;
         let base = session
             .to_project_file()

@@ -49,7 +49,7 @@ pub(crate) const RECORD_UNAVAILABLE: Message = Message::new(
     "녹음에는 오디오 엔진이 필요합니다",
 );
 
-pub(crate) fn musical_position(tempo: TempoMap, beat: f64) -> Option<String> {
+pub(crate) fn musical_position(tempo: &TempoMap, beat: f64) -> Option<String> {
     let time = tempo.time_at(beat).ok()?;
     let pulse = tempo.pulse_at(time).ok()?;
     let pulses_per_step = MIDI_PPQ / 4;
@@ -68,7 +68,7 @@ pub(crate) fn bar_position(bar: usize, beat: usize, subdivision: usize) -> Strin
     format!("{bar:03}.{beat:02}.{subdivision:02}")
 }
 
-pub(crate) fn subgrid_time(tempo: TempoMap, beat: f64) -> Option<String> {
+pub(crate) fn subgrid_time(tempo: &TempoMap, beat: f64) -> Option<String> {
     let time = tempo.time_at(beat).ok()?;
     let snapped = tempo.time_at((beat * 4.).round() / 4.);
     (snapped != Ok(time)).then(|| {
@@ -83,7 +83,7 @@ pub(crate) fn loop_position(beat: f64) -> String {
     bar_position(steps / 16 + 1, steps / 4 % 4 + 1, steps % 4 + 1)
 }
 
-pub(crate) fn loop_bounds(locale: Locale, tempo: TempoMap, start: f64, end: f64) -> String {
+pub(crate) fn loop_bounds(locale: Locale, tempo: &TempoMap, start: f64, end: f64) -> String {
     let position = |beat: f64| {
         let base = loop_position(beat);
         if let Some(time) = subgrid_time(tempo, beat) {
@@ -134,7 +134,7 @@ mod tests {
         let tempo = TempoMap::demo();
         let beat = tempo.beat_at(tempo.time_at(2.).unwrap());
         assert_eq!(
-            musical_position(tempo, beat).as_deref(),
+            musical_position(&tempo, beat).as_deref(),
             Some("00001.03.01.00")
         );
         for (pulse, expected) in [
@@ -148,7 +148,7 @@ mod tests {
             (384_000_000, "100001.01.01.00"),
         ] {
             let beat = tempo.beat_at(tempo.time_at_pulse(pulse).unwrap());
-            assert_eq!(musical_position(tempo, beat).as_deref(), Some(expected));
+            assert_eq!(musical_position(&tempo, beat).as_deref(), Some(expected));
         }
     }
 
@@ -156,7 +156,7 @@ mod tests {
     fn invalid_musical_positions_are_unavailable() {
         let tempo = TempoMap::audio();
         for beat in [-1., f64::NAN, f64::INFINITY, f64::MAX] {
-            assert_eq!(musical_position(tempo, beat), None);
+            assert_eq!(musical_position(&tempo, beat), None);
         }
     }
 
@@ -164,11 +164,11 @@ mod tests {
     fn unsnapped_loop_names_each_free_boundary_without_changing_grid_labels() {
         let tempo = TempoMap::audio();
         assert_eq!(
-            loop_bounds(Locale::En, tempo, 1., 3.),
+            loop_bounds(Locale::En, &tempo, 1., 3.),
             "Loop 001.02.01 – 001.04.01"
         );
         assert_eq!(
-            loop_bounds(Locale::En, tempo, 1.125, 3.),
+            loop_bounds(Locale::En, &tempo, 1.125, 3.),
             "Loop 001.02.02 (00:00.562) – 001.04.01"
         );
     }

@@ -566,7 +566,7 @@ impl FoilApp {
             .role(Role::Slider)
             .aria_label(m::EDITOR_RULER.text(cx))
             .aria_value(
-                crate::messages::transport::musical_position(*self.session.tempo(), beat)
+                crate::messages::transport::musical_position(self.session.tempo(), beat)
                     .map_or_else(|| "—".into(), SharedString::from),
             )
             .track_focus(&focus)

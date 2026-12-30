@@ -352,8 +352,8 @@ impl RestoreDelta {
     pub const fn scope(&self) -> RestoreScope {
         self.scope
     }
-    pub fn tempo(&self) -> (TempoMap, TempoMap) {
-        (*self.before.tempo(), *self.after.tempo())
+    pub fn tempo(&self) -> (&TempoMap, &TempoMap) {
+        (self.before.tempo(), self.after.tempo())
     }
 
     pub(super) fn song(&self, forward: bool) -> &SongSnapshot {
@@ -816,7 +816,7 @@ impl Session {
 
     pub fn song_snapshot(&self) -> SongSnapshot {
         SongSnapshot(Arc::new(Song {
-            tempo: self.tempo,
+            tempo: self.tempo.clone(),
             end_time: self.end_time,
             counters: Counters::read(self),
             channels: self.channels.clone(),
@@ -835,7 +835,7 @@ impl Session {
 
     pub(super) fn install_song(&mut self, snapshot: &SongSnapshot) {
         let song = &snapshot.0;
-        self.tempo = song.tempo;
+        self.tempo = song.tempo.clone();
         self.end_time = song.end_time;
         self.channels.clone_from(&song.channels);
         self.clips.clone_from(&song.clips);

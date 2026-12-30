@@ -189,7 +189,7 @@ impl SessionMix {
                     ClipSource::Midi(Arc::new(MidiScore {
                         phrase: Arc::clone(phrase),
                         start_pulse: pulses.start,
-                        tempo: *session.tempo(),
+                        tempo: session.tempo().clone(),
                         velocity_percent: session.value(clip.param()).unwrap_or(100.0).round()
                             as u16,
                     }))

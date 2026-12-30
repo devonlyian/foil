@@ -215,7 +215,7 @@ async fn a_result_stays_until_the_next_one_replaces_it(cx: &mut TestAppContext) 
         view.update(cx, |app, cx| app.set_audio_loop_beats(8., 16., cx));
     });
     let bounds = cx.update(|cx| {
-        let tempo = *view.read(cx).session.tempo();
+        let tempo = view.read(cx).session.tempo();
         transport::loop_bounds(Locale::En, tempo, 8., 16.)
     });
     choose(cx, h, "analysis-range", &bounds);

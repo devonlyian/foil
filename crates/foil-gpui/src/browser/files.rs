@@ -1241,7 +1241,7 @@ impl FoilApp {
                                 .text_color(p.caption)
                                 .child(m::import::drop_preview(
                                     Locale::get(cx),
-                                    *self.session.tempo(),
+                                    self.session.tempo(),
                                     target.beat(),
                                     1,
                                     caption,

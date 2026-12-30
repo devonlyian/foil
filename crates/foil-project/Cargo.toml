@@ -13,6 +13,7 @@ base64.workspace = true
 midly.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+libm.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

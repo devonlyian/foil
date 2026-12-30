@@ -665,7 +665,7 @@ fn compare_channels(songs: [&SongSnapshot; 2], changes: &mut Vec<MusicChange>) {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let tempos = songs.map(|song| *song.tempo());
+    let tempos = songs.map(SongSnapshot::tempo);
     if tempos[0] != tempos[1] {
         let locations = std::array::from_fn(|ix| {
             let song = songs[ix];
@@ -693,7 +693,9 @@ fn compare_channels(songs: [&SongSnapshot; 2], changes: &mut Vec<MusicChange>) {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        out.property(MusicChangeKey::Tempo, tempos, MusicValue::Tempo);
+        out.property(MusicChangeKey::Tempo, tempos, |tempo| {
+            MusicValue::Tempo(tempo.clone())
+        });
     }
 
     fn indexed(song: &SongSnapshot) -> impl Iterator<Item = (ChannelId, (usize, &Channel))> {

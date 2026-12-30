@@ -618,11 +618,13 @@ fn serve_pcm<F: Format>(
                 None => Err(Failure::request("invalid generation")),
             },
             ("transport", Some(chain)) => serde_json::from_value::<Option<Transport>>(request.args)
+                .ok()
+                .filter(|transport| transport.is_none_or(|context| context.is_valid()))
                 .map(|transport| {
                     chain.transport = transport;
                     Value::Null
                 })
-                .map_err(|_| Failure::request("invalid musical context")),
+                .ok_or_else(|| Failure::request("invalid musical context")),
             _ => Err(Failure::request("unexpected plug-in host operation")),
         };
         server::reply(pcm, op, previous, result)?;

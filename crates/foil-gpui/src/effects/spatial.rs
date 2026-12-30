@@ -7,9 +7,12 @@ use crate::{
     messages::{Locale, adjustment, effects as m},
     theme::{MONO, Palette, palette, unit},
 };
-use foil_project::session::{
-    DeviceId, Param,
-    effects::{BuiltInEffect, EffectParameter, delay_seconds},
+use foil_project::{
+    session::{
+        DeviceId, Param,
+        effects::{BuiltInEffect, EffectParameter, delay_seconds},
+    },
+    time::MIDI_PPQ,
 };
 use gpui_kit::{prelude::*, *};
 use uuid::Uuid;
@@ -111,7 +114,9 @@ fn synced_time(app: &FoilApp, device: Uuid, parameter: EffectParameter) -> Optio
         parameter: BuiltInEffect::Delay.parameter(NOTE)?,
     };
     let note = app.value(note).filter(|&note| note != 0.)?;
-    let ms = 1_000. * delay_seconds(note, 0., app.session.tempo().bpm());
+    let pulse = (app.transport.beat * MIDI_PPQ as f64).round() as u64;
+    let bpm = app.session.tempo().bpm_at_pulse(pulse);
+    let ms = 1_000. * delay_seconds(note, 0., bpm);
     Some(adjustment::effect_value(
         parameter,
         parameter.quantize(ms),

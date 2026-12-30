@@ -1,5 +1,5 @@
-//! The CLAP plug-ins that `clap_host.rs` loads: an effect, an instrument and an effect with a
-//! second input. A file named `crash-on-load` or `hang-on-load` misbehaves before listing them.
+//! The CLAP plug-ins that `clap_host.rs` loads: an effect, an instrument, an effect with a
+//! second input and a clock that plays back the transport it is told. A file named `crash-on-load` or `hang-on-load` misbehaves before listing them.
 //!
 //! The gain has a view that turns the gain to 0.5 by itself. If the gain is 0.25 it changes the
 //! delay instead, and if it is 0.75, the trim. The gain also echoes every value it is sent.
@@ -35,7 +35,10 @@ use clack_extensions::{
 };
 use clack_plugin::{
     entry::prelude::*,
-    events::spaces::CoreEventSpace,
+    events::{
+        event_types::{TransportEvent, TransportFlags},
+        spaces::CoreEventSpace,
+    },
     prelude::*,
     stream::{InputStream, OutputStream},
     utils::Cookie,
@@ -51,9 +54,10 @@ enum Kind {
     Gain,
     Tone,
     Sidechain,
+    Clock,
 }
 
-const KINDS: [(Kind, &str, &str, &CStr); 3] = [
+const KINDS: [(Kind, &str, &str, &CStr); 4] = [
     (
         Kind::Gain,
         "org.foil.fixture.gain",
@@ -70,6 +74,12 @@ const KINDS: [(Kind, &str, &str, &CStr); 3] = [
         Kind::Sidechain,
         "org.foil.fixture.sidechain",
         "Fixture Sidechain",
+        c"audio-effect",
+    ),
+    (
+        Kind::Clock,
+        "org.foil.fixture.clock",
+        "Fixture Clock",
         c"audio-effect",
     ),
 ];
@@ -404,7 +414,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Processor<'a> {
 
     fn process(
         &mut self,
-        _: Process,
+        process: Process,
         mut audio: Audio,
         events: Events,
     ) -> Result<ProcessStatus, PluginError> {
@@ -418,6 +428,20 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Processor<'a> {
             };
             self.side
                 .extend(left.iter().zip(right).map(|(&left, &right)| [left, right]));
+        }
+        if self.shared.kind == Kind::Clock {
+            let mut port = audio.output_port(0).ok_or(LAYOUT)?;
+            let mut channels = port.channels()?.into_f32().ok_or(LAYOUT)?;
+            let heard = process
+                .transport
+                .map(|transport| observed(transport, self.rate_hz));
+            for channel in channels.iter_mut() {
+                channel.fill(0.);
+                for (sample, value) in channel.iter_mut().zip(heard.iter().flatten()) {
+                    *sample = *value as f32;
+                }
+            }
+            return Ok(ProcessStatus::Continue);
         }
         if self.shared.kind == Kind::Tone {
             let mut port = audio.output_port(0).ok_or(LAYOUT)?;
@@ -516,7 +540,37 @@ impl Processor<'_> {
     }
 }
 
-struct Factory([PluginDescriptor; 3]);
+/// What a clock was told about its block, one value per frame: the sample position, beat, bar
+/// start, tempo, meter, loop beats, flags, bar number and loop samples.
+fn observed(transport: &TransportEvent, rate_hz: f64) -> [f64; 12] {
+    let flags = [
+        TransportFlags::IS_PLAYING,
+        TransportFlags::IS_RECORDING,
+        TransportFlags::IS_LOOP_ACTIVE,
+    ];
+    let flags = flags
+        .iter()
+        .enumerate()
+        .filter(|&(_, &flag)| transport.flags.contains(flag))
+        .map(|(bit, _)| f64::from(1_u8 << bit))
+        .sum();
+    [
+        (transport.song_pos_seconds.to_float() * rate_hz).round(),
+        transport.song_pos_beats.to_float(),
+        transport.bar_start.to_float(),
+        transport.tempo,
+        transport.time_signature_numerator.into(),
+        transport.time_signature_denominator.into(),
+        transport.loop_start_beats.to_float(),
+        transport.loop_end_beats.to_float(),
+        flags,
+        transport.bar_number.into(),
+        (transport.loop_start_seconds.to_float() * rate_hz).round(),
+        (transport.loop_end_seconds.to_float() * rate_hz).round(),
+    ]
+}
+
+struct Factory([PluginDescriptor; 4]);
 
 impl PluginFactoryImpl for Factory {
     fn plugin_count(&self) -> u32 {

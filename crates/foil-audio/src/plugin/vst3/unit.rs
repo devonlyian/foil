@@ -891,7 +891,7 @@ fn context(rate_hz: f64, frame: u64) -> ProcessContext {
 
 /// Adds the musical position at the first frame of `block`.
 fn locate(context: &mut ProcessContext, transport: Transport, block: Block) {
-    let Some((beat, bar)) = transport.position(block, context.sampleRate) else {
+    let Some(position) = transport.position(block, context.sampleRate) else {
         return;
     };
     let mut state =
@@ -908,10 +908,9 @@ fn locate(context: &mut ProcessContext, transport: Transport, block: Block) {
         context.cycleEndMusic = end;
     }
     context.state = number(state);
-    context.projectTimeSamples =
-        (beat * 60. / transport.tempo_bpm * context.sampleRate).round() as i64;
-    context.projectTimeMusic = beat;
-    context.barPositionMusic = bar;
+    context.projectTimeSamples = position.frame as i64;
+    context.projectTimeMusic = position.beat;
+    context.barPositionMusic = position.bar_start_beat;
     context.tempo = transport.tempo_bpm;
     context.timeSigNumerator = transport.numerator as i32;
     context.timeSigDenominator = transport.denominator as i32;

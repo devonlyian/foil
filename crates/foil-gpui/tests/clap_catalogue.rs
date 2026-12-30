@@ -18,7 +18,11 @@ use foil_project::session::routing::PluginKey;
 mod bundle;
 use bundle::install;
 
-const EFFECTS: [&str; 2] = ["org.foil.fixture.gain", "org.foil.fixture.sidechain"];
+const EFFECTS: [&str; 3] = [
+    "org.foil.fixture.gain",
+    "org.foil.fixture.sidechain",
+    "org.foil.fixture.clock",
+];
 const INSTRUMENTS: [&str; 1] = ["org.foil.fixture.tone"];
 
 fn list(kind: PluginKind, mode: ScanMode) -> Catalogue {
@@ -118,7 +122,10 @@ fn broken_files_do_not_hide_the_others_and_results_are_remembered() {
             instrument: false,
         }
     );
-    assert_eq!(effects.plugins.len() > 2, cfg!(target_os = "macos"));
+    assert_eq!(
+        effects.plugins.len() > EFFECTS.len(),
+        cfg!(target_os = "macos")
+    );
 
     // Nothing changed, so nothing is read, and the failures are still shown.
     let (instruments, count) = reads(|| list(Instrument, Changed));

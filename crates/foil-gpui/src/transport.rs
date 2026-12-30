@@ -368,13 +368,14 @@ impl FoilApp {
         }
         if let Some(range) = &self.transport.loop_range {
             let whole = range.start == Time::ZERO && range.end == end;
-            let valid =
-                !range.is_empty()
-                    && range.end <= end
-                    && (whole
-                        || self.session.tempo().time_at(1.).is_ok_and(|beat| {
-                            range.end.ticks() - range.start.ticks() >= beat.ticks()
-                        }));
+            let valid = !range.is_empty()
+                && range.end <= end
+                && (whole
+                    || self
+                        .session
+                        .tempo()
+                        .minimum_loop_end(range.start)
+                        .is_ok_and(|minimum| range.end >= minimum));
             if !valid {
                 self.transport.loop_range = None;
             }
@@ -445,10 +446,10 @@ impl FoilApp {
         if self.session.is_demo() || self.session.end_time() == Time::ZERO {
             return;
         }
-        let Ok(minimum) = self.session.tempo().time_at(1.) else {
+        let Ok(minimum) = self.session.tempo().minimum_loop_end(start) else {
             return;
         };
-        if end <= start || end.ticks() - start.ticks() < minimum.ticks() {
+        if end <= start || end < minimum {
             self.error = Some(m::LOOP_MINIMUM.into());
         } else {
             self.error = None;

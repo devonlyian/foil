@@ -1,14 +1,18 @@
 use std::{cmp::Reverse, collections::BinaryHeap, ops::Range, sync::Arc};
 
-use foil_project::session::{
-    ChannelId, DeviceId,
-    routing::{PluginState, SEND_SILENCE_DB},
+use foil_project::{
+    session::{
+        ChannelId, DeviceId,
+        routing::{PluginState, SEND_SILENCE_DB},
+    },
+    time::{MIDI_PPQ, TempoMap},
 };
 
 use crate::{
     EffectMonitor, MAX_BUSES, TrackMix,
     instrument::{INSTRUMENT_OVERFLOW, InstrumentEvents, MAX_INSTRUMENT_EVENTS, SourceEvent},
     plugin::{Cancellation, ChainConfig, ChainWorker, UnitSpec},
+    recording::BeatGrid,
     render::BLOCK_FRAMES,
     streaming::PAGE_FRAMES,
 };
@@ -139,10 +143,13 @@ pub(crate) struct RoutingPlan {
     pub curves: Vec<DeviceCurves>,
     /// Empty in a live plan.
     pub stems: Vec<Stem>,
+    /// The song time the chains play in. Only a plan without any processing lacks it.
+    pub tempo: Option<TempoMap>,
 }
 
 /// What a chain needs to play its curves.
 struct ChainCurves {
+    grid: BeatGrid,
     table: Arc<CurveTable>,
     /// The parameters it was prepared to move, for each unit.
     driven: Vec<Arc<[u64]>>,
@@ -353,7 +360,8 @@ impl RoutingPlan {
         let same_chain = |a: &[Insert], b: &[Insert]| {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_device(a, b))
         };
-        self.instruments.len() == next.instruments.len()
+        self.tempo == next.tempo
+            && self.instruments.len() == next.instruments.len()
             && self
                 .instruments
                 .iter()
@@ -635,7 +643,6 @@ pub(crate) struct TransportClock {
     pub sample: u64,
     pub timeline: u64,
     pub rate_hz: u32,
-    pub bpm: u16,
     pub moving: bool,
     pub recording: bool,
     pub cycle: Option<[u64; 2]>,
@@ -661,34 +668,134 @@ impl TransportClock {
         }
     }
 
-    fn update(self, previous: Option<Self>) -> Option<crate::plugin::Transport> {
-        let unchanged = previous.is_some_and(|old| {
+    /// The frames from here, at most `limit`, that one musical context describes: up to the
+    /// end of the loop or the next change of tempo or meter, and only briefly along a ramp.
+    fn span(self, grid: &BeatGrid, limit: usize) -> usize {
+        if !self.moving {
+            return limit;
+        }
+        let mut frames = limit as u64;
+        if let Some([_, end]) = self.cycle
+            && self.timeline < end
+        {
+            frames = frames.min(end - self.timeline);
+        }
+        if let Some(next) = grid.next_boundary(self.timeline) {
+            frames = frames.min(next - self.timeline);
+        }
+        if grid.is_ramp(self.timeline) {
+            frames = frames.min(RAMP_FRAMES);
+        }
+        frames as usize
+    }
+
+    /// What a host has to be told at this frame, after it was last told `previous`.
+    fn update(self, previous: Option<Self>, grid: &BeatGrid) -> Option<crate::plugin::Transport> {
+        let continued = previous.filter(|old| {
             let advanced = old.advance(self.sample.saturating_sub(old.sample));
             advanced == self && self.timeline >= old.timeline
         });
-        if unchanged {
+        if let Some(old) = continued
+            && (!self.moving
+                || !grid.is_ramp(self.timeline)
+                    && grid
+                        .next_boundary(old.timeline)
+                        .is_none_or(|next| next > self.timeline))
+        {
             return None;
         }
-        let as_beats =
-            |frames| frames as f64 * f64::from(self.bpm) / (f64::from(self.rate_hz) * 60.);
-        let beat = as_beats(self.timeline);
-        let beats = foil_project::time::TempoMap::BEATS_PER_BAR;
-        let bar = f64::from(beats);
+        let ppq = MIDI_PPQ as f64;
+        let pulse = grid.pulse_at_frame(self.timeline);
+        let mut bar = grid.tempo.position(pulse as u64).bar();
+        // A bar line rounds to a frame that may lie just ahead of its exact pulse.
+        if let Ok(next) = grid.tempo.bar_start(bar + 1)
+            && grid
+                .frame_at_pulse(next)
+                .is_ok_and(|frame| frame <= self.timeline)
+        {
+            bar += 1;
+        }
+        let bar_start = grid
+            .tempo
+            .bar_start(bar)
+            .expect("the bar of a position has a start");
+        let meter = grid.tempo.meter_at(bar_start);
+        let frame_of = |pulse| grid.frame_at_pulse(pulse).unwrap_or(u64::MAX);
+        let mut quarter = pulse as u64 / MIDI_PPQ * MIDI_PPQ;
+        if frame_of(quarter) < self.timeline {
+            quarter += MIDI_PPQ;
+        }
+        let next_beat = frame_of(quarter).saturating_sub(self.timeline);
+        let beats = |frame| grid.pulse_at_frame(frame) / ppq;
         Some(crate::plugin::Transport {
             anchor_frame: self.sample,
-            tempo_bpm: f64::from(self.bpm),
-            beat,
-            bar_start_beat: (beat / bar).floor() * bar,
-            numerator: u32::from(beats),
-            denominator: 4,
+            timeline_frame: self.timeline,
+            tempo_bpm: grid.bpm_at_frame(self.timeline),
+            beat: (pulse / ppq).max(bar_start as f64 / ppq),
+            bar_start_beat: bar_start as f64 / ppq,
+            bar_number: bar - 1,
+            next_beat_frames: u32::try_from(next_beat).unwrap_or(u32::MAX),
+            numerator: u32::from(meter.numerator()),
+            denominator: u32::from(meter.denominator()),
             moving: self.moving,
             recording: self.recording,
-            cycle: self
-                .cycle
-                .map(|[start, end]| (as_beats(start), as_beats(end))),
-            changed: true,
+            cycle: self.cycle.map(|[start, end]| (beats(start), beats(end))),
+            cycle_frames: self.cycle.map(|[start, end]| (start, end)),
+            changed: continued.is_none(),
         })
     }
+}
+
+/// How often a host is told the tempo of a ramp.
+const RAMP_FRAMES: u64 = 64;
+
+/// What a host of one chain was last told about the song.
+struct HostClock {
+    grid: BeatGrid,
+    last: Option<TransportClock>,
+}
+
+impl HostClock {
+    fn new(grid: BeatGrid) -> Self {
+        Self { grid, last: None }
+    }
+
+    /// Tells `host` the context and the values of the next slice of a block of `len` frames that
+    /// begins at `block`. Returns the clock of the slice, which starts `at` frames into the
+    /// block, and where it ends.
+    fn slice(
+        &mut self,
+        host: &mut ChainWorker,
+        curves: &mut BlockCurves,
+        block: TransportClock,
+        at: usize,
+        len: usize,
+    ) -> Result<(TransportClock, usize), crate::plugin::Error> {
+        let clock = block.advance(at as u64);
+        let end = at + clock.span(&self.grid, len - at);
+        if let Some(transport) = clock.update(self.last, &self.grid) {
+            host.set_transport(Some(transport))?;
+        }
+        host.schedule(curves.block(clock, &self.grid, end - at));
+        self.last = Some(clock);
+        Ok((clock, end))
+    }
+}
+
+/// Removes the events before frame `end` of a block from `events` and counts their offsets from
+/// frame `start`.
+fn take_events<'a>(
+    events: &mut &'a mut [SourceEvent],
+    start: usize,
+    end: usize,
+) -> &'a [SourceEvent] {
+    let count = events.partition_point(|event| (event.offset as usize) < end);
+    let (slice, rest) = std::mem::take(events).split_at_mut(count);
+    *events = rest;
+    for event in slice.iter_mut() {
+        event.offset -= start as u32;
+    }
+    slice
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -803,16 +910,18 @@ impl ChainRole {
 
 struct OfflineChain {
     worker: ChainWorker,
-    clock: Option<TransportClock>,
+    clock: HostClock,
     generation: u64,
     reset_pending: bool,
     instrument: Option<InstrumentEvents>,
+    /// The events of an instrument, counted from the slice that plays them.
+    events: Vec<SourceEvent>,
     curves: BlockCurves,
 }
 
 impl OfflineChain {
     fn reset(&mut self) {
-        self.clock = None;
+        self.clock.last = None;
         self.curves.reset();
         self.generation = self.generation.wrapping_add(1);
         self.reset_pending = true;
@@ -821,16 +930,71 @@ impl OfflineChain {
         }
     }
 
-    fn update(&mut self, clock: TransportClock, frames: usize) -> Result<(), crate::plugin::Error> {
+    fn catch_up(&mut self) -> Result<(), crate::plugin::Error> {
         if self.reset_pending {
             self.worker.reset(self.generation)?;
             self.reset_pending = false;
         }
-        if let Some(transport) = clock.update(self.clock) {
-            self.worker.set_transport(Some(transport))?;
+        Ok(())
+    }
+
+    fn process(
+        &mut self,
+        clock: TransportClock,
+        block: &[[f32; 2]],
+        side: Option<&[[f32; 2]]>,
+        out: &mut [[f32; 2]],
+    ) -> Result<(), crate::plugin::Error> {
+        self.catch_up()?;
+        let mut at = 0;
+        while at < block.len() {
+            let (here, end) =
+                self.clock
+                    .slice(&mut self.worker, &mut self.curves, clock, at, block.len())?;
+            self.worker.process(
+                self.generation,
+                here.sample,
+                here.sample,
+                block[at..end].as_flattened(),
+                side.map(|side| side[at..end].as_flattened()),
+                out[at..end].as_flattened_mut(),
+            )?;
+            at = end;
         }
-        self.worker.schedule(self.curves.block(clock, frames));
-        self.clock = Some(clock);
+        Ok(())
+    }
+
+    fn process_instrument(
+        &mut self,
+        clock: TransportClock,
+        events: &[SourceEvent],
+        block: &mut [[f32; 2]],
+    ) -> Result<(), crate::plugin::Error> {
+        if events.len() > MAX_INSTRUMENT_EVENTS {
+            return Err(crate::plugin::Error::Invalid(INSTRUMENT_OVERFLOW));
+        }
+        self.catch_up()?;
+        self.events.clear();
+        self.events.extend_from_slice(events);
+        let mut events = self.events.as_mut_slice();
+        let instrument = self.instrument.as_mut().unwrap();
+        let mut at = 0;
+        while at < block.len() {
+            let (here, end) =
+                self.clock
+                    .slice(&mut self.worker, &mut self.curves, clock, at, block.len())?;
+            let events = instrument
+                .translate(take_events(&mut events, at, end))
+                .map_err(crate::plugin::Error::Invalid)?;
+            self.worker.process_instrument(
+                self.generation,
+                here.sample,
+                here.sample,
+                events,
+                block[at..end].as_flattened_mut(),
+            )?;
+            at = end;
+        }
         Ok(())
     }
 }
@@ -842,6 +1006,7 @@ enum Processor {
 }
 
 pub(crate) struct Chain {
+    grid: BeatGrid,
     role: ChainRole,
     stages: Vec<Stage>,
     latency: usize,
@@ -878,6 +1043,7 @@ impl StageKey {
 
 /// What all chains of a graph are prepared with.
 struct Preparation<'a> {
+    grid: BeatGrid,
     table: &'a Arc<CurveTable>,
     processing: Processing,
     cancel: &'a Cancellation,
@@ -930,6 +1096,7 @@ impl Chain {
         preparation: &mut Preparation<'_>,
     ) -> Result<Self, String> {
         let mut chain = Self {
+            grid: preparation.grid.clone(),
             role,
             stages: Vec::new(),
             latency: 0,
@@ -1041,7 +1208,14 @@ impl Chain {
                 }
                 Stage::BuiltIn(effect, key) => {
                     let side = key.samples(keys, block.len());
-                    effect.process(clock, block, side, song_frame, monitor(effect.slot));
+                    effect.process(
+                        clock,
+                        &self.grid,
+                        block,
+                        side,
+                        song_frame,
+                        monitor(effect.slot),
+                    );
                     if let Some(wet) = wet.as_deref_mut() {
                         wet.fill(true);
                     }
@@ -1085,6 +1259,7 @@ impl PluginRun {
         preparation: &mut Preparation<'_>,
     ) -> Result<Self, String> {
         let Preparation {
+            ref grid,
             table,
             processing,
             cancel,
@@ -1218,10 +1393,15 @@ impl PluginRun {
                         Processor::Offline(Box::new(OfflineChain {
                             worker,
                             curves,
-                            clock: None,
+                            clock: HostClock::new(grid.clone()),
                             generation: 0,
                             reset_pending: false,
                             instrument: (role == ChainRole::Instrument).then(InstrumentEvents::new),
+                            events: Vec::with_capacity(if role == ChainRole::Instrument {
+                                MAX_INSTRUMENT_EVENTS
+                            } else {
+                                0
+                            }),
                         }))
                     } else {
                         latency = latency
@@ -1242,6 +1422,7 @@ impl PluginRun {
                             Ok(()) => LiveChain::new(
                                 worker,
                                 ChainCurves {
+                                    grid: grid.clone(),
                                     table: Arc::clone(table),
                                     driven,
                                     upstream,
@@ -1345,18 +1526,9 @@ impl PluginRun {
                     wet.fill(true);
                 }
                 let mut out = [[0.; 2]; BLOCK_FRAMES];
-                let render = (|| {
-                    offline.update(clock, block.len())?;
-                    offline.worker.process(
-                        offline.generation,
-                        clock.sample,
-                        clock.sample,
-                        block.as_flattened(),
-                        side.map(<[_]>::as_flattened),
-                        out[..block.len()].as_flattened_mut(),
-                    )
-                })();
-                render.map_err(|error| self.render_error(clock, block.len(), error.to_string()))?;
+                offline
+                    .process(clock, block, side, &mut out[..block.len()])
+                    .map_err(|error| self.render_error(clock, block.len(), error.to_string()))?;
                 block.copy_from_slice(&out[..block.len()]);
             }
             Processor::Live(live) => live.process(clock, block, side, &mut self.dry, wet),
@@ -1375,26 +1547,9 @@ impl PluginRun {
             Processor::Live(live) => live.process_instrument(clock, events, block),
             Processor::Offline(offline) => {
                 let frames = block.len();
-                let render = (|| {
-                    if events.len() > MAX_INSTRUMENT_EVENTS {
-                        return Err(crate::plugin::Error::Invalid(INSTRUMENT_OVERFLOW));
-                    }
-                    offline.update(clock, frames)?;
-                    let events = offline
-                        .instrument
-                        .as_mut()
-                        .unwrap()
-                        .translate(events)
-                        .map_err(crate::plugin::Error::Invalid)?;
-                    offline.worker.process_instrument(
-                        offline.generation,
-                        clock.sample,
-                        clock.sample,
-                        events,
-                        block.as_flattened_mut(),
-                    )
-                })();
-                render.map_err(|error| self.render_error(clock, frames, error.to_string()))?;
+                offline
+                    .process_instrument(clock, events, block)
+                    .map_err(|error| self.render_error(clock, frames, error.to_string()))?;
             }
         }
         Ok(())
@@ -1517,7 +1672,9 @@ impl Graph {
             return Ok(None);
         }
         let order = plan.order().ok_or("The channel routing has a cycle.")?;
+        let tempo = plan.tempo.as_ref().ok_or("The routing has no tempo map.")?;
         let mut preparation = Preparation {
+            grid: BeatGrid::new(processing.rate_hz, tempo),
             table,
             processing,
             cancel,
@@ -1813,6 +1970,139 @@ impl Graph {
     }
 }
 
+#[cfg(test)]
+mod transport_tests {
+    use foil_project::time::{MeterChange, TempoPoint, TempoRate, Transition};
+
+    use super::*;
+    use crate::instrument::{EventKind, EventLayer};
+
+    /// 120 BPM in 4/4, then 60 BPM in 3/4 from the third bar, four seconds in.
+    fn grid(second: Transition) -> BeatGrid {
+        let point = |pulse, bpm, transition| {
+            TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), transition)
+        };
+        let map = TempoMap::new(
+            vec![point(0, 120., second), point(7_680, 60., Transition::Hold)],
+            vec![
+                MeterChange::new(1, 4, 4).unwrap(),
+                MeterChange::new(3, 3, 4).unwrap(),
+            ],
+        )
+        .unwrap();
+        BeatGrid::new(48_000, &map)
+    }
+
+    fn clock(sample: u64, timeline: u64, cycle: Option<[u64; 2]>) -> TransportClock {
+        TransportClock {
+            sample,
+            timeline,
+            rate_hz: 48_000,
+            moving: true,
+            recording: false,
+            cycle,
+        }
+    }
+
+    /// The offset, length and context update of every slice of one block.
+    fn slices(
+        grid: &BeatGrid,
+        block: TransportClock,
+        frames: usize,
+        mut last: Option<TransportClock>,
+    ) -> Vec<(usize, usize, Option<crate::plugin::Transport>)> {
+        let mut slices = Vec::new();
+        let mut at = 0;
+        while at < frames {
+            let here = block.advance(at as u64);
+            let len = here.span(grid, frames - at);
+            slices.push((at, len, here.update(last, grid)));
+            last = Some(here);
+            at += len;
+        }
+        slices
+    }
+
+    #[test]
+    fn tempo_map_splits_a_block_where_tempo_and_meter_change() {
+        let grid = grid(Transition::Hold);
+        let before = clock(0, 192_000 - 356, None);
+        let block = clock(256, 192_000 - 100, None);
+        let slices = slices(&grid, block, 256, Some(before));
+        assert_eq!(
+            slices.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(),
+            [(0, 100), (100, 156)]
+        );
+        let changed = slices[1].2.unwrap();
+        assert_eq!(changed.anchor_frame, 356);
+        assert_eq!(changed.timeline_frame, 192_000);
+        assert_eq!(changed.tempo_bpm, 60.);
+        assert_eq!((changed.numerator, changed.denominator), (3, 4));
+        assert_eq!((changed.beat, changed.bar_start_beat), (8., 8.));
+        assert_eq!((changed.bar_number, changed.next_beat_frames), (2, 0));
+        // The song runs on, so the new anchor is not a seek.
+        assert!(!changed.changed);
+    }
+
+    #[test]
+    fn tempo_map_loop_return_is_a_discontinuity_at_its_own_offset() {
+        let grid = grid(Transition::Hold);
+        let cycle = Some([96_000, 144_000]);
+        let slices = slices(&grid, clock(0, 144_000 - 30, cycle), 128, None);
+        assert_eq!(
+            slices.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(),
+            [(0, 30), (30, 98)]
+        );
+        let wrapped = slices[1].2.unwrap();
+        assert_eq!((wrapped.anchor_frame, wrapped.timeline_frame), (30, 96_000));
+        assert_eq!(wrapped.cycle_frames, Some((96_000, 144_000)));
+        assert_eq!(wrapped.cycle, Some((4., 6.)));
+        assert!(wrapped.changed);
+    }
+
+    #[test]
+    fn tempo_map_ramp_gets_a_new_anchor_every_64_frames_without_a_seek() {
+        let grid = grid(Transition::Ramp { bend: 0, end: None });
+        let slices = slices(
+            &grid,
+            clock(0, 1_000, None),
+            200,
+            Some(clock(0, 1_000, None)),
+        );
+        assert_eq!(
+            slices.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(),
+            [(0, 64), (64, 64), (128, 64), (192, 8)]
+        );
+        let updates: Vec<_> = slices.iter().filter_map(|s| s.2).collect();
+        assert_eq!(updates.len(), 4);
+        assert!(updates.iter().all(|update| !update.changed));
+        assert!(updates.windows(2).all(|w| w[1].tempo_bpm < w[0].tempo_bpm));
+    }
+
+    #[test]
+    fn tempo_map_steady_song_is_told_once() {
+        let grid = grid(Transition::Hold);
+        let first = clock(0, 0, None);
+        assert!(first.update(None, &grid).unwrap().changed);
+        assert!(first.advance(512).update(Some(first), &grid).is_none());
+    }
+
+    #[test]
+    fn tempo_map_slices_count_event_offsets_from_their_own_start() {
+        let event = |offset| SourceEvent {
+            offset,
+            source: EventLayer::Score,
+            event: EventKind::Release,
+        };
+        let mut events = [event(0), event(99), event(100), event(255)];
+        let mut rest = events.as_mut_slice();
+        let offsets = |events: &[SourceEvent]| events.iter().map(|e| e.offset).collect::<Vec<_>>();
+        assert_eq!(offsets(take_events(&mut rest, 0, 100)), [0, 99]);
+        assert_eq!(offsets(take_events(&mut rest, 100, 256)), [0, 155]);
+        assert!(rest.is_empty());
+    }
+}
+
 #[cfg(all(test, not(target_os = "macos")))]
 mod instrument_tests {
     use super::*;
@@ -1845,6 +2135,7 @@ mod instrument_tests {
                 }),
                 None,
             ],
+            tempo: Some(TempoMap::audio()),
             ..RoutingPlan::default()
         };
         let cancel = Cancellation::default();
@@ -1864,7 +2155,6 @@ mod instrument_tests {
             sample: 0,
             timeline: 0,
             rate_hz: 48_000,
-            bpm: 120,
             moving: true,
             recording: false,
             cycle: None,

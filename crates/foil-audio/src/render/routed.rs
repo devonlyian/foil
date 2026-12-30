@@ -467,7 +467,6 @@ impl RoutedMix {
             sample: first,
             timeline,
             rate_hz: self.graph.rate_hz,
-            bpm: block.bpm,
             moving: block.page.is_some() || block.recording,
             recording: block.recording,
             cycle: block.page.and_then(|(page, _)| {
@@ -1019,7 +1018,7 @@ mod tests {
         let plan = Arc::new(Prepared::new(
             &plan.tracks,
             48_000,
-            Arc::new(Coefficients::new(&plan.mix)),
+            Arc::new(Coefficients::new(&plan.mix, 48_000)),
         ));
         let signals = Arc::new(Signals::default());
         let mut disk = DiskPump::new(Arc::clone(&signals));
@@ -1032,7 +1031,6 @@ mod tests {
             at: 52,
             loop_range: None,
             repeat_short: false,
-            tempo_bpm: Some(120),
             end: ReadEnd::Song,
             routing: None,
         }));
@@ -1122,8 +1120,9 @@ mod tests {
         let mix = MixState {
             tracks: vec![TrackMix::default()],
             clip_gains_db: vec![0.],
-            tempo_bpm: Some(120),
+            tempo: Some(foil_project::time::TempoMap::audio()),
             routing: RoutingPlan {
+                tempo: Some(foil_project::time::TempoMap::audio()),
                 sources: vec![vec![]],
                 outputs: vec![Some(0)],
                 buses: vec![bus(1, half_db, Some(1)), bus(2, 0., None), bus(3, 0., None)],
@@ -1149,7 +1148,7 @@ mod tests {
             auxiliary: None,
         });
         page.span_starts[1..].fill(1);
-        page.controls = Some(Arc::new(Coefficients::new(&mix)));
+        page.controls = Some(Arc::new(Coefficients::new(&mix, 48_000)));
         let mut offline = OfflineMix::new(48_000, &mix).unwrap();
         let mut out = [[0.; 2]; 256];
         assert!(offline.mix(&page, 0, &mut out).unwrap());

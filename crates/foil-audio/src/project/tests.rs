@@ -1,5 +1,6 @@
 use std::{
     fs,
+    ops::Range,
     path::Path,
     time::{Duration, SystemTime},
 };
@@ -15,6 +16,7 @@ use foil_project::session::{
     routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
     storage::{SaveTarget, read_project, save_project},
 };
+use foil_project::time::{TempoMap, TempoPoint, TempoRate, Transition};
 
 use super::*;
 use crate::{
@@ -2611,4 +2613,67 @@ fn mastering_raises_the_mix_but_not_the_master_stem_and_keeps_them_aligned() {
     }
     assert_eq!(frames, 4_800);
     assert!((loudest - 0.25).abs() < 1e-3, "{loudest}");
+}
+
+#[test]
+fn tempo_map_offline_render_places_and_seeks_notes_across_a_tempo_change() {
+    let mut session = Session::empty();
+    add_piano(
+        &mut session,
+        MidiClipInput::new(
+            "Boundary",
+            0,
+            9_600,
+            vec![NoteInput::new(0, 69, 7_680, 960, 100)],
+            vec![],
+        ),
+    );
+    let point =
+        |pulse, bpm| TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), Transition::Hold);
+    let tempo = TempoMap::new(
+        vec![point(0, 120.), point(7_680, 60.)],
+        session.tempo().meters().to_vec(),
+    )
+    .unwrap();
+    for hz in [44_100, 48_000] {
+        let (_, mut plan, opener) = SessionMix::prepare(&session).unwrap();
+        plan.mix.tempo = Some(tempo.clone());
+        plan.mix.routing.tempo = Some(tempo.clone());
+        let clip = &mut plan.tracks[0].clips[0];
+        clip.range_ticks.end = tempo.time_at_pulse(9_600).unwrap().ticks();
+        let ClipSource::Midi(score) = &mut clip.source else {
+            panic!("the piano clip is MIDI");
+        };
+        *score = Arc::new(MidiScore {
+            phrase: Arc::clone(&score.phrase),
+            start_pulse: score.start_pulse,
+            tempo: tempo.clone(),
+            velocity_percent: score.velocity_percent,
+        });
+        let render = |frames: Range<u64>| {
+            let mut render = RangeRender::prepare(&plan, Arc::clone(&opener), frames, hz, || true)
+                .unwrap()
+                .unwrap();
+            let mut pcm = Vec::new();
+            while let Some(block) = render.next(|| true).unwrap() {
+                pcm.extend_from_slice(block);
+            }
+            pcm
+        };
+        let second = u64::from(hz);
+        let onset = 4 * hz as usize;
+        let full = render(0..6 * second);
+        assert!(full[..onset].iter().all(|frame| *frame == [0.; 2]));
+        assert!(
+            full[onset..onset + 64]
+                .iter()
+                .any(|frame| *frame != [0.; 2])
+        );
+        // At 60 BPM the quarter note is still held past its 120 BPM end at 4.5 s.
+        let held = onset + hz as usize * 7 / 10;
+        assert!(full[held..held + 256].iter().any(|frame| *frame != [0.; 2]));
+        for start in [4 * second - 1_000, 4 * second, 4 * second + 1_000] {
+            assert_audio(&render(start..6 * second), &full[start as usize..]);
+        }
+    }
 }

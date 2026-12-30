@@ -51,7 +51,6 @@ pub(crate) struct Page {
     pub len: usize,
     pub eof: bool,
     pub loop_range: Option<Range<u64>>,
-    pub tempo_bpm: Option<u16>,
     pub song_end: u64,
     pub transport_loop: Option<Range<u64>>,
     pub controls: Option<Arc<Coefficients>>,
@@ -81,7 +80,6 @@ impl Page {
             len: 0,
             eof: false,
             loop_range: None,
-            tempo_bpm: None,
             song_end: 0,
             transport_loop: None,
             controls: None,
@@ -500,7 +498,6 @@ pub(crate) struct ReadRequest {
     pub at: u64,
     pub loop_range: Option<Range<u64>>,
     pub repeat_short: bool,
-    pub tempo_bpm: Option<u16>,
     pub end: ReadEnd,
     pub routing: Option<crate::render::EffectGraphs>,
 }
@@ -666,7 +663,6 @@ impl Cursor {
         page.audition = false;
         page.first = self.at;
         page.len = len;
-        page.tempo_bpm = req.tempo_bpm;
         page.song_end = req.plan.end;
         page.transport_loop.clone_from(&req.loop_range);
         page.controls = Some(Arc::clone(&req.plan.controls));
@@ -1411,12 +1407,7 @@ pub(crate) struct PageReader {
 }
 
 impl PageReader {
-    pub fn range(
-        plan: Arc<Prepared>,
-        opener: Arc<dyn SourceOpener>,
-        frames: Range<u64>,
-        tempo_bpm: Option<u16>,
-    ) -> Self {
+    pub fn range(plan: Arc<Prepared>, opener: Arc<dyn SourceOpener>, frames: Range<u64>) -> Self {
         // This reader owns its gate, so nothing else can supersede or stop the epoch.
         let signals = Signals::default();
         signals.request(1, Gate::Running);
@@ -1429,7 +1420,6 @@ impl PageReader {
             at: frames.start,
             loop_range: None,
             repeat_short: false,
-            tempo_bpm,
         });
         cursor.prepare_recovery = false;
         Self {
@@ -1519,7 +1509,7 @@ mod tests {
         Arc::new(Prepared::new(
             &plan.tracks,
             RATE,
-            Arc::new(Coefficients::new(&plan.mix)),
+            Arc::new(Coefficients::new(&plan.mix, RATE)),
         ))
     }
 
@@ -1537,7 +1527,6 @@ mod tests {
             at,
             repeat_short: loop_range.is_some(),
             loop_range,
-            tempo_bpm: Some(120),
         }
     }
 
@@ -1574,12 +1563,7 @@ mod tests {
                 CcInput::new(0, 1, 130, 94),
             ],
         )]);
-        let mut reader = PageReader::range(
-            Arc::clone(&prepared),
-            Arc::new(Silence),
-            1000..4000,
-            Some(120),
-        );
+        let mut reader = PageReader::range(Arc::clone(&prepared), Arc::new(Silence), 1000..4000);
         let first = reader.next_page().unwrap().unwrap();
         assert!(
             first.spans.is_empty(),
@@ -1813,7 +1797,7 @@ mod tests {
             clip_gains_db: vec![0.0; tracks.len()],
             ..MixState::default()
         };
-        let plan = Prepared::new(&tracks, 48_000, Arc::new(Coefficients::new(&mix)));
+        let plan = Prepared::new(&tracks, 48_000, Arc::new(Coefficients::new(&mix, 48_000)));
         let signals = Arc::new(Signals::default());
         let mut disk = DiskPump::new(Arc::clone(&signals));
         let (pipe, mut render) = pipes();
@@ -1829,7 +1813,6 @@ mod tests {
             at: 0,
             loop_range: None,
             repeat_short: false,
-            tempo_bpm: None,
         }));
         signals.request(1, Gate::Waiting);
 

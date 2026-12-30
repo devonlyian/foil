@@ -3,17 +3,22 @@ use std::{
     process::{Command, Stdio},
 };
 
-use foil_project::session::{
-    ChannelId, Command as Edit, Param,
-    storage::{SaveTarget, save_project},
-    versions::{VersionFrom, VersionOp, VersionReason},
+use foil_project::{
+    session::{
+        ChannelId, Command as Edit, Param, Session,
+        midi::{MidiEdit, MidiOp, MidiRecordMode},
+        storage::{SaveTarget, save_project, write_recovery},
+        versions::{VersionFrom, VersionOp, VersionReason},
+    },
+    time::Time,
 };
 use serde_json::{Value, json};
 
 use super::*;
 use crate::{
+    MidiInputRoute, MidiInputSource,
     export::ExportJournal,
-    recording::{TakeStore, storage::tests::fixture},
+    recording::{RecordSchedule, TakeStore, storage::tests::fixture},
 };
 
 fn fixture_run(root: &Path) -> (RecordingJournal, PathBuf, PathBuf) {
@@ -122,7 +127,7 @@ fn dropping_the_claim_reopens_the_run_even_with_a_shared_file_description() {
     let (journal, directory, _) = fixture_run(temp.path());
     let claim = journal.leftovers().pop().unwrap().unwrap();
     // Model the descriptor a Unix child shares until it closes it during exec.
-    let inherited_file = claim.file.try_clone().unwrap();
+    let inherited_file = claim.claim.file.try_clone().unwrap();
     drop(claim);
 
     let recovered = journal.leftovers().pop().unwrap().unwrap();
@@ -197,14 +202,91 @@ fn rejects_tampered_or_oversized_registry_entries_without_deleting_a_valid_run()
 }
 
 #[test]
+fn tempo_map_recovery_reads_version_2_and_rejects_a_base_with_another_map() {
+    let temp = tempfile::tempdir().unwrap();
+    let journal = RecordingJournal::new(temp.path().join("recovery"));
+    let mut session = Session::empty();
+    let edit = MidiEdit::new(
+        &session,
+        vec![MidiOp::AddTrack {
+            name: "Piano".into(),
+            clips: Vec::new(),
+        }],
+    );
+    session.execute(Edit::Midi(edit)).unwrap();
+    let route = MidiInputRoute {
+        track: session.channels()[0].id(),
+        source: MidiInputSource::ComputerKeyboard,
+        channel: None,
+        monitor: false,
+        mode: MidiRecordMode::Merge,
+    };
+    let schedule = RecordSchedule::new(Time::ZERO, None, None, 1, false)
+        .compile(session.tempo(), 48_000)
+        .unwrap();
+    let midi = MidiSchedule::new(&route, &schedule);
+    let layout =
+        RecordingLayout::with_midi(48_000, Vec::new(), 0, None, false, Some(midi)).unwrap();
+    let store = TakeStore::new(&journal, None, session.to_project_file().unwrap(), layout).unwrap();
+    let directory = store.directory().to_owned();
+    let record_path = directory.with_extension("json");
+    drop(store);
+    let current: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+    assert_eq!(current["version"], json!(3));
+
+    let mut legacy = current.clone();
+    legacy["version"] = json!(2);
+    let fields = legacy["midi"].as_object_mut().unwrap();
+    fields.remove("count_in_bars");
+    fields.remove("tempo_digest");
+    fields.insert("tempo_bpm".into(), json!(120));
+    let check = |entry: &Value| {
+        fs::write(&record_path, serde_json::to_vec(entry).unwrap()).unwrap();
+        journal.leftovers().pop().unwrap().map(drop)
+    };
+    check(&legacy).unwrap();
+    for (version, field, value) in [
+        (2, "tempo_bpm", json!(90)),
+        (2, "count_in_frames", json!(1)),
+        (2, "count_in_bars", json!(1)),
+        (3, "tempo_bpm", json!(120)),
+    ] {
+        let mut changed = legacy.clone();
+        changed["version"] = json!(version);
+        changed["midi"][field] = value;
+        assert!(check(&changed).is_err(), "accepted {changed}");
+    }
+    let mut changed = current.clone();
+    changed["midi"]["tempo_bpm"] = json!(120);
+    assert!(check(&changed).is_err());
+
+    session.execute(Edit::SetTempo(90)).unwrap();
+    write_recovery(
+        session.to_project_file().unwrap(),
+        &base_path(&directory),
+        Some(&directory),
+    )
+    .unwrap();
+    for entry in [&current, &legacy] {
+        let error = check(entry).unwrap_err();
+        assert!(error.to_string().contains("tempo map"), "{error}");
+    }
+}
+
+#[test]
 fn registry_publication_never_replaces_an_existing_name() {
     let temp = tempfile::tempdir().unwrap();
     let (journal, directory, record_path) = fixture_run(temp.path());
     let original = fs::read(&record_path).unwrap();
     let registry = journal.registry(false).unwrap();
     let current = journal.leftovers().pop().unwrap().unwrap();
-    let attempted =
-        RecordingJournal::register(&registry, directory, None, current.layout().clone());
+    let attempted = RecordingJournal::register(
+        &registry,
+        directory,
+        None,
+        current.layout().clone(),
+        current.tempo().clone(),
+    );
     assert!(attempted.is_err());
     assert!(journal.leftovers().is_empty());
     assert_eq!(fs::read_dir(registry).unwrap().count(), 2);

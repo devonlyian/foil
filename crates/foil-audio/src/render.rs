@@ -402,22 +402,23 @@ pub(crate) struct RenderLayout {
 }
 
 pub(crate) struct Coefficients {
+    pub(crate) grid: Option<BeatGrid>,
     plugin_instruments: [u64; 2],
     pub(crate) has_built_ins: bool,
-    automation: Box<[crate::TrackAutomation]>,
-    bus_automation: Box<[crate::TrackAutomation]>,
+    automation: Arc<[crate::TrackAutomation]>,
+    bus_automation: Arc<[crate::TrackAutomation]>,
     tables: Option<&'static AutomationTables>,
     channels: Arc<ChannelCoefficients>,
-    clips: Box<[AtomicU32]>,
+    clips: Arc<[AtomicU32]>,
     pub layout: Arc<RenderLayout>,
 }
 
 impl Coefficients {
-    pub fn new(mix: &MixState) -> Self {
-        Self::for_layout(mix, Arc::default())
+    pub fn new(mix: &MixState, rate_hz: u32) -> Self {
+        Self::for_layout(mix, Arc::default(), rate_hz)
     }
 
-    pub fn for_layout(mix: &MixState, layout: Arc<RenderLayout>) -> Self {
+    pub fn for_layout(mix: &MixState, layout: Arc<RenderLayout>, rate_hz: u32) -> Self {
         let channels = Arc::new(ChannelCoefficients {
             sequence: AtomicU64::new(0),
             tracks: mix
@@ -428,13 +429,19 @@ impl Coefficients {
             master: master_coeffs(mix.master).map(|v| AtomicU32::new(v.to_bits())),
             routing: RoutingCoefficients::new(mix),
         });
-        Self::with_channels(channels, mix, layout)
+        Self::with_channels(
+            channels,
+            mix,
+            layout,
+            mix.tempo.as_ref().map(|map| BeatGrid::new(rate_hz, map)),
+        )
     }
 
     fn with_channels(
         channels: Arc<ChannelCoefficients>,
         mix: &MixState,
         layout: Arc<RenderLayout>,
+        grid: Option<BeatGrid>,
     ) -> Self {
         let mut plugin_instruments = [0; 2];
         for (slot, instrument) in mix.routing.instruments.iter().enumerate() {
@@ -443,6 +450,7 @@ impl Coefficients {
             }
         }
         Self {
+            grid,
             plugin_instruments,
             has_built_ins: mix.routing.built_ins().next().is_some(),
             channels,
@@ -457,6 +465,24 @@ impl Coefficients {
                 .map(|&db| AtomicU32::new(gain(db).to_bits()))
                 .collect(),
         }
+    }
+
+    /// Rate changes must not disconnect the device from published mix controls.
+    pub(crate) fn for_rate(self: &Arc<Self>, rate_hz: u32) -> Arc<Self> {
+        let Some(grid) = self.grid.as_ref().filter(|grid| grid.rate_hz != rate_hz) else {
+            return Arc::clone(self);
+        };
+        Arc::new(Self {
+            grid: Some(BeatGrid::new(rate_hz, &grid.tempo)),
+            plugin_instruments: self.plugin_instruments,
+            has_built_ins: self.has_built_ins,
+            automation: Arc::clone(&self.automation),
+            bus_automation: Arc::clone(&self.bus_automation),
+            tables: self.tables,
+            channels: Arc::clone(&self.channels),
+            clips: Arc::clone(&self.clips),
+            layout: Arc::clone(&self.layout),
+        })
     }
 
     pub(crate) fn is_plugin_instrument(&self, slot: usize) -> bool {
@@ -478,7 +504,12 @@ impl Coefficients {
         mix: &MixState,
     ) -> Self {
         self.publish_channels(previous, previous_live, mix, None);
-        Self::with_channels(Arc::clone(&self.channels), mix, Arc::clone(&self.layout))
+        Self::with_channels(
+            Arc::clone(&self.channels),
+            mix,
+            Arc::clone(&self.layout),
+            self.grid.clone(),
+        )
     }
 
     /// Lets the playback graph show the signal of one of [`crate::routing::RoutingPlan::built_ins`].
@@ -791,7 +822,7 @@ struct MixBlock<'a> {
     midi_route: MidiRouteStamp,
     suppressed: [u64; 2],
     click: Option<&'a [f32]>,
-    bpm: u16,
+    grid: Option<&'a BeatGrid>,
     position: u64,
     recording: bool,
 }
@@ -1118,8 +1149,8 @@ impl OfflineMix {
                 midi_route: None,
                 suppressed: [0; 2],
                 click: None,
-                bpm: page.tempo_bpm.unwrap_or(120),
-                position: page.first + offset as u64,
+                grid: controls.grid.as_ref(),
+                position: page.first + (offset + chunk * BLOCK_FRAMES) as u64,
                 recording: false,
             };
             let ready = if let Some(routing) = &mut self.routing {
@@ -1422,7 +1453,6 @@ pub(crate) struct RenderSetup {
     pub(crate) monitor: Option<Monitor>,
     pub(crate) recording: Option<RenderRecording>,
     pub(crate) clock_origin: Instant,
-    pub(crate) grid: BeatGrid,
     pub(crate) midi: Box<MidiRenderer>,
 }
 
@@ -1445,7 +1475,7 @@ impl Click {
 
     fn block(
         &mut self,
-        grid: BeatGrid,
+        grid: &BeatGrid,
         first: u64,
         frames: usize,
         count_in: bool,
@@ -1458,18 +1488,16 @@ impl Click {
         if !enabled {
             return None;
         }
-        let mut beat = grid.at_or_after(first);
-        let mut beat_frame = grid.frame(beat);
-        if self.tail.is_none() && beat_frame >= first + frames as u64 {
+        let mut next = grid.next_click(first);
+        if self.tail.is_none() && next.is_none_or(|(frame, _)| frame >= first + frames as u64) {
             return None;
         }
         for (frame, out) in (first..).zip(&mut self.samples[..frames]) {
-            if frame == beat_frame {
-                let accent =
-                    beat.is_multiple_of(u64::from(foil_project::time::TempoMap::BEATS_PER_BAR));
+            if let Some((at, accent)) = next
+                && frame == at
+            {
                 self.tail = Some((accent, 0));
-                beat += 1;
-                beat_frame = grid.frame(beat);
+                next = grid.next_click(frame + 1);
             }
             *out = if let Some((accent, offset)) = self.tail {
                 let waveform = if accent {
@@ -2001,17 +2029,11 @@ impl Renderer {
                     break;
                 }
                 if let Some(setup) = &mut self.setup
-                    && let Some(bpm) = next.tempo_bpm
-                    && setup.grid.bpm != bpm
-                {
-                    setup.grid.bpm = bpm;
-                    self.click.tail = None;
-                    self.click.expected = None;
-                }
-                if let Some(setup) = &mut self.setup
                     && let Some(controls) = &next.controls
                     && setup.controls.layout.id != controls.layout.id
                 {
+                    self.click.tail = None;
+                    self.click.expected = None;
                     let reuse = next
                         .routing
                         .as_ref()
@@ -2128,19 +2150,14 @@ impl Renderer {
                 }
             }
             if n != 0 {
-                let (standby, recording, monitor, clock_grid, midi_renderer, routing) = self
+                let (standby, recording, monitor, midi_renderer, routing) = self
                     .setup
                     .as_mut()
-                    .map_or((None, None, None, None, None, None), |setup| {
-                        let grid = setup
-                            .recording
-                            .as_ref()
-                            .map_or(setup.grid, |recording| recording.run.schedule.grid);
+                    .map_or((None, None, None, None, None), |setup| {
                         (
                             Some(setup.controls.as_ref()),
                             setup.recording.as_mut(),
                             setup.monitor.as_mut(),
-                            Some(grid),
                             Some(setup.midi.as_mut()),
                             Some(&mut setup.graphs),
                         )
@@ -2151,7 +2168,14 @@ impl Renderer {
                 self.peaks.bus_count = controls.layout.buses.len();
                 let samples = &mut self.scratch[..n];
                 self.peaks.serial = self.signals.meter_serial.fetch_add(1, Relaxed) + 1;
-                let click = clock_grid.and_then(|grid| {
+                let click_grid = if count_in {
+                    recording
+                        .as_ref()
+                        .map(|recording| &recording.run.schedule.count_in_grid)
+                } else {
+                    controls.grid.as_ref()
+                };
+                let click = click_grid.and_then(|grid| {
                     self.click.block(
                         grid,
                         audible,
@@ -2240,7 +2264,7 @@ impl Renderer {
                     midi_route,
                     suppressed: suppress,
                     click,
-                    bpm: clock_grid.map_or(120, |grid| grid.bpm),
+                    grid: controls.grid.as_ref(),
                     position,
                     recording: recording.is_some(),
                 };
@@ -2541,9 +2565,50 @@ mod instrument_tests {
     use crate::instrument::{EventKind, EventLayer, SourceEvent};
 
     #[test]
+    fn tempo_map_click_observes_half_open_blocks_and_restarts_after_seek() {
+        use foil_project::time::{MeterChange, TempoMap, TempoPoint, TempoRate, Transition};
+        let map = TempoMap::new(
+            vec![
+                TempoPoint::new(0, TempoRate::from_bpm(120.).unwrap(), Transition::Hold),
+                TempoPoint::new(7680, TempoRate::from_bpm(60.).unwrap(), Transition::Hold),
+            ],
+            vec![
+                MeterChange::new(1, 4, 4).unwrap(),
+                MeterChange::new(3, 6, 8).unwrap(),
+            ],
+        )
+        .unwrap();
+        for rate in [44_100, 48_000] {
+            let grid = BeatGrid::new(rate, &map);
+            let mut click = Click::new(rate);
+            let sounds = ClickSounds::new(rate);
+            let first = u64::from(rate) * 4;
+            assert!(click.block(&grid, first - 1, 1, false, true).is_none());
+            assert_eq!(
+                click.block(&grid, first, 32, false, true).unwrap(),
+                &sounds.accent()[..32]
+            );
+            assert_eq!(
+                click.block(&grid, first + 32, 32, false, true).unwrap(),
+                &sounds.accent()[32..64]
+            );
+            let second = first + u64::from(rate) / 2;
+            assert!(click.block(&grid, second - 1, 1, false, true).is_none());
+            assert_eq!(
+                click.block(&grid, second, 32, false, true).unwrap(),
+                &sounds.normal()[..32]
+            );
+            assert_eq!(
+                click.block(&grid, first, 32, false, true).unwrap(),
+                &sounds.accent()[..32]
+            );
+        }
+    }
+
+    #[test]
     fn au_instrument_render_direct_keeps_au_events_on_standard_without_slot_mirror() {
         let graphs = EffectGraphs::new(None, None, true, true).unwrap();
-        let controls = Coefficients::new(&MixState::default());
+        let controls = Coefficients::new(&MixState::default(), 48_000);
         let events = [SourceEvent {
             offset: 3,
             source: EventLayer::Live,
@@ -2558,7 +2623,7 @@ mod instrument_tests {
             midi_route: Some((2, 1)),
             suppressed: [0; 2],
             click: None,
-            bpm: 120,
+            grid: controls.grid.as_ref(),
             position: 0,
             recording: false,
         };

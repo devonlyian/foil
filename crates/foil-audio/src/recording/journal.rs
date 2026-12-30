@@ -6,9 +6,12 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use foil_project::session::{
-    Channel,
-    storage::{self, ProjectFile},
+use foil_project::{
+    session::{
+        Channel,
+        storage::{self, ProjectFile},
+    },
+    time::TempoMap,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +20,7 @@ use super::{
     storage::{RecordingLayout, RecordingStorageError, RecordingTrack},
 };
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const RUN_PREFIX: &str = "run-";
 const RUN_SUFFIX_LEN: usize = 12;
@@ -46,32 +49,35 @@ struct Entry {
     midi: Option<MidiSchedule>,
 }
 
-/// Exclusive claim on a run. Dropping the claim leaves the journal entry for recovery.
+/// The locked registry entry. Dropping it releases the run to another claimant.
 #[derive(Debug)]
-pub struct RecordingRegistration {
+struct Claim {
     path: PathBuf,
-    directory: PathBuf,
-    project_path: Option<PathBuf>,
-    layout: RecordingLayout,
     file: File,
 }
 
+/// Exclusive claim on a run. Dropping the claim leaves the journal entry for recovery.
+#[derive(Debug)]
+pub struct RecordingRegistration {
+    claim: Claim,
+    directory: PathBuf,
+    project_path: Option<PathBuf>,
+    layout: RecordingLayout,
+    /// The map of the base project, verified against the MIDI schedule.
+    tempo: TempoMap,
+}
+
 impl Entry {
-    fn into_registration(self, path: PathBuf, file: File) -> RecordingRegistration {
-        RecordingRegistration {
-            path,
-            directory: self.directory,
-            project_path: self.project_path,
-            layout: RecordingLayout {
-                rate_hz: self.rate_hz,
-                tracks: self.tracks,
-                first_start_frame: self.first_start_frame,
-                pass_frames: self.pass_frames,
-                looping: self.looping,
-                midi: self.midi,
-            },
-            file,
-        }
+    fn into_parts(self) -> (PathBuf, Option<PathBuf>, RecordingLayout) {
+        let layout = RecordingLayout {
+            rate_hz: self.rate_hz,
+            tracks: self.tracks,
+            first_start_frame: self.first_start_frame,
+            pass_frames: self.pass_frames,
+            looping: self.looping,
+            midi: self.midi,
+        };
+        (self.directory, self.project_path, layout)
     }
 }
 
@@ -113,6 +119,7 @@ impl RecordingJournal {
         directory: PathBuf,
         project_path: Option<PathBuf>,
         layout: RecordingLayout,
+        tempo: TempoMap,
     ) -> Result<RecordingRegistration, RecordingStorageError> {
         let run = run_name(&directory)?;
         let path = registry.join(format!("{run}.json"));
@@ -155,7 +162,14 @@ impl RecordingJournal {
             .persist_noclobber(&path)
             .map_err(|error| RecordingStorageError::io(&path, error.error))?;
         sync_dir(registry)?;
-        Ok(entry.into_registration(path, file))
+        let (directory, project_path, layout) = entry.into_parts();
+        Ok(RecordingRegistration {
+            claim: Claim { path, file },
+            directory,
+            project_path,
+            layout,
+            tempo,
+        })
     }
 
     /// Opens and locks abandoned runs, leaving live runs and all source files alone.
@@ -216,7 +230,7 @@ impl RecordingJournal {
     }
 }
 
-impl Drop for RecordingRegistration {
+impl Drop for Claim {
     fn drop(&mut self) {
         // On Unix, flock belongs to the open file description. A concurrent spawn can
         // keep it alive in the child until exec, even with close-on-exec set.
@@ -242,6 +256,10 @@ impl RecordingRegistration {
         &self.layout
     }
 
+    pub(super) fn tempo(&self) -> &TempoMap {
+        &self.tempo
+    }
+
     pub fn midi_events_path(&self) -> Option<PathBuf> {
         self.layout
             .midi_track()
@@ -254,48 +272,64 @@ impl RecordingRegistration {
 
     pub fn read_base(&self) -> Result<ProjectFile, RecordingStorageError> {
         self.validate_directory()?;
-        let path = self.base_path();
-        regular_metadata(&path)?;
-        storage::read_project(&path).map_err(|source| RecordingStorageError::Base { path, source })
+        read_base(self.directory())
     }
 
     /// Call only after the applied recovery snapshot is durable. This never deletes audio.
     pub fn release(self) -> Result<(), RecordingStorageError> {
         let registry = self.registry();
         safe_directory(registry)?;
-        recheck_file(&self.path, &self.file)?;
-        fs::remove_file(&self.path)
-            .map_err(|error| RecordingStorageError::io(&self.path, error))?;
+        let Claim { path, file } = &self.claim;
+        recheck_file(path, file)?;
+        fs::remove_file(path).map_err(|error| RecordingStorageError::io(path, error))?;
         sync_dir(registry)
     }
 
     pub(super) fn registry(&self) -> &Path {
-        self.path
+        self.claim
+            .path
             .parent()
             .expect("registry entry is inside its registry")
     }
 
     pub(super) fn validate_directory(&self) -> Result<(), RecordingStorageError> {
-        safe_directory(self.registry())?;
-        let run = run_name(self.directory())?;
-        if self.path.file_stem().and_then(|name| name.to_str()) != Some(run) {
-            return Err(RecordingStorageError::invalid(
-                &self.path,
-                "the registry name does not match the recording directory",
-            ));
-        }
-        let parent = match self.project_path() {
-            Some(path) => saved_destination_parent(path, false)?,
-            None => self.registry().to_owned(),
-        };
-        if self.directory() != parent.join(run) {
-            return Err(RecordingStorageError::invalid(
-                self.directory(),
-                "the recording directory is outside its registered destination",
-            ));
-        }
-        safe_directory(self.directory())
+        validate_directory(&self.claim.path, self.directory(), self.project_path())
     }
+}
+
+fn validate_directory(
+    entry: &Path,
+    directory: &Path,
+    project_path: Option<&Path>,
+) -> Result<(), RecordingStorageError> {
+    let registry = entry
+        .parent()
+        .expect("registry entry is inside its registry");
+    safe_directory(registry)?;
+    let run = run_name(directory)?;
+    if entry.file_stem().and_then(|name| name.to_str()) != Some(run) {
+        return Err(RecordingStorageError::invalid(
+            entry,
+            "the registry name does not match the recording directory",
+        ));
+    }
+    let parent = match project_path {
+        Some(path) => saved_destination_parent(path, false)?,
+        None => registry.to_owned(),
+    };
+    if directory != parent.join(run) {
+        return Err(RecordingStorageError::invalid(
+            directory,
+            "the recording directory is outside its registered destination",
+        ));
+    }
+    safe_directory(directory)
+}
+
+fn read_base(directory: &Path) -> Result<ProjectFile, RecordingStorageError> {
+    let path = base_path(directory);
+    regular_metadata(&path)?;
+    storage::read_project(&path).map_err(|source| RecordingStorageError::Base { path, source })
 }
 
 pub(super) fn base_path(directory: &Path) -> PathBuf {
@@ -306,7 +340,7 @@ pub(super) fn validate_base(
     file: ProjectFile,
     directory: &Path,
     layout: &RecordingLayout,
-) -> Result<(), RecordingStorageError> {
+) -> Result<TempoMap, RecordingStorageError> {
     let session =
         file.open(Some(directory), |_| None)
             .map_err(|source| RecordingStorageError::Base {
@@ -321,18 +355,18 @@ pub(super) fn validate_base(
         !session
             .channel(midi.track())
             .is_some_and(Channel::is_instrument)
-            || midi.tempo_bpm() != session.tempo().bpm()
+            || !midi.matches_tempo(session.tempo(), layout.rate_hz)
     }) {
         return Err(RecordingStorageError::invalid(
             &base_path(directory),
-            "the tracks do not match the base project",
+            "the tracks or tempo map do not match the base project",
         ));
     }
-    Ok(())
+    Ok(session.tempo().clone())
 }
 
 fn open_abandoned(path: PathBuf) -> Result<Option<RecordingRegistration>, RecordingStorageError> {
-    let mut file = match open_regular(&path, true) {
+    let file = match open_regular(&path, true) {
         Ok(file) => file,
         Err(error) if error.is_not_found() => return Ok(None),
         Err(error) => return Err(error),
@@ -342,20 +376,22 @@ fn open_abandoned(path: PathBuf) -> Result<Option<RecordingRegistration>, Record
         Err(TryLockError::WouldBlock) => return Ok(None),
         Err(TryLockError::Error(error)) => return Err(RecordingStorageError::io(&path, error)),
     }
+    let mut claim = Claim { path, file };
+    let path = &claim.path;
     // The previous claimant could have removed this name after we opened it.
-    match recheck_file(&path, &file) {
+    match recheck_file(path, &claim.file) {
         Ok(()) => {}
         Err(error) if error.is_not_found() => return Ok(None),
         Err(error) => return Err(error),
     }
     let mut bytes = Vec::new();
-    (&mut file)
+    (&mut claim.file)
         .take(MAX_RECORD_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| RecordingStorageError::io(&path, error))?;
+        .map_err(|error| RecordingStorageError::io(path, error))?;
     if bytes.len() as u64 > MAX_RECORD_BYTES {
         return Err(RecordingStorageError::invalid(
-            &path,
+            path,
             "the registry entry is too large",
         ));
     }
@@ -364,22 +400,31 @@ fn open_abandoned(path: PathBuf) -> Result<Option<RecordingRegistration>, Record
             path: path.clone(),
             source,
         })?;
-    if entry.version != VERSION && (entry.version != 1 || entry.midi.is_some()) {
+    if !matches!(
+        (
+            entry.version,
+            entry.midi.as_ref().map(MidiSchedule::is_legacy)
+        ),
+        (VERSION, None | Some(false)) | (2, None | Some(true)) | (1, None)
+    ) {
         return Err(RecordingStorageError::invalid(
-            &path,
+            path,
             "unsupported recording registry version",
         ));
     }
-    let registration = entry.into_registration(path, file);
-    registration
-        .layout()
+    let (directory, project_path, layout) = entry.into_parts();
+    layout
         .validate()
-        .map_err(|reason| RecordingStorageError::invalid(&registration.path, reason))?;
-    validate_base(
-        registration.read_base()?,
-        registration.directory(),
-        registration.layout(),
-    )?;
+        .map_err(|reason| RecordingStorageError::invalid(path, reason))?;
+    validate_directory(path, &directory, project_path.as_deref())?;
+    let tempo = validate_base(read_base(&directory)?, &directory, &layout)?;
+    let registration = RecordingRegistration {
+        claim,
+        directory,
+        project_path,
+        layout,
+        tempo,
+    };
     registration.summary()?;
     Ok(Some(registration))
 }

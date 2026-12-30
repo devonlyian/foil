@@ -3,12 +3,13 @@ use foil_project::session::{
     automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation, PluginParameter},
     routing::{PluginKey, PluginState, RoutingEdit, RoutingOp},
 };
+use foil_project::time::{MeterChange, TempoMap, TempoPoint, TempoRate, Transition};
 
 use super::*;
 
 const RATE: u32 = 48_000;
 /// At this tempo and rate one pulse is 25 frames.
-const BPM: u16 = 120;
+const BPM: f64 = 120.;
 const PULSE: u64 = 25;
 
 /// Two effects in a row. The first delays by 100 frames.
@@ -90,23 +91,41 @@ fn clock(timeline: u64, cycle: Option<[u64; 2]>) -> TransportClock {
         sample: 0,
         timeline,
         rate_hz: RATE,
-        bpm: BPM,
         moving: true,
         recording: false,
         cycle,
     }
 }
 
+/// Holds each tempo from its pulse on.
+fn grid(tempos: &[(u64, f64)]) -> BeatGrid {
+    let points = tempos.iter().map(|&(pulse, bpm)| {
+        let rate = TempoRate::from_bpm(bpm).unwrap();
+        TempoPoint::new(pulse, rate, Transition::Hold)
+    });
+    let meters = vec![MeterChange::new(1, 4, 4).unwrap()];
+    BeatGrid::new(RATE, &TempoMap::new(points.collect(), meters).unwrap())
+}
+
 /// Every value with the frame it plays on, counted from the first block.
 fn run(
     curves: &mut BlockCurves,
+    clock: TransportClock,
+    blocks: impl IntoIterator<Item = usize>,
+) -> Vec<(usize, u64, f64)> {
+    run_on(curves, &grid(&[(0, BPM)]), clock, blocks)
+}
+
+fn run_on(
+    curves: &mut BlockCurves,
+    grid: &BeatGrid,
     mut clock: TransportClock,
     blocks: impl IntoIterator<Item = usize>,
 ) -> Vec<(usize, u64, f64)> {
     let mut frame = 0;
     let mut events = Vec::new();
     for frames in blocks {
-        let block: Vec<_> = curves.block(clock, frames).collect();
+        let block: Vec<_> = curves.block(clock, grid, frames).collect();
         assert!(block.is_sorted_by_key(|event| event.offset));
         assert!(block.iter().all(|event| (event.offset as usize) < frames));
         events.extend(
@@ -212,4 +231,29 @@ fn seeks_edits_and_stops_send_exactly_what_the_plugin_must_hear() {
     };
     assert!(run(&mut curves, still, [256]).is_empty());
     assert_eq!(run(&mut curves, clock(0, None), [256]).len(), 2);
+}
+
+#[test]
+fn tempo_map_places_curve_values_by_the_song_across_a_tempo_change() {
+    let mut song = Song::new();
+    // Stepped points before, on, and after the change from 25 to 50 frames a pulse.
+    song.draw(0, 1, true, &[(0, 0.1), (10, 0.2), (20, 0.9)]);
+    let grid = grid(&[(0, 120.), (10, 60.)]);
+    let events = run_on(&mut song.curves(), &grid, clock(0, None), [250, 7, 700]);
+    let expected = [(0, 100.), (250, 200.), (750, 900.)];
+    assert_eq!(events, expected.map(|(frame, value)| (0, frame, value)));
+
+    let mut song = Song::new();
+    song.draw(0, 1, false, &[(0, 0.), (100, 1.)]);
+    let events = run_on(&mut song.curves(), &grid, clock(0, None), [256, 512]);
+    // A change of tempo alone does not send the values again.
+    assert_eq!(events.len(), 12);
+    for (_, frame, value) in events {
+        let pulse = if frame < 250 {
+            frame as f64 / 25.
+        } else {
+            10. + (frame - 250) as f64 / 50.
+        };
+        assert!((value - 10. * pulse).abs() < 1e-3, "{frame} {value}");
+    }
 }

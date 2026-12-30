@@ -247,7 +247,10 @@ impl SessionMix {
             })
             .collect();
         let structure = structure(session);
-        let mut routing = RoutingPlan::default();
+        let mut routing = RoutingPlan {
+            tempo: Some(session.tempo().clone()),
+            ..RoutingPlan::default()
+        };
         let bus_slots: HashMap<_, _> = channels()
             .map(Channel::id)
             .filter(|id| matches!(id, ChannelId::Group(_) | ChannelId::Fx(_)))
@@ -383,7 +386,7 @@ impl SessionMix {
                 bus_automation,
                 clip_gains_db: vec![0.; clip_count],
                 master: MasterMix::default(),
-                tempo_bpm: Some(session.tempo().bpm()),
+                tempo: Some(session.tempo().clone()),
                 routing,
             },
             tracks,

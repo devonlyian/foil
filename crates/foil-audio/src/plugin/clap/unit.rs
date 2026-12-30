@@ -917,10 +917,10 @@ impl Render for ClapRender {
 
 /// The musical position at the first frame of `block`.
 fn transport_at(value: Transport, block: Block, rate_hz: f64) -> Option<TransportEvent> {
-    let (beat, bar) = value.position(block, rate_hz)?;
-    let bar_beats = f64::from(value.numerator) * 4. / f64::from(value.denominator);
-    let seconds = |beat: f64| SecondsTime::from_float(beat * 60. / value.tempo_bpm);
+    let position = value.position(block, rate_hz)?;
+    let seconds = |frame: u64| SecondsTime::from_float(frame as f64 / rate_hz);
     let (loop_start, loop_end) = value.cycle.unwrap_or_default();
+    let (first_frame, end_frame) = value.cycle_frames.unwrap_or_default();
     let mut flags = TransportFlags::HAS_TEMPO
         | TransportFlags::HAS_BEATS_TIMELINE
         | TransportFlags::HAS_SECONDS_TIMELINE
@@ -931,16 +931,16 @@ fn transport_at(value: Transport, block: Block, rate_hz: f64) -> Option<Transpor
     Some(TransportEvent {
         header: EventHeader::default(),
         flags,
-        song_pos_beats: BeatTime::from_float(beat),
-        song_pos_seconds: seconds(beat),
+        song_pos_beats: BeatTime::from_float(position.beat),
+        song_pos_seconds: seconds(position.frame),
         tempo: value.tempo_bpm,
         tempo_inc: 0.,
         loop_start_beats: BeatTime::from_float(loop_start),
         loop_end_beats: BeatTime::from_float(loop_end),
-        loop_start_seconds: seconds(loop_start),
-        loop_end_seconds: seconds(loop_end),
-        bar_start: BeatTime::from_float(bar),
-        bar_number: (bar / bar_beats).round() as i32,
+        loop_start_seconds: seconds(first_frame),
+        loop_end_seconds: seconds(end_frame),
+        bar_start: BeatTime::from_float(position.bar_start_beat),
+        bar_number: i32::try_from(position.bar_number).unwrap_or(i32::MAX),
         time_signature_numerator: value.numerator as u16,
         time_signature_denominator: value.denominator as u16,
     })
@@ -977,14 +977,19 @@ mod tests {
     fn a_block_starts_at_its_own_beat_and_bar() {
         let transport = Transport {
             anchor_frame: 1000,
+            // Four seconds in: the song was slower before the anchor.
+            timeline_frame: 192_000,
             tempo_bpm: 120.,
             beat: 6.,
             bar_start_beat: 4.,
+            bar_number: 1,
+            next_beat_frames: 0,
             numerator: 4,
             denominator: 4,
             moving: true,
             recording: false,
             cycle: Some((4., 12.)),
+            cycle_frames: Some((96_000, 384_000)),
             changed: true,
         };
         let block = Block {
@@ -996,15 +1001,16 @@ mod tests {
         };
         let event = transport_at(transport, block, 48_000.).unwrap();
         assert_eq!(event.song_pos_beats.to_float(), 9.);
-        assert_eq!(event.song_pos_seconds.to_float(), 4.5);
+        assert_eq!(event.song_pos_seconds.to_float(), 5.5);
         assert_eq!((event.bar_start.to_float(), event.bar_number), (8., 2));
-        assert_eq!(event.loop_end_seconds.to_float(), 6.);
+        assert_eq!(event.loop_end_seconds.to_float(), 8.);
         assert!(event.flags.contains(TransportFlags::IS_PLAYING));
         assert!(event.flags.contains(TransportFlags::IS_LOOP_ACTIVE));
 
         let stopped = Transport {
             moving: false,
             cycle: None,
+            cycle_frames: None,
             ..transport
         };
         let event = transport_at(stopped, block, 48_000.).unwrap();

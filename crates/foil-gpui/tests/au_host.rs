@@ -3285,3 +3285,63 @@ fn native_direct_shortens_the_monitor_path_and_records_pre_fx() {
         assert!(energy(stop) < energy(pass) * 0.15);
     }
 }
+
+/// The native host's blocks report the map position the transport carries, not one rebuilt from
+/// the current tempo. This needs no installed Audio Unit.
+#[test]
+fn tempo_map_positions_reach_audio_unit_blocks() {
+    // Eight quarters at 120 BPM took four seconds; 60 BPM in 3/4 starts there, on bar 3.
+    let transport = plugin::Transport {
+        anchor_frame: 1_000,
+        timeline_frame: 192_000,
+        tempo_bpm: 60.,
+        beat: 8.,
+        bar_start_beat: 8.,
+        bar_number: 2,
+        next_beat_frames: 0,
+        numerator: 3,
+        denominator: 4,
+        moving: true,
+        recording: false,
+        cycle: Some((8., 11.)),
+        cycle_frames: Some((192_000, 336_000)),
+        changed: true,
+    };
+    let at = |transport, frame| {
+        plugin::audio_unit_position(transport, f64::from(RATE), frame)
+            .expect("the Audio Unit host accepts the musical context")
+    };
+
+    let second_later = at(transport, 49_000);
+    assert_eq!(second_later.tempo_bpm, 60.);
+    assert_eq!((second_later.numerator, second_later.denominator), (3., 4));
+    assert_eq!(second_later.sample_position, 240_000.);
+    assert_eq!(second_later.beat, 9.);
+    assert_eq!(second_later.bar_start_beat, 8.);
+    assert_eq!(
+        (second_later.cycle_start_beat, second_later.cycle_end_beat),
+        (8., 11.)
+    );
+    assert_eq!(at(transport, 25_000).next_beat_frames, 24_000);
+    assert_eq!(at(transport, 145_000).bar_start_beat, 11.);
+
+    // Before the next beat the map's distance holds, even where the tempo changes on the way.
+    let before_change = plugin::Transport {
+        timeline_frame: 180_000,
+        tempo_bpm: 120.,
+        beat: 7.5,
+        bar_start_beat: 4.,
+        bar_number: 1,
+        next_beat_frames: 12_000,
+        numerator: 4,
+        ..transport
+    };
+    assert_eq!(at(before_change, 5_000).next_beat_frames, 8_000);
+
+    let stopped = plugin::Transport {
+        moving: false,
+        ..transport
+    };
+    let held = at(stopped, 49_000);
+    assert_eq!((held.sample_position, held.beat), (192_000., 8.));
+}

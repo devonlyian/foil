@@ -12,10 +12,10 @@ use foil_project::{
         ChannelId,
         midi::{CcInput, MidiRecordMode, MidiRecordedPass, NoteInput},
     },
-    time::{MIDI_PPQ, Time},
+    time::{TempoMap, Time, TimeError},
 };
 use rtrb::{Consumer, Producer};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::midi::{MidiInputRoute, MidiMessage, MidiPlaybackEvent, MidiTapEvent};
 
@@ -50,17 +50,113 @@ impl RecordedMidiPass {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "MidiWire", into = "MidiWire")]
 pub(super) struct MidiSchedule {
     track: u64,
     mode: MidiRecordMode,
-    tempo_bpm: u16,
+    clock: MidiClock,
+    start_frame: u64,
+    count_in_frames: u64,
+    loop_range: Option<Range<u64>>,
+    punch: Option<Range<u64>>,
+}
+
+/// What the registry entry says about the tempo map in the base project.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MidiClock {
+    /// Version 2 entries: one integer tempo in 4/4.
+    Bpm(u16),
+    Map {
+        count_in_bars: u8,
+        tempo_digest: [u8; 32],
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MidiWire {
+    track: u64,
+    mode: MidiRecordMode,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    tempo_bpm: Option<u16>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    count_in_bars: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    tempo_digest: Option<[u8; 32]>,
     start_frame: u64,
     count_in_frames: u64,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     loop_range: Option<Range<u64>>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     punch: Option<Range<u64>>,
+}
+
+/// An optional field that may be left out but never written as null.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<MidiWire> for MidiSchedule {
+    type Error = &'static str;
+
+    fn try_from(wire: MidiWire) -> Result<Self, Self::Error> {
+        let clock = match (wire.tempo_bpm, wire.count_in_bars, wire.tempo_digest) {
+            (Some(bpm), None, None) => MidiClock::Bpm(bpm),
+            (None, Some(count_in_bars), Some(tempo_digest)) => MidiClock::Map {
+                count_in_bars,
+                tempo_digest,
+            },
+            _ => return Err("Invalid MIDI recording tempo"),
+        };
+        Ok(Self {
+            track: wire.track,
+            mode: wire.mode,
+            clock,
+            start_frame: wire.start_frame,
+            count_in_frames: wire.count_in_frames,
+            loop_range: wire.loop_range,
+            punch: wire.punch,
+        })
+    }
+}
+
+impl From<MidiSchedule> for MidiWire {
+    fn from(midi: MidiSchedule) -> Self {
+        let (tempo_bpm, count_in_bars, tempo_digest) = match midi.clock {
+            MidiClock::Bpm(bpm) => (Some(bpm), None, None),
+            MidiClock::Map {
+                count_in_bars,
+                tempo_digest,
+            } => (None, Some(count_in_bars), Some(tempo_digest)),
+        };
+        Self {
+            track: midi.track,
+            mode: midi.mode,
+            tempo_bpm,
+            count_in_bars,
+            tempo_digest,
+            start_frame: midi.start_frame,
+            count_in_frames: midi.count_in_frames,
+            loop_range: midi.loop_range,
+            punch: midi.punch,
+        }
+    }
 }
 
 impl MidiSchedule {
@@ -71,7 +167,10 @@ impl MidiSchedule {
         Self {
             track,
             mode: route.mode,
-            tempo_bpm: schedule.grid.bpm,
+            clock: MidiClock::Map {
+                count_in_bars: schedule.count_in_bars(),
+                tempo_digest: schedule.grid.tempo.digest(),
+            },
             start_frame: schedule.start_frame(),
             count_in_frames: schedule.count_in_frames(),
             loop_range: schedule.loop_range(),
@@ -83,21 +182,40 @@ impl MidiSchedule {
         ChannelId::Track(self.track)
     }
 
-    pub(super) fn tempo_bpm(&self) -> u16 {
-        self.tempo_bpm
+    /// Whether the entry predates tempo maps.
+    pub(super) fn is_legacy(&self) -> bool {
+        matches!(self.clock, MidiClock::Bpm(_))
+    }
+
+    /// Whether this schedule was compiled from `tempo`.
+    pub(super) fn matches_tempo(&self, tempo: &TempoMap, rate_hz: u32) -> bool {
+        let grid = BeatGrid::new(rate_hz, tempo);
+        let count_in = |bars| grid.count_in_frames(self.start_frame, bars) == self.count_in_frames;
+        match self.clock {
+            MidiClock::Map {
+                count_in_bars,
+                tempo_digest,
+            } => tempo_digest == tempo.digest() && count_in(count_in_bars),
+            MidiClock::Bpm(bpm) => {
+                tempo.is_constant()
+                    && tempo.initial_rate().bpm() == f64::from(bpm)
+                    && matches!(
+                        tempo.meters(),
+                        [meter] if (meter.numerator(), meter.denominator()) == (4, 4)
+                    )
+                    && (0..=2).any(count_in)
+            }
+        }
     }
 
     pub(super) fn validate(&self, layout: &RecordingLayout) -> Result<(), &'static str> {
         let bounds = self.punch.as_ref().or(self.loop_range.as_ref());
         let valid_time = |frame| Time::from_frames(frame, layout.rate_hz).is_ok();
-        let grid = BeatGrid {
-            rate_hz: layout.rate_hz,
-            bpm: self.tempo_bpm,
+        let valid_clock = match self.clock {
+            MidiClock::Bpm(bpm) => bpm != 0,
+            MidiClock::Map { count_in_bars, .. } => count_in_bars <= 2,
         };
-        if self.tempo_bpm == 0
-            || ![0, 4, 8]
-                .into_iter()
-                .any(|beats| grid.frame(beats) == self.count_in_frames)
+        if !valid_clock
             || !valid_time(self.start_frame)
             || layout.looping != self.loop_range.is_some()
             || self.loop_range.as_ref().is_some_and(|range| {
@@ -150,12 +268,6 @@ impl MidiSchedule {
             return None;
         }
         Some((pass, relative))
-    }
-
-    fn pulse(&self, frame: u64, rate_hz: u32) -> u64 {
-        let divisor = 60 * u128::from(rate_hz);
-        ((u128::from(frame) * u128::from(MIDI_PPQ) * u128::from(self.tempo_bpm) + divisor / 2)
-            / divisor) as u64
     }
 }
 
@@ -545,6 +657,7 @@ struct Trace {
 pub(super) fn read_passes(
     directory: &Path,
     layout: &RecordingLayout,
+    tempo: &TempoMap,
     wav_frames: Option<u64>,
 ) -> Result<MidiSummary, RecordingStorageError> {
     let Some(midi) = &layout.midi else {
@@ -675,14 +788,15 @@ pub(super) fn read_passes(
         trace.events.truncate(trace.confirmed);
         trace.events.sort_by_key(|event| event.frame);
         let pass = assemble(
-            midi,
+            tempo,
             layout,
             through,
             trace
                 .events
                 .into_iter()
                 .take_while(|event| event.frame < through),
-        );
+        )
+        .map_err(|_| invalid())?;
         if !pass.is_empty() {
             if Some(through) == layout.pass_frames {
                 last_complete = Some(passes.len());
@@ -719,16 +833,19 @@ pub(super) struct MidiSummary {
     pub(super) passes: Vec<RecordedMidiPass>,
 }
 
+/// Maps one pass onto the song. Loop passes share the song range of the first.
 fn assemble(
-    midi: &MidiSchedule,
+    tempo: &TempoMap,
     layout: &RecordingLayout,
     through: u64,
     events: impl Iterator<Item = Event>,
-) -> MidiRecordedPass {
-    let origin = layout.first_start_frame;
-    let start = midi.pulse(origin, layout.rate_hz);
-    let pulse = |frame| midi.pulse(origin + frame, layout.rate_hz) - start;
-    let length = pulse(through).max(1);
+) -> Result<MidiRecordedPass, TimeError> {
+    let at = |frame| {
+        Time::from_frames(layout.first_start_frame + frame, layout.rate_hz)
+            .and_then(|time| tempo.pulse_at(time))
+    };
+    let start = at(0)?;
+    let length = (at(through)? - start).max(1);
     let mut notes = Vec::new();
     let mut cc = BTreeMap::new();
     let mut held = Keys::<(u64, u8)>::default();
@@ -751,7 +868,7 @@ fn assemble(
     } in events
     {
         let ch = status & 15;
-        let end = pulse(frame).min(length);
+        let end = (at(frame)? - start).min(length);
         let at = end.min(length - 1);
         match status & 0xf0 {
             0x90 if data2 > 0 => held.on(ch, data1, (at, data2)),
@@ -783,14 +900,22 @@ fn assemble(
         }
     }
     notes.sort_by_key(|note| note.start_pulse);
-    MidiRecordedPass::new(start, length, notes, cc.into_values().collect())
+    Ok(MidiRecordedPass::new(
+        start,
+        length,
+        notes,
+        cc.into_values().collect(),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use foil_project::session::{
-        Command, Session,
-        midi::{MidiEdit, MidiOp},
+    use foil_project::{
+        session::{
+            Command, Session,
+            midi::{MidiEdit, MidiOp},
+        },
+        time::{TempoPoint, TempoRate, Transition},
     };
     use rtrb::RingBuffer;
 
@@ -955,5 +1080,94 @@ mod tests {
                 original
             );
         }
+    }
+
+    #[test]
+    fn tempo_map_midi_record_loop_passes_read_the_song_position_not_the_take_length() {
+        const SECOND: u64 = 48_000;
+        let at = |frame| Time::from_frames(frame, 48_000).unwrap();
+        let point = |pulse, bpm| {
+            TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), Transition::Hold)
+        };
+        // 120 BPM until four seconds, then 60.
+        let tempo = TempoMap::new(
+            vec![point(0, 120.), point(7680, 60.)],
+            TempoMap::audio().meters().to_vec(),
+        )
+        .unwrap();
+        let schedule = RecordSchedule::new(
+            Time::ZERO,
+            Some(at(3 * SECOND)..at(5 * SECOND)),
+            None,
+            0,
+            false,
+        )
+        .compile(&tempo, 48_000)
+        .unwrap();
+        let route = MidiInputRoute {
+            track: ChannelId::Track(1),
+            source: MidiInputSource::ComputerKeyboard,
+            channel: None,
+            monitor: false,
+            mode: MidiRecordMode::Takes,
+        };
+        let midi = MidiSchedule::new(&route, &schedule);
+        let layout = RecordingLayout::with_midi(
+            48_000,
+            Vec::new(),
+            3 * SECOND,
+            Some(2 * SECOND),
+            true,
+            Some(midi.clone()),
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = MidiWriter::new(directory.path(), midi).unwrap();
+        let (mut input, mut tap) = RingBuffer::new(4);
+        let (mut playback, _) = RingBuffer::new(4);
+        for pass in 0..2 {
+            let start = pass * 2 * SECOND;
+            for (frame, status, velocity) in [(SECOND / 2, 0x90, 96), (3 * SECOND / 2, 0x80, 0)] {
+                input
+                    .push(MidiTapEvent {
+                        frame: start + frame,
+                        message: message(status, 60, velocity),
+                    })
+                    .ok()
+                    .unwrap();
+            }
+            writer
+                .commit(
+                    CommitBlock {
+                        stream_frame: start,
+                        midi_events: 2,
+                        midi_reset: false,
+                        playback_ns: 0,
+                        frames: 2 * SECOND as usize,
+                        writing: true,
+                        callback_start: true,
+                    },
+                    &mut tap,
+                    &mut playback,
+                    Instant::now(),
+                )
+                .unwrap();
+        }
+        writer.flush(true).unwrap();
+        let summary = read_passes(directory.path(), &layout, &tempo, None).unwrap();
+        let passes: Vec<_> = summary
+            .passes
+            .iter()
+            .map(|recorded| {
+                let note = &recorded.pass.notes()[0];
+                (
+                    recorded.pass.start_pulse(),
+                    recorded.pass.length_pulses(),
+                    note.start_pulse,
+                    note.duration_pulses,
+                )
+            })
+            .collect();
+        assert_eq!(passes, [(5760, 2880, 960, 1440); 2]);
     }
 }

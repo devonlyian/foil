@@ -716,10 +716,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             }
         } else if gate == Gate::Running {
             self.status.recording.phase = if elapsed < count_end {
-                let consumed = (0..run.schedule.count_in_beats())
-                    .take_while(|&beat| run.schedule.grid.frame(u64::from(beat) + 1) <= elapsed)
-                    .count() as u8;
-                RecordingPhase::CountingIn(run.schedule.count_in_beats() - consumed)
+                RecordingPhase::CountingIn(run.schedule.count_in_remaining(elapsed))
             } else {
                 let position = self
                     .signals

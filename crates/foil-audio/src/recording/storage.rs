@@ -411,7 +411,7 @@ impl TakeStore {
                 source,
             }
         })?;
-        validate_base(
+        let tempo = validate_base(
             read_project(&path).map_err(|source| RecordingStorageError::Base { path, source })?,
             &directory,
             &layout,
@@ -433,7 +433,8 @@ impl TakeStore {
         sync_dir(&directory)?;
         let frame_limit = layout.max_file_frames();
         let next_sync_frame = u64::from(layout.rate_hz);
-        let registration = RecordingJournal::register(&registry, directory, project_path, layout)?;
+        let registration =
+            RecordingJournal::register(&registry, directory, project_path, layout, tempo)?;
         Ok(Self {
             registration,
             midi,
@@ -873,7 +874,7 @@ fn summarize(
     let wav = (!files.is_empty())
         .then(|| layout.common_frames(&files))
         .transpose()?;
-    let midi = read_passes(registration.directory(), layout, wav)?;
+    let midi = read_passes(registration.directory(), layout, registration.tempo(), wav)?;
     Ok(RecordingSummary {
         files,
         common_frames: midi.common_frames,

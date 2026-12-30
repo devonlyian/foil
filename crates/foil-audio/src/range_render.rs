@@ -171,7 +171,7 @@ impl RangeRender {
         let Some(prepared) = Prepared::prepare(
             &plan.tracks,
             rate_hz,
-            Arc::new(Coefficients::new(&plan.mix)),
+            Arc::new(Coefficients::new(&plan.mix, rate_hz)),
             &wanted,
         ) else {
             return Ok(None);
@@ -195,7 +195,7 @@ impl RangeRender {
         let end = frames.end.checked_add(latency).ok_or_else(|| {
             RangeError::Effects("The compensated render range is too long.".into())
         })?;
-        let reader = PageReader::range(Arc::new(prepared), opener, start..end, plan.mix.tempo_bpm);
+        let reader = PageReader::range(Arc::new(prepared), opener, start..end);
         Ok(Some(Self {
             reader,
             mix,

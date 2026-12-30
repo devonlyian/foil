@@ -1,8 +1,12 @@
 use std::ops::Range;
 
-use foil_project::time::{TICKS_PER_SECOND, TempoMap, Time};
+use foil_project::time::{TempoMap, Time};
 
-use crate::{AudioError, device::RATES_HZ, frame_at};
+use crate::{AudioError, device::RATES_HZ};
+
+mod grid;
+
+pub(crate) use grid::{BeatGrid, PulseCursor};
 
 /// Musical recording settings. Compile again at the actual device rate before starting.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -37,10 +41,9 @@ impl RecordSchedule {
                 "Choose no count-in, one bar, or two bars.",
             ));
         }
-        if self.loop_range.as_ref().is_some_and(|range| {
-            range.end.ticks().saturating_sub(range.start.ticks())
-                < beat_ticks(1, tempo.bpm()) as u64
-        }) {
+        if let Some(range) = &self.loop_range
+            && range.end < tempo.minimum_loop_end(range.start)?
+        {
             return Err(AudioError::Plan(
                 "Loop takes require a loop of at least one beat.",
             ));
@@ -88,18 +91,20 @@ impl RecordSchedule {
         if loop_range.is_none() && punch.is_none() {
             Time::from_frames(start_frame + 1, rate_hz)?;
         }
-        let count_in_beats = self.count_in_bars * TempoMap::BEATS_PER_BAR;
-        let grid = BeatGrid {
-            rate_hz,
-            bpm: tempo.bpm(),
-        };
+        let grid = BeatGrid::new(rate_hz, tempo);
+        let count_in_grid = grid.preroll(start_frame);
+        let meter = count_in_grid.meter_at_frame(0);
+        let count_in_beats = self.count_in_bars * meter.numerator();
+        let count_in_frames = grid.count_in_frames(start_frame, self.count_in_bars);
         Ok(FrameSchedule {
             start_frame,
             loop_range,
             punch,
+            count_in_bars: self.count_in_bars,
             count_in_beats,
-            count_in_frames: grid.frame(u64::from(count_in_beats)),
+            count_in_frames,
             grid,
+            count_in_grid,
             click: self.click,
         })
     }
@@ -111,9 +116,12 @@ pub struct FrameSchedule {
     start_frame: u64,
     loop_range: Option<Range<u64>>,
     punch: Option<Range<u64>>,
+    count_in_bars: u8,
     count_in_beats: u8,
     count_in_frames: u64,
     pub(crate) grid: BeatGrid,
+    /// The constant grid of the pre-roll, starting at frame zero.
+    pub(crate) count_in_grid: BeatGrid,
     pub(crate) click: bool,
 }
 
@@ -127,11 +135,26 @@ impl FrameSchedule {
     pub fn punch(&self) -> Option<Range<u64>> {
         self.punch.clone()
     }
+    pub const fn count_in_bars(&self) -> u8 {
+        self.count_in_bars
+    }
     pub const fn count_in_beats(&self) -> u8 {
         self.count_in_beats
     }
     pub const fn count_in_frames(&self) -> u64 {
         self.count_in_frames
+    }
+    /// Count-in beats still to complete after `elapsed` pre-roll frames.
+    pub(crate) fn count_in_remaining(&self, elapsed: u64) -> u8 {
+        let beat = self.count_in_grid.tempo.meters()[0].beat_pulses();
+        let done = (1..=self.count_in_beats)
+            .take_while(|&index| {
+                self.count_in_grid
+                    .frame_at_pulse(u64::from(index) * beat)
+                    .is_ok_and(|frame| frame <= elapsed)
+            })
+            .count();
+        self.count_in_beats - done as u8
     }
     pub fn first_record_frame(&self) -> u64 {
         self.area().map_or(self.start_frame, |range| range.start)
@@ -170,33 +193,10 @@ impl FrameSchedule {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BeatGrid {
-    pub(crate) rate_hz: u32,
-    pub(crate) bpm: u16,
-}
-
-fn beat_ticks(beat: u64, bpm: u16) -> u128 {
-    (u128::from(beat) * 60 * u128::from(TICKS_PER_SECOND) + u128::from(bpm / 2)) / u128::from(bpm)
-}
-
-impl BeatGrid {
-    pub(crate) fn frame(self, beat: u64) -> u64 {
-        frame_at(
-            beat_ticks(beat, self.bpm).min(u128::from(u64::MAX)) as u64,
-            self.rate_hz,
-        )
-    }
-
-    pub(crate) fn at_or_after(self, frame: u64) -> u64 {
-        let beat =
-            (u128::from(frame) * u128::from(self.bpm) / (60 * u128::from(self.rate_hz))) as u64;
-        beat + u64::from(self.frame(beat) < frame)
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use foil_project::time::{MeterChange, TICKS_PER_SECOND, TempoPoint, TempoRate, Transition};
+
     use super::*;
 
     #[test]
@@ -220,6 +220,41 @@ mod tests {
         assert_eq!(schedule.gate(24_000, 257), (true, 257));
         assert_eq!(schedule.gate(71_999, 257), (true, 1));
         assert_eq!(schedule.gate(72_000, 257), (false, 257));
+    }
+
+    #[test]
+    fn tempo_map_count_in_holds_the_tempo_and_meter_at_the_start() {
+        let point = |pulse, bpm| {
+            TempoPoint::new(pulse, TempoRate::from_bpm(bpm).unwrap(), Transition::Hold)
+        };
+        let map = TempoMap::new(
+            vec![point(0, 120.), point(7680, 60.)],
+            vec![
+                MeterChange::new(1, 4, 4).unwrap(),
+                MeterChange::new(3, 3, 4).unwrap(),
+            ],
+        )
+        .unwrap();
+        for rate in [44_100, 48_000] {
+            let at = |seconds| Time::from_ticks(seconds * TICKS_PER_SECOND);
+            let rate_frames = u64::from(rate);
+            let schedule = RecordSchedule::new(at(4), None, None, 1, true)
+                .compile(&map, rate)
+                .unwrap();
+            assert_eq!(schedule.start_frame(), 4 * rate_frames);
+            assert_eq!(schedule.count_in_beats(), 3);
+            assert_eq!(schedule.count_in_frames(), 3 * rate_frames);
+            assert_eq!(schedule.count_in_remaining(rate_frames - 1), 3);
+            assert_eq!(schedule.count_in_remaining(rate_frames), 2);
+            // One beat lasts half a second before the change and a full second after it.
+            let looped = |start, end| {
+                RecordSchedule::new(at(0), Some(start..end), None, 0, false).compile(&map, rate)
+            };
+            let half = Time::from_ticks(TICKS_PER_SECOND / 2);
+            assert!(looped(at(0), half).is_ok());
+            assert!(looped(at(4), at(4).checked_add(half).unwrap()).is_err());
+            assert!(looped(at(4), at(5)).is_ok());
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ use foil_project::session::DeviceId;
 
 use super::{
     BlockCurves, ChainCurves, ChainRole, Delay, EditorControl, EffectFailureKind, EffectSlotState,
-    EffectSlotStatus, TransportClock, editor::EditorWorker,
+    EffectSlotStatus, HostClock, TransportClock, editor::EditorWorker, take_events,
 };
 
 const SLOTS: usize = 4;
@@ -236,7 +236,9 @@ struct Worker {
     instrument: Option<InstrumentEvents>,
     curves: BlockCurves,
     generation: Option<u64>,
-    clock: Option<TransportClock>,
+    clock: HostClock,
+    /// Counts the blocks sent to the host, which may be several for each packet.
+    sequence: u64,
     status: Arc<Fault>,
 }
 
@@ -258,41 +260,46 @@ impl Worker {
                     instrument.reset();
                 }
                 self.curves.reset();
-                self.clock = None;
+                self.clock.last = None;
             }
             self.generation = Some(packet.generation);
-            if let Some(clock) = packet.clock {
-                if let Some(transport) = clock.update(self.clock) {
-                    self.host.set_transport(Some(transport))?;
+            let clock = packet.clock.expect("a submitted packet has a clock");
+            let len = packet.samples.len();
+            let mut events = packet.events.as_mut_slice();
+            let mut at = 0;
+            while at < len {
+                let (_, end) =
+                    self.clock
+                        .slice(&mut self.host, &mut self.curves, clock, at, len)?;
+                let first = packet.first + at as u64;
+                if let Some(instrument) = &mut self.instrument {
+                    let Ok(events) = instrument.translate(take_events(&mut events, at, end)) else {
+                        self.status.instrument_overflow();
+                        return Ok(());
+                    };
+                    self.host.process_instrument(
+                        packet.generation,
+                        self.sequence,
+                        first,
+                        events,
+                        packet.samples[at..end].as_flattened_mut(),
+                    )?;
+                } else {
+                    let out = &mut self.scratch[..end - at];
+                    self.host.process(
+                        packet.generation,
+                        self.sequence,
+                        first,
+                        packet.samples[at..end].as_flattened(),
+                        (!packet.side.is_empty()).then(|| packet.side[at..end].as_flattened()),
+                        out.as_flattened_mut(),
+                    )?;
+                    packet.samples[at..end].copy_from_slice(out);
                 }
-                self.host
-                    .schedule(self.curves.block(clock, packet.samples.len()));
-                self.clock = Some(clock);
+                self.sequence += 1;
+                at = end;
             }
-            if let Some(instrument) = &mut self.instrument {
-                let Ok(events) = instrument.translate(&packet.events) else {
-                    self.status.instrument_overflow();
-                    return Ok(());
-                };
-                self.host.process_instrument(
-                    packet.generation,
-                    packet.sequence,
-                    packet.first,
-                    events,
-                    packet.samples.as_flattened_mut(),
-                )
-            } else {
-                self.host.process(
-                    packet.generation,
-                    packet.sequence,
-                    packet.first,
-                    packet.samples.as_flattened(),
-                    (!packet.side.is_empty()).then_some(packet.side.as_flattened()),
-                    self.scratch.as_flattened_mut(),
-                )?;
-                packet.samples.copy_from_slice(&self.scratch);
-                Ok(())
-            }
+            Ok::<_, crate::plugin::Error>(())
         })();
         if let Err(error) = rendered {
             self.status.fail((&error).into(), error.to_string());
@@ -345,6 +352,7 @@ impl LiveChain {
         let fault = &chain.fault;
         let instrument = fault.role == ChainRole::Instrument;
         let ChainCurves {
+            grid,
             table,
             driven,
             upstream,
@@ -403,7 +411,8 @@ impl LiveChain {
             instrument: instrument.then(InstrumentEvents::new),
             curves,
             generation: None,
-            clock: None,
+            clock: HostClock::new(grid),
+            sequence: 0,
             status: Arc::clone(fault),
         };
         let (thread, manual) = if manual {
@@ -749,7 +758,6 @@ mod tests {
             sample,
             timeline: 2 + sample % 8,
             rate_hz: 48_000,
-            bpm: 120,
             moving: true,
             recording: false,
             cycle: Some([2, 10]),

@@ -1,6 +1,7 @@
 use std::{array, sync::LazyLock};
 
-use foil_project::{session::automation::Envelope, time::MIDI_PPQ};
+use crate::recording::{BeatGrid, PulseCursor};
+use foil_project::session::automation::Envelope;
 
 use super::{MixBlock, Page, TrackCoeffs, TrackMix, compensated_frame, gain, track_coeffs};
 use crate::TrackAutomation;
@@ -122,7 +123,8 @@ struct ActiveFader<'a> {
     clock: AutomationClock<'a>,
     tables: &'static AutomationTables,
     source_latency: u64,
-    pulses_per_frame: f64,
+    grid: &'a BeatGrid,
+    cursor: PulseCursor<'a>,
     gain: Option<CurveCursor<'a>>,
     pan: Option<CurveCursor<'a>>,
     last: Option<(u64, TrackCoeffs, f32)>,
@@ -139,7 +141,14 @@ impl ActiveFader<'_> {
         let jump = self
             .last
             .is_none_or(|(last, _, _)| last.checked_add(1) != Some(frame));
-        let pulse = frame as f64 * self.pulses_per_frame;
+        if jump {
+            if self.last.is_some() || index != 0 {
+                self.cursor = self.grid.cursor(frame);
+            }
+        } else {
+            self.cursor.advance();
+        }
+        let pulse = self.cursor.pulse();
         let pan = self
             .pan
             .as_mut()
@@ -170,6 +179,8 @@ impl<'a> FaderCursor<'a> {
             if gain.is_none() && pan.is_none() {
                 return None;
             }
+            let grid = block.grid.expect("validated automation has a clock");
+            debug_assert_eq!(grid.rate_hz, rate_hz);
             Some(ActiveFader {
                 clock: block.clock,
                 tables: block
@@ -177,8 +188,8 @@ impl<'a> FaderCursor<'a> {
                     .tables
                     .expect("automation tables are prepared"),
                 source_latency,
-                pulses_per_frame: f64::from(block.bpm) * MIDI_PPQ as f64
-                    / (60. * f64::from(rate_hz)),
+                grid,
+                cursor: grid.cursor(block.clock.frame_at(0, source_latency)),
                 gain,
                 pan,
                 last: None,
@@ -199,6 +210,7 @@ impl<'a> FaderCursor<'a> {
 
 #[cfg(test)]
 mod tests {
+    use foil_project::time::{MIDI_PPQ, TempoMap};
     use std::ops::Range;
 
     use foil_project::session::{
@@ -214,7 +226,6 @@ mod tests {
 
     fn page(transport_loop: Option<Range<u64>>) -> Page {
         let mut page = Page::new();
-        page.tempo_bpm = Some(120);
         page.transport_loop = transport_loop;
         page
     }
@@ -232,15 +243,18 @@ mod tests {
                 session.execute(Command::Automation(edit)).unwrap();
             }
         }
-        Coefficients::new(&MixState {
-            tracks: vec![TrackMix::default()],
-            automation: vec![TrackAutomation {
-                gain: session.envelope(gain).cloned(),
-                pan: session.envelope(pan).cloned(),
-            }],
-            tempo_bpm: Some(120),
-            ..MixState::default()
-        })
+        Coefficients::new(
+            &MixState {
+                tracks: vec![TrackMix::default()],
+                automation: vec![TrackAutomation {
+                    gain: session.envelope(gain).cloned(),
+                    pan: session.envelope(pan).cloned(),
+                }],
+                tempo: Some(TempoMap::audio()),
+                ..MixState::default()
+            },
+            RATE,
+        )
     }
 
     fn block<'a>(controls: &'a Coefficients, clock: AutomationClock<'a>) -> MixBlock<'a> {
@@ -253,7 +267,7 @@ mod tests {
             midi_route: None,
             suppressed: [0; 2],
             click: None,
-            bpm: 120,
+            grid: controls.grid.as_ref(),
             position: 0,
             recording: false,
         }
@@ -301,6 +315,42 @@ mod tests {
         assert_fader_at(&mut cursor, 0, 23_872);
         for index in 123..=132 {
             assert_fader_at(&mut cursor, index, 23_872 + index as u64);
+        }
+    }
+
+    #[test]
+    fn tempo_map_fader_changes_slope_at_the_compensated_frame() {
+        use foil_project::time::{TempoPoint, TempoRate, Transition};
+        let map = TempoMap::new(
+            vec![
+                TempoPoint::new(0, TempoRate::from_bpm(120.).unwrap(), Transition::Hold),
+                TempoPoint::new(960, TempoRate::from_bpm(60.).unwrap(), Transition::Hold),
+            ],
+            TempoMap::audio().meters().to_vec(),
+        )
+        .unwrap();
+        let mut controls = controls();
+        controls.grid = Some(BeatGrid::new(RATE, &map));
+        let page = page(None);
+        let block = block(
+            &controls,
+            AutomationClock::Moving {
+                page: &page,
+                anchor: 0,
+                advanced: 24_000,
+                direct_delay: None,
+            },
+        );
+        let mut fader = cursor(&block, SOURCE_LATENCY);
+        for i in 0..512 {
+            let frame = 24_000 + i as u64 - SOURCE_LATENCY;
+            let (_, pan, _) = fader.next(i, UNITY_PAN);
+            let t = if frame < 24_000 {
+                frame as f32 / 48_000.
+            } else {
+                0.5 + (frame - 24_000) as f32 / 96_000.
+            };
+            assert!((pan[0] - (1. - (2. * t - 1.).max(0.))).abs() < 1e-5);
         }
     }
 

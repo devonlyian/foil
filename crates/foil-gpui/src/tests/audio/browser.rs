@@ -1083,6 +1083,7 @@ async fn browser_keyboard_and_drop_validate_one_project_edit(cx: &mut TestAppCon
     let midi_label = label(&midi);
     let (h, view, _) = open_manual(cx).await;
     let track = import_at_start(cx, h, &view, original.clone()).await;
+    super::editing::avoid_overlaps(cx, h).await;
     browse(cx, h, dir.path(), &second_label).await;
     act(cx, h, |w, cx| {
         select_file(w, cx, &second_label);

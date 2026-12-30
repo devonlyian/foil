@@ -72,6 +72,8 @@ pub enum RestoreReason {
     ClipAlignment(ClipId),
     TakeAlignment(TakeId),
     ClipOverlap(ClipId, ClipId),
+    /// Too much overlapping audio would have to play at once on this track.
+    TooManyLayers(ChannelId),
     /// The clip would extend beyond its media.
     ClipSource(ClipId),
     /// Notes would leave the clip, or two controller values would share a position.
@@ -420,6 +422,7 @@ impl Merge<'_> {
                     }
                 }
                 P::Frozen => copy(&source.mix.frozen, &mut mix.frozen, id),
+                P::PlayOverlaps => row.play_overlaps = old.play_overlaps,
             }
         }
         place_channels(&mut channels, &source.channels, &placed);
@@ -655,6 +658,7 @@ impl Merge<'_> {
                     take,
                     ..
                 } => {
+                    let layer = side(P::Layer).layer();
                     let fade = |property, entry: bool| {
                         let (fade_in, fade_out) =
                             side(property).fades().expect("WAV clip has fades");
@@ -668,6 +672,7 @@ impl Merge<'_> {
                         take,
                         fade_in_ticks: fade(P::FadeIn, true),
                         fade_out_ticks: fade(P::FadeOut, false),
+                        layer,
                     };
                     if let (Some(old), Some(new)) = (old, new) {
                         let start = |clip: &Clip| clip.source_time_range().map(|time| time.start);
@@ -957,12 +962,11 @@ impl Merge<'_> {
                     ],
                 );
             }
+            // Audio may overlap; its layers are checked once every clip and fade is known to fit.
             if let Some(pulses) = clip.pulse_range() {
                 spans.push((clip.channel, pulses.start, pulses.end, id));
                 continue;
             }
-            let time = clip.time_range().expect("project clip has a time range");
-            spans.push((clip.channel, time.start.ticks(), time.end.ticks(), id));
             let range = clip.source_time_range();
             let fits = range.as_ref().is_some_and(|range| {
                 self.media_source(wav_media(clip))
@@ -1013,6 +1017,32 @@ impl Merge<'_> {
             .map(|time| time.end)
             .max()
             .unwrap_or(Time::ZERO);
+    }
+
+    /// Only so much overlapping audio can sound at once.
+    fn check_layers(&mut self) {
+        let clips = self.song.clips.iter().map(Arc::as_ref);
+        match check_layers(&self.song.channels, clips, &self.song.crossfades) {
+            Ok(()) => {}
+            Err(EditError::TooManyLayers(track)) => {
+                let rows = self.changed.iter().copied().filter(|key| match *key {
+                    Key::Channel(id, property) => {
+                        id == track
+                            && matches!(
+                                property,
+                                ChannelProperty::Presence | ChannelProperty::PlayOverlaps
+                            )
+                    }
+                    Key::Clip(id, _) => [self.source, self.working]
+                        .into_iter()
+                        .any(|song| clip(song, id).is_some_and(|clip| clip.channel == track)),
+                    _ => false,
+                });
+                let rows: Vec<_> = rows.collect();
+                self.blame(RestoreReason::TooManyLayers(track), rows);
+            }
+            Err(_) => unreachable!("only the layer limit is checked"),
+        }
     }
 
     /// The original of every frozen track has to fit the merged song too.
@@ -1075,6 +1105,9 @@ impl Merge<'_> {
                 };
                 self.blame(RestoreReason::Fades(left, right), involved);
             }
+        }
+        if self.issues.is_empty() {
+            self.check_layers();
         }
         if self.issues.is_empty() {
             return Ok(song);
@@ -1300,6 +1333,7 @@ pub(super) fn content_rows(songs: [&Song; 2], id: ChannelId, changed: &HashSet<K
                         | P::InsertBypass(_)
                         | P::InsertState(_)
                         | P::Sidechain(_)
+                        | P::PlayOverlaps
                         | P::Automation(Param::Plugin { .. }) => true,
                         P::Presence => alone,
                         _ => false,

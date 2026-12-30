@@ -26,6 +26,8 @@ mod fades;
 #[cfg(test)]
 mod fixtures;
 mod import;
+mod layers;
+use layers::check_layers;
 pub mod media;
 pub mod midi;
 pub mod print;
@@ -51,6 +53,7 @@ pub const DEFAULT_TARGET_LUFS: f32 = -14.;
 pub const BARS: usize = 64;
 pub const RANGE: Range<f64> = 16.0..32.0;
 pub const MAX_SOURCE_TRACKS: usize = 128;
+pub const MAX_WAV_VOICES_PER_TRACK: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ChannelId {
@@ -173,6 +176,7 @@ pub struct Channel {
     pub(crate) output: ChannelId,
     pub(crate) peak_dbfs: Option<f32>,
     pub(crate) instrument: Option<Instrument>,
+    pub(crate) play_overlaps: bool,
     pub(crate) overview: Vec<(f64, f64)>,
 }
 impl Channel {
@@ -187,6 +191,7 @@ impl Channel {
             output: ChannelId::Master,
             peak_dbfs: None,
             instrument: None,
+            play_overlaps: false,
             overview: Vec::new(),
         }
     }
@@ -217,6 +222,10 @@ impl Channel {
 
     pub const fn peak_dbfs(&self) -> Option<f32> {
         self.peak_dbfs
+    }
+
+    pub const fn play_overlaps(&self) -> bool {
+        self.play_overlaps
     }
 
     pub fn instrument(&self) -> Option<&str> {
@@ -323,6 +332,7 @@ pub(crate) enum ClipSpan {
     Wav {
         time: Range<Time>,
         source_start: Time,
+        layer: u64,
         rate_hz: u32,
         take: Option<TakeId>,
         fade_in_ticks: u64,
@@ -352,6 +362,13 @@ pub struct Note {
     pub velocity: u8,
 }
 impl Clip {
+    pub const fn layer(&self) -> u64 {
+        match self.span {
+            ClipSpan::Wav { layer, .. } => layer,
+            ClipSpan::Demo(_) | ClipSpan::Midi { .. } => 0,
+        }
+    }
+
     pub const fn id(&self) -> ClipId {
         self.id
     }
@@ -1110,6 +1127,7 @@ pub enum Placement {
 #[non_exhaustive]
 pub struct ImportBatch {
     origin: u64,
+    layers: bool,
     base_revision: u64,
     sources: Vec<SourceInfo>,
     at: Time,
@@ -1117,6 +1135,11 @@ pub struct ImportBatch {
 }
 
 impl ImportBatch {
+    pub fn with_layers(mut self, enabled: bool) -> Self {
+        self.layers = enabled;
+        self
+    }
+
     pub fn new(
         origin: u64,
         base_revision: u64,
@@ -1130,6 +1153,7 @@ impl ImportBatch {
             sources,
             at,
             placement,
+            layers: false,
         }
     }
 }
@@ -1257,6 +1281,8 @@ pub enum EditError {
     StaleTiming,
     #[error("Choose a valid marker name and a distinct position.")]
     InvalidMarker,
+    #[error("Too many simultaneous audio layers on {0:?}. Turn off Play overlaps or move a clip.")]
+    TooManyLayers(ChannelId),
     #[error("The limiter at the end of mastering cannot be moved, removed or bypassed.")]
     MasteringLimiter,
     #[error("The project changed. Edit the automation again.")]
@@ -2025,7 +2051,7 @@ impl Session {
                 }
             }
             Edit::Markers(delta) => self.markers.clone_from(delta.song(forward).markers()),
-            Edit::Tempo(delta) => {
+            Edit::Tempo(delta) | Edit::AudioTiming(delta) => {
                 self.install_song(delta.song(forward));
                 self.structure_revision += 1;
             }
@@ -2119,6 +2145,7 @@ mod tests {
                 name: Arc::from("WAV"),
                 span: ClipSpan::Wav {
                     time: Time::ZERO..one_frame,
+                    layer: 0,
                     source_start: half_frame,
                     rate_hz,
                     take: None,
@@ -2138,6 +2165,7 @@ mod tests {
 
             clip.span = ClipSpan::Wav {
                 time: Time::from_ticks(319)..Time::from_ticks(319 + frame_ticks / 2),
+                layer: 0,
                 source_start: half_frame,
                 rate_hz,
                 take: None,

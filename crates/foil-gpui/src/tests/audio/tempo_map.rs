@@ -709,3 +709,52 @@ async fn tempo_map_recording_refuses_marker_keys(cx: &mut TestAppContext) {
         assert_eq!(markers(&view, cx).len(), 1);
     });
 }
+
+#[gpui_kit::test]
+async fn tempo_map_play_overlaps_switch_keeps_layered_clips_and_undoes_once(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, view) = open(cx).await;
+    let bed = wav(dir.path(), "Bed.wav", 48_000, 240_000);
+    let track = import_at_start(cx, h, &view, bed).await;
+    let top = wav(dir.path(), "Top.wav", 48_000, 48_000);
+    let lane = format!("timeline-lane-{track:?}");
+    act(cx, h, |w, cx| {
+        let bounds = w.find(lane.clone()).bounds();
+        drop_files(
+            w,
+            cx,
+            point(bounds.left() + px(1.), bounds.center().y),
+            vec![top],
+        );
+    });
+    wait_for_clips(cx, h, &view, 2).await;
+
+    let covered = format!("covered-{:?}", (track, 0_u64));
+    let overlaps = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let app = view.read(cx);
+            assert_eq!(app.session.clips().len(), 2);
+            app.session.channel(track).unwrap().play_overlaps()
+        })
+    };
+    let before = cx.update(|cx| history(&view, cx));
+    assert!(!overlaps(cx));
+    act(cx, h, |w, cx| {
+        assert!(w.try_find(covered.clone()).is_some());
+        w.press("f4", cx);
+    });
+    act(cx, h, |w, cx| w.click("play-overlaps", cx));
+    cx.run_until_parked();
+    assert!(overlaps(cx));
+    act(cx, h, |w, cx| {
+        assert!(w.try_find(covered.clone()).is_none());
+        assert_eq!(history(&view, cx), before + 1);
+        view.update(cx, |app, cx| app.time.focus_ruler(w, cx));
+        w.press(UNDO, cx);
+    });
+    cx.run_until_parked();
+    assert!(!overlaps(cx));
+    act(cx, h, |w, _| assert!(w.try_find(covered.clone()).is_some()));
+}

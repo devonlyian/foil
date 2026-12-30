@@ -17,9 +17,9 @@ use foil_project::{
 use rtrb::{Consumer, RingBuffer};
 
 use crate::{
-    AudioError, AuditionStatus, ClipSource, DeviceCatalog, EffectMonitor, InputConfig, LoopRange,
-    MAX_TRACKS, MediaKey, MeterFrame, MixSlot, MixState, OutputChoice, OutputConfig, ProjectPlan,
-    SourceOpener, StructureKey, TrackPlan, default_output,
+    AudioError, AuditionStatus, ClipPlan, ClipSource, DeviceCatalog, EffectMonitor, InputConfig,
+    LoopRange, MAX_TRACKS, MediaKey, MeterFrame, MixSlot, MixState, OutputChoice, OutputConfig,
+    ProjectPlan, SourceOpener, StructureKey, TrackPlan, default_output,
     device::{self, DeviceStream, Heartbeat},
     frame_at,
     midi::{
@@ -1279,17 +1279,24 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
         if !tracks.insert(track.id) {
             return Err(AudioError::Plan("Duplicate source track ID."));
         }
-        let mut previous_end = 0;
-        let mut incoming: Option<u64> = None;
-        for (ix, clip) in track.clips.iter().enumerate() {
+        let by_id: HashMap<u64, &ClipPlan> =
+            track.clips.iter().map(|clip| (clip.id, clip)).collect();
+        // The fade-in each crossfade gives its incoming clip, which always starts later.
+        let mut incoming: HashMap<u64, u64> = HashMap::new();
+        let mut previous = 0..0;
+        for clip in &track.clips {
             if !clips.insert(clip.id) {
                 return Err(AudioError::Plan("Duplicate clip ID."));
             }
             let start = clip.range_ticks.start;
             let end = clip.range_ticks.end;
-            if start >= end || start < previous_end {
+            let after_previous = match track.kind {
+                crate::TrackKind::Audio => previous.start,
+                crate::TrackKind::Instrument => previous.end,
+            };
+            if start >= end || start < after_previous {
                 return Err(AudioError::Plan(
-                    "Clips must have valid ordered, non-overlapping ranges.",
+                    "Clips must have valid ordered ranges, and only WAV clips may overlap.",
                 ));
             }
             match (&clip.source, track.kind) {
@@ -1312,7 +1319,7 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
                     let range_error = AudioError::Plan("Invalid WAV fade or crossfade bounds.");
                     let length = end - start;
                     let fades = clip.fades;
-                    let head = incoming.take();
+                    let head = incoming.remove(&clip.id);
                     if (head.is_some() && fades.in_ticks != 0)
                         || (fades.crossfade.is_some() && fades.out_ticks != 0)
                     {
@@ -1320,7 +1327,7 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
                     }
                     let tail = fades
                         .crossfade
-                        .map_or(fades.out_ticks, |[before, _]| before);
+                        .map_or(fades.out_ticks, |(_, [before, _])| before);
                     if head
                         .unwrap_or(fades.in_ticks)
                         .checked_add(tail)
@@ -1328,8 +1335,8 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
                     {
                         return Err(range_error);
                     }
-                    if let Some([before, after]) = fades.crossfade {
-                        let has_peer = track.clips.get(ix + 1).is_some_and(|next| {
+                    if let Some((peer, [before, after])) = fades.crossfade {
+                        let has_peer = by_id.get(&peer).is_some_and(|next| {
                             next.range_ticks.start == end
                                 && matches!(next.source, ClipSource::Wav { source_start_ticks, .. }
                                     if before <= source_start_ticks)
@@ -1340,10 +1347,10 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
                                 .checked_add(length)
                                 .and_then(|end| end.checked_add(after))
                                 .is_none_or(|end| end > *source_duration_ticks)
+                            || incoming.insert(peer, after).is_some()
                         {
                             return Err(range_error);
                         }
-                        incoming = Some(after);
                     }
                 }
                 (ClipSource::Midi(_), crate::TrackKind::Instrument)
@@ -1352,9 +1359,9 @@ fn validate_plan(plan: &ProjectPlan) -> Result<(u64, HashSet<MediaKey>), AudioEr
                         && clip.fades.crossfade.is_none() => {}
                 _ => return Err(AudioError::Plan("A clip does not match its source track.")),
             }
-            previous_end = end;
+            previous = start..end;
+            end_ticks = end_ticks.max(end);
         }
-        end_ticks = end_ticks.max(previous_end);
     }
     validate_mix(
         &plan.mix,
@@ -4747,9 +4754,11 @@ mod tests {
             .map(|i| TrackPlan {
                 id: 800 + i,
                 kind: crate::TrackKind::Audio,
+                play_overlaps: false,
                 clips: vec![ClipPlan {
                     id: 20_000 + i,
                     range_ticks: 0..end_frames * FRAME,
+                    layer: 0,
                     fades: crate::FadePlan::default(),
                     source: ClipSource::Wav {
                         media: MediaKey {
@@ -5034,6 +5043,7 @@ mod tests {
         plan.tracks.push(TrackPlan {
             id: 801,
             kind: crate::TrackKind::Instrument,
+            play_overlaps: false,
             clips: Vec::new(),
         });
         plan.mix.tracks.push(TrackMix::default());
@@ -5113,6 +5123,7 @@ mod tests {
         with_au.tracks.push(TrackPlan {
             id: 801,
             kind: crate::TrackKind::Instrument,
+            play_overlaps: false,
             clips: Vec::new(),
         });
         with_au.mix.tracks.push(TrackMix::default());
@@ -5955,6 +5966,64 @@ mod tests {
         assert_eq!(after.state, PlaybackState::Playing);
         assert_eq!(after.structure, before.structure);
         assert_eq!(after.position_frames, Some(2));
+    }
+
+    #[test]
+    fn tempo_map_overlapping_wav_clips_validate_and_end_at_the_latest_clip() {
+        let mut plan = session(1, 8, SourceChannels::Stereo);
+        let mut covering = plan.tracks[0].clips[0].clone();
+        covering.id += 1;
+        covering.layer = 1;
+        covering.range_ticks = FRAME..3 * FRAME;
+        plan.tracks[0].clips.push(covering);
+        plan.mix.clip_gains_db.push(0.);
+        assert_eq!(validate_plan(&plan).unwrap().0, 8 * FRAME);
+
+        // MIDI clips still may not overlap.
+        plan.tracks[0].kind = crate::TrackKind::Instrument;
+        assert!(validate_plan(&plan).is_err());
+    }
+
+    #[test]
+    fn tempo_map_crossfade_peers_are_found_by_id_and_stay_inside_their_sources() {
+        let mut plan = session(1, 8, SourceChannels::Stereo);
+        let mut cover = plan.tracks[0].clips[0].clone();
+        cover.id += 1;
+        cover.layer = 1;
+        cover.range_ticks = FRAME..2 * FRAME;
+        let mut right = plan.tracks[0].clips[0].clone();
+        right.id += 2;
+        right.range_ticks = 4 * FRAME..8 * FRAME;
+        let ClipSource::Wav {
+            source_start_ticks, ..
+        } = &mut right.source
+        else {
+            unreachable!()
+        };
+        *source_start_ticks = 2 * FRAME;
+        let left = &mut plan.tracks[0].clips[0];
+        left.range_ticks = 0..4 * FRAME;
+        left.fades.crossfade = Some((right.id, [FRAME, FRAME]));
+        let peer = right.id;
+        plan.tracks[0].clips.extend([cover, right]);
+        plan.mix.clip_gains_db = vec![0.; 3];
+        assert_eq!(validate_plan(&plan).unwrap().0, 8 * FRAME);
+
+        for crossfade in [
+            // The clip next in order does not end where the crossfade is.
+            (peer - 1, [FRAME, FRAME]),
+            // The incoming clip has too little source before its start.
+            (peer, [3 * FRAME, FRAME]),
+            // The outgoing source ends before the tail does.
+            (peer, [FRAME, 5 * FRAME]),
+        ] {
+            let mut invalid = plan.clone();
+            invalid.tracks[0].clips[0].fades.crossfade = Some(crossfade);
+            assert!(matches!(
+                validate_plan(&invalid),
+                Err(AudioError::Plan("Invalid WAV fade or crossfade bounds."))
+            ));
+        }
     }
 
     #[test]

@@ -46,6 +46,8 @@ pub enum ChannelProperty {
     Active,
     /// Which original a track that plays printed audio set aside.
     Frozen,
+    /// Whether overlapping audio on the track plays together.
+    PlayOverlaps,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -58,6 +60,8 @@ pub enum ClipProperty {
     Mute,
     FadeIn,
     FadeOut,
+    /// Which overlapping audio is in front.
+    Layer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -259,6 +263,7 @@ pub enum MusicValue {
     Position,
     ClipSource(ClipSource),
     Fade(Time),
+    Layer(u64),
     Crossfade(Crossfade),
     TakeKind(TakeKind),
     WavTake {
@@ -996,6 +1001,11 @@ fn compare_channels(songs: [&SongSnapshot; 2], changes: &mut Vec<MusicChange>) {
             muted = songs.map(|song| !song.opened_by_hand(id));
         }
         out.property(key(P::Mute), muted, MusicValue::Toggle);
+        out.property(
+            key(P::PlayOverlaps),
+            channels.map(Channel::play_overlaps),
+            MusicValue::Toggle,
+        );
         let solo = songs.map(|song| song.solo(id));
         if solo[0] != solo[1] {
             if solo_mode[0] != solo_mode[1] {
@@ -1193,6 +1203,7 @@ fn compare_clips(songs: [&SongSnapshot; 2], rows: &mut Vec<MusicChange>) {
         let sources = sources.map(|source| source.expect("present clip"));
         out.property(key(P::Source), sources, MusicValue::ClipSource);
         out.property(key(P::Mute), [old.muted(), new.muted()], MusicValue::Toggle);
+        out.property(key(P::Layer), [old.layer(), new.layer()], MusicValue::Layer);
         if old.param() == new.param() {
             out.level(
                 key(P::Value(old.param())),

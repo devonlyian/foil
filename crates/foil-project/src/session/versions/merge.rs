@@ -620,8 +620,8 @@ impl MergePlan {
         clips.filter(move |clip| ids.contains(&clip.id))
     }
 
-    /// Adds the other branch's clips where both versions stay. Clips of one track cannot
-    /// overlap each other, so they share a new track. An error names the track it is about.
+    /// Adds the other branch's clips where both versions stay. They go to a new track of their
+    /// own, so that neither version hides the other. An error names the track it is about.
     fn with_copies(&self, song: SongSnapshot) -> Result<SongSnapshot, (ChannelId, RestoreReason)> {
         let mut tracks = BTreeMap::<_, Vec<_>>::new();
         for clip in self.copies() {
@@ -645,8 +645,13 @@ impl MergePlan {
                 };
                 (channel.id, reason)
             })?;
-            copy_clips(&source, &mut draft, clips, track)
-                .map_err(|_| (channel.id, RestoreReason::TimeRange))?;
+            copy_clips(&source, &mut draft, clips, track).map_err(|error| {
+                let reason = match error {
+                    EditError::TooManyLayers(_) => RestoreReason::TooManyLayers(channel.id),
+                    _ => RestoreReason::TimeRange,
+                };
+                (channel.id, reason)
+            })?;
         }
         Ok(draft.song_snapshot())
     }
@@ -830,6 +835,7 @@ fn copy_track(
         new
     };
     channel.name = name;
+    channel.play_overlaps = old.play_overlaps;
     channel.inserts = old.inserts.iter().copied().map(&mut copy_unit).collect();
     channel.instrument = old.instrument.clone().map(|instrument| match instrument {
         Instrument::Plugin { id, name } => match copy_unit(DeviceId::Plugin(id)) {

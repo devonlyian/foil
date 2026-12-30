@@ -140,6 +140,7 @@ pub(super) fn reason(locale: Locale, reason: RestoreReason, songs: &[SongSnapsho
         R::ClipAlignment(id) => copy::whole_placement(locale, clip(id)),
         R::TakeAlignment(_) => copy::TAKE_ALIGNMENT.in_locale(locale).into(),
         R::ClipOverlap(a, b) => copy::overlap(locale, clip(a), clip(b)),
+        R::TooManyLayers(id) => copy::too_many_layers(locale, track(id)),
         R::ClipSource(id) => copy::outside_source(locale, clip(id)),
         R::ClipEvents(id) => copy::outside_clip(locale, clip(id)),
         R::Take(_) => copy::NEEDS_TAKE.in_locale(locale).into(),

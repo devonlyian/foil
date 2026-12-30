@@ -1056,6 +1056,7 @@ impl FoilApp {
                     | ProjectEdit::RecordCombined(..)
                     | ProjectEdit::Comp(_)
                     | ProjectEdit::Tempo(_)
+                    | ProjectEdit::AudioTiming(_)
                     | ProjectEdit::Value { .. },
                 ) => AudioStructureChange::Clips,
                 Some(ProjectEdit::Print(delta)) if delta.mutes_parts() => {
@@ -1905,6 +1906,7 @@ impl FoilApp {
             MusicChangeKey::Channel(
                 _,
                 property @ (ChannelProperty::Value(_)
+                | ChannelProperty::PlayOverlaps
                 | ChannelProperty::Output
                 | ChannelProperty::Sidechain(_)
                 | ChannelProperty::Inserts

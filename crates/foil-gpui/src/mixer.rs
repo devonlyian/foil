@@ -6,14 +6,16 @@ use crate::{
         Dock, FOOTER_OUTPUT_WIDTH, FOOTER_OUTPUT_WITH_BUTTON_WIDTH, Layout, MIN_MIX_STRIPS,
         MIX_CHANNEL_LIST_WIDTH, MIX_OVERVIEW_HEIGHT, MIX_STRIP_WIDTH, PANEL_HEADER_HEIGHT,
     },
-    messages::{self, editor, mixer as m, timeline as track_copy},
+    messages::{self, editor, mixer as m, overlaps as overlap_copy, timeline as track_copy},
     theme::{CAPTION_SIZE, MONO, Palette, TITLE, palette, unit},
 };
 use foil_project::{
     review::{Block, ReviewState, Row, Status},
     session::{
-        Channel, ChannelId, Clip, Command, DeviceId, Material, Param, editing::Selection,
+        Channel, ChannelId, Clip, Command, DeviceId, Material, Param,
+        editing::Selection,
         routing::RoutingOp,
+        timing::{TimingChange, TimingEdit},
     },
     time::Time,
 };
@@ -1289,6 +1291,31 @@ impl FoilApp {
         ))
     }
 
+    /// Switches whether every overlapping clip on an audio track sounds, as one undo step.
+    pub(crate) fn toggle_play_overlaps(
+        &mut self,
+        id: ChannelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(on) = self.session.channel(id).map(Channel::play_overlaps) else {
+            return;
+        };
+        if self.refuse_during_recording(cx) {
+            return;
+        }
+        match TimingEdit::new(&self.session, TimingChange::PlayOverlaps(id, !on)) {
+            Ok(edit) => self.execute(Command::Timing(Box::new(edit)), window, cx),
+            Err(error) => {
+                self.error = Some(messages::notice!(
+                    messages::clip_edit::edit_error,
+                    captured_error = error => ref
+                ));
+                cx.notify();
+            }
+        }
+    }
+
     pub(crate) fn inspector(
         &self,
         _: Layout,
@@ -1564,6 +1591,17 @@ impl FoilApp {
                 )
             })
             .child(output)
+            .when(channel.is_audio_track(), |settings| {
+                settings.child(
+                    Checkbox::new("play-overlaps")
+                        .label(overlap_copy::PLAY_OVERLAPS.text(cx))
+                        .checked(channel.play_overlaps())
+                        .disabled(self.recording_busy())
+                        .on_click(cx.listener(move |app, _: &bool, window, cx| {
+                            app.toggle_play_overlaps(id, window, cx)
+                        })),
+                )
+            })
             .when_some(channel.instrument(), |settings, name| {
                 settings.child(
                     row()

@@ -1,9 +1,12 @@
 mod audio;
 
+use std::cmp::Reverse;
+
+use foil_project::session::Material;
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    menu::{DropdownMenu as _, PopupMenu},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
 };
 
 use super::*;
@@ -11,7 +14,7 @@ use crate::{
     app_assets::StudioIcon,
     arrange::{button, chrome_group, column, row, toolbar_button, toolbar_icon_button},
     layout::{Layout, TOOLBAR_GRID_MIN_WIDTH, TOOLBAR_SNAP_BUTTON_WIDTH},
-    messages::{Locale, globals as g, transport::FOLLOW},
+    messages::{Locale, globals as g, overlaps as o, transport::FOLLOW},
     theme::{BODY_SIZE, CAPTION_SIZE, Palette, palette, unit},
     timeline::Viewport,
 };
@@ -74,6 +77,9 @@ impl FoilApp {
                 });
                 let trim = app.trim_target().is_some();
                 let parts = app.selected_parts();
+                let overlapping = app.overlapping_clips();
+                let layered = app.audio_layers();
+                let view = menu_view.clone();
                 let current_tool = editing.tool;
                 let zoom = [-1, 1, 0].map(|direction| viewport.zoom_available(direction));
                 let move_trim = move |menu: PopupMenu, cx: &App| {
@@ -139,8 +145,8 @@ impl FoilApp {
                     print::BOUNCE_SELECTION.text(cx),
                     Box::new(BounceSelection),
                     matches!(selection, Some(Selection::Clips(_))),
-                )
-                .separator();
+                );
+                let menu = overlap_menu(menu, overlapping, view, w, cx).separator();
                 let menu = if compact_menu {
                     menu.submenu(m::MOVE_TRIM.text(cx), w, cx, move |menu, _, cx| {
                         move_trim(menu.scrollable(true), cx)
@@ -157,7 +163,8 @@ impl FoilApp {
                     )
                     .submenu(m::GRID_SIZE.text(cx), w, cx, move |menu, _, _| {
                         grid_menu(menu, viewport.grid)
-                    });
+                    })
+                    .menu_with_check(o::NO_OVERLAP.text(cx), !layered, Box::new(ToggleNoOverlap));
                 let menu = if inline_time_options {
                     menu
                 } else {
@@ -358,6 +365,47 @@ impl FoilApp {
         controls
     }
 
+    /// The selected WAV clip and every clip sharing time with it on its track, front first.
+    /// Empty when nothing overlaps, so covered material stays reachable without a pointer.
+    fn overlapping_clips(&self) -> Vec<(ClipId, SharedString, bool)> {
+        let Some(primary) = self
+            .selected_clip()
+            .filter(|clip| matches!(clip.material(), Material::Wav(_)))
+        else {
+            return Vec::new();
+        };
+        let Some(range) = primary.time_range() else {
+            return Vec::new();
+        };
+        let mut clips: Vec<_> = self
+            .session
+            .clips()
+            .iter()
+            .filter_map(|clip| {
+                let time = clip.time_range()?;
+                (clip.channel() == primary.channel()
+                    && time.start < range.end
+                    && range.start < time.end)
+                    .then_some((clip, time))
+            })
+            .collect();
+        if clips.len() < 2 {
+            return Vec::new();
+        }
+        clips.sort_unstable_by_key(|(clip, time)| Reverse((clip.layer(), time.start, clip.id())));
+        clips
+            .into_iter()
+            .map(|(clip, time)| {
+                let bounds = m::time_bounds(&time, self.session.tempo());
+                (
+                    clip.id(),
+                    format!("{} · {bounds}", clip.name()).into(),
+                    clip.id() == primary.id(),
+                )
+            })
+            .collect()
+    }
+
     fn arrange_time_options(
         &self,
         view: &WeakEntity<Self>,
@@ -398,6 +446,43 @@ impl FoilApp {
             ),
         ]
     }
+}
+
+/// Selecting an entry leaves moving and deleting to the ordinary clip commands.
+fn overlap_menu(
+    menu: PopupMenu,
+    clips: Vec<(ClipId, SharedString, bool)>,
+    view: WeakEntity<FoilApp>,
+    w: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let title = o::OVERLAPPING.text(cx);
+    if clips.is_empty() {
+        return menu.item(PopupMenuItem::new(title).disabled(true));
+    }
+    menu.submenu(title, w, cx, move |mut menu, _, _| {
+        menu = menu.scrollable(true);
+        for (id, label, current) in &clips {
+            let (id, view) = (*id, view.clone());
+            menu = menu.item(
+                PopupMenuItem::new(label.clone())
+                    .checked(*current)
+                    .on_click(move |_, w, cx| {
+                        view.update(cx, |app, cx| {
+                            if !app.clip_actions_allowed(w, cx) {
+                                return;
+                            }
+                            app.select_clip(id, w, cx);
+                            app.focus_timeline_clip(id, w, cx);
+                            app.refresh_waveforms(w);
+                            cx.notify();
+                        })
+                        .ok();
+                    }),
+            );
+        }
+        menu
+    })
 }
 
 pub(crate) fn tool_menu(mut menu: PopupMenu, current: Tool, cx: &App) -> PopupMenu {

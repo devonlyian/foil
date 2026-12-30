@@ -8,6 +8,7 @@ use crate::session::{
     fixtures::{NEW_TRACK, add, at, recording_source, source},
     midi::{CcInput, MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, MidiRecordedPass, NoteInput},
     routing::{PluginKey, RoutingOp},
+    timing::{TimingChange, TimingEdit},
 };
 
 use crate::time::{TempoPoint, TempoRate, Transition};
@@ -491,6 +492,34 @@ fn freezing_sets_everything_aside_and_unfreezing_brings_back_the_same_things() {
     let next = session.next_channel;
     session.execute(Command::Undo).unwrap();
     assert_eq!(session.next_channel, next);
+}
+
+#[test]
+fn tempo_map_freeze_keeps_layers_and_overlap_playback_and_refuses_hidden_clips() {
+    let (mut session, tracks) = tracks(1);
+    let track = tracks[0];
+    let placement = Placement::Sequence {
+        target: Some(track),
+    };
+    let sources = vec![source("top.wav", RATE, 48_000)];
+    let (origin, revision) = (session.origin(), session.revision());
+    let batch = ImportBatch::new(origin, revision, sources, at(1), placement).with_layers(true);
+    session.execute(Command::Import(batch)).unwrap();
+    let top = session.clips()[1].id();
+    assert_eq!(
+        PrintPlan::selection(&session, &[top], RATE).unwrap_err(),
+        EditError::SplitPrintSelection(track)
+    );
+    let change = TimingChange::PlayOverlaps(track, true);
+    let edit = TimingEdit::new(&session, change).unwrap();
+    session.execute(Command::Timing(Box::new(edit))).unwrap();
+    let before = session.song_snapshot();
+    freeze(&mut session, &[track]);
+    assert!(!session.channel(track).unwrap().play_overlaps());
+    unfreeze(&mut session, &[track]).unwrap();
+    assert!(session.channel(track).unwrap().play_overlaps());
+    assert_eq!(session.clips()[1].layer(), 1);
+    assert_same(&before, &session);
 }
 
 #[test]

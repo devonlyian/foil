@@ -1,11 +1,12 @@
 use std::{cell::Cell, f32::consts::TAU, path::Path};
 
 use foil_project::session::{
-    Command, Param, Placement,
+    Command, ImportBatch, Param, Placement,
     automation::{AutomationEdit, AutomationOp, AutomationPoint, Interpolation},
     effects::BuiltInEffect,
     midi::{MidiClipInput, MidiEdit, MidiOp, MidiRecordMode, NoteInput},
     routing::{RoutingEdit, RoutingOp},
+    timing::TimingChange,
 };
 
 use super::*;
@@ -14,8 +15,8 @@ use crate::{
     InputRoute, InputSetup, ManualOutput, MidiInputRoute, MidiInputSource, PlaybackState,
     RecordSchedule, RecordingDestination, RecordingPlan, TrackInput,
     project::tests::{
-        add_piano, add_unavailable_instrument, assert_audio, import, on_half_a_worker_stack,
-        set_marker, set_tempo_points, time, write_wav,
+        add_piano, add_unavailable_instrument, assert_audio, edit_timing, import,
+        on_half_a_worker_stack, set_marker, set_tempo_points, time, write_wav,
     },
     reference::tests::{tone, write as write_reference},
 };
@@ -982,4 +983,38 @@ fn a_reference_comparison_needs_clips_and_sound_left_in_the_reference() {
         job(&reference).render(&mut cache, || false, |_, _| {}),
         Err(AuditionError::Reference(ReferenceAudioError::Changed(_)))
     ));
+}
+
+#[test]
+fn tempo_map_audition_opens_covered_audio_only_when_it_sounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let covered = dir.path().join("covered.wav");
+    let mut session = wav(&covered, 600, |_| [4096; 2]);
+    let track = session.clips()[0].channel();
+    let top = write_wav(&dir.path().join("top.wav"), RATE, 600, |_| [8192; 2]);
+    let batch = ImportBatch::new(
+        session.origin(),
+        session.revision(),
+        vec![top],
+        Time::ZERO,
+        Placement::Sequence {
+            target: Some(track),
+        },
+    )
+    .with_layers(true);
+    session.execute(Command::Import(batch)).unwrap();
+    let mut cache = AuditionCache::default();
+    let mut render = |session: &Session| {
+        AuditionJob::prepare(session, session, time(0)..time(600), RATE, None)
+            .unwrap()
+            .render(&mut cache, || false, |_, _| {})
+    };
+    assert!(render(&session).is_ok());
+    std::fs::remove_file(&covered).unwrap();
+    // Neither the cached side nor the new one depends on the hidden file.
+    assert!(render(&session).is_ok());
+    edit_timing(&mut session, TimingChange::PlayOverlaps(track, true));
+    assert!(matches!(render(&session), Err(AuditionError::Media(_))));
+    session.execute(Command::Undo).unwrap();
+    assert!(render(&session).is_ok());
 }

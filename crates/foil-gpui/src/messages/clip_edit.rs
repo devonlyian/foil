@@ -4,7 +4,7 @@ use std::{ops::Range, time::Duration};
 
 use foil_project::time::{TempoMap, Time};
 
-use super::transport::{bar_position, elapsed_time};
+use super::transport::{elapsed_time, loop_position, step_pulse};
 use crate::timeline::Grid;
 
 catalog! { "clip_edit":
@@ -94,6 +94,9 @@ catalog! { "clip_edit":
     pub(crate) const IMPORT_TARGET_UNAVAILABLE =
         "The selected import track is unavailable",
         "지정한 트랙으로 가져올 수 없습니다. 다른 트랙을 선택하세요.";
+    const TOO_MANY_LAYERS =
+        "Too many simultaneous audio layers on {track}. Turn off Play overlaps or move a clip.",
+        "{track} 트랙에서 동시에 재생할 수 있는 오디오 수를 초과했습니다. 겹친 오디오 함께 재생을 끄거나 클립을 옮기세요.";
     pub(crate) const IMPORT_TRACK_LIMIT =
         "The import would require {required} source tracks; the limit is {limit}",
         "오디오 트랙이 {required}개 필요하지만 최대 {limit}개까지 사용할 수 있습니다.";
@@ -342,10 +345,8 @@ pub(crate) fn destination_time(locale: Locale, range: &Range<Time>, tempo: &Temp
 pub(crate) fn time_bounds(range: &Range<Time>, tempo: &TempoMap) -> String {
     let position = |time: Time| {
         let beat = tempo.beat_at(time);
-        let position_unit = Grid::Sixteenth.beats();
-        let steps = (beat / position_unit).round() as usize;
-        let bar = bar_position(steps / 16 + 1, steps / 4 % 4 + 1, steps % 4 + 1);
-        if tempo.time_at(steps as f64 * position_unit) == Ok(time) {
+        let bar = loop_position(tempo, beat);
+        if tempo.time_at_pulse(step_pulse(tempo, beat)) == Ok(time) {
             bar
         } else {
             let elapsed = elapsed_time(Duration::from_secs_f64(time.seconds()));
@@ -369,6 +370,9 @@ pub(crate) fn edit_error(locale: Locale, error: &foil_project::session::EditErro
         }
         EditError::MediaMismatch(path) => {
             return sentence!(locale, MEDIA_MISMATCH, path = display_path(path));
+        }
+        EditError::TooManyLayers(channel) => {
+            return sentence!(locale, TOO_MANY_LAYERS, track = format_args!("{channel:?}"));
         }
         // Built-in English is the error's own text, which also names internal ids.
         _ if locale == Locale::En => return error.to_string(),

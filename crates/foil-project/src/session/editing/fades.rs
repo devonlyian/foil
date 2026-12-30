@@ -78,9 +78,17 @@ fn pair_key(fade: &Crossfade) -> (ClipId, ClipId) {
 #[derive(Clone, Copy)]
 struct Placement {
     edge: WavEdge,
+    layer: u64,
     source: ClipId,
     copying: bool,
     comping: bool,
+}
+
+impl Placement {
+    /// The higher clip of a stack is the one heard.
+    fn priority(&self) -> (u64, u64, ClipId) {
+        (self.layer, self.edge.start, self.edge.id)
+    }
 }
 
 fn standalone_changes(
@@ -182,6 +190,7 @@ pub(super) fn reconcile(
         {
             final_clips.push(Placement {
                 edge,
+                layer: clip.layer(),
                 source: edge.id,
                 copying: false,
                 comping: false,
@@ -195,6 +204,7 @@ pub(super) fn reconcile(
         if let Some(edge) = map_edge(&after[ix].0) {
             final_clips.push(Placement {
                 edge,
+                layer: after[ix].0.layer(),
                 source: placement.source,
                 copying: placement.result
                     && matches!(action, ClipAction::Duplicate | ClipAction::Paste),
@@ -216,12 +226,32 @@ pub(super) fn reconcile(
     }
     let mut space = CrossfadeSpace::default();
     let mut auto = BTreeMap::<u64, Vec<(WavEdge, WavEdge)>>::new();
-    for pair in final_clips.windows(2) {
-        let (left, right) = (pair[0], pair[1]);
+    // A clip joins at most one transition per side; an explicit request wins.
+    let mut outgoing = HashSet::new();
+    let mut incoming = HashSet::new();
+    if let Some(((left, right), duration)) = explicit
+        && duration != 0
+    {
+        outgoing.insert(left);
+        incoming.insert(right);
+    }
+    // Stacked clips separate abutting neighbors, so look peers up by their boundary.
+    let mut ends = Vec::new();
+    if matches!(intent, FadeIntent::Comp { .. }) {
+        ends = final_clips.clone();
+        ends.sort_unstable_by_key(|out| (out.edge.track, out.edge.end));
+    }
+    let abutting = final_clips.iter().flat_map(|&left| {
+        let boundary = (left.edge.track, left.edge.end);
+        let first =
+            final_clips.partition_point(|right| (right.edge.track, right.edge.start) < boundary);
+        final_clips[first..]
+            .iter()
+            .take_while(move |right| (right.edge.track, right.edge.start) == boundary)
+            .map(move |&right| (left, right))
+    });
+    for (left, right) in abutting {
         let (a, b) = (left.edge, right.edge);
-        if !a.abuts(b) {
-            continue;
-        }
         if explicit.is_some_and(|(pair, _)| pair == (a.id, b.id)) {
             explicit_edges = Some((a, b));
             continue;
@@ -230,7 +260,22 @@ pub(super) fn reconcile(
             && (left.comping || right.comping)
             && !a.continuous_source(b)
         {
-            auto.entry(a.end).or_default().push((a, b));
+            // Only the audible clip on each side takes the automatic transition.
+            let boundary = (a.track, a.end);
+            let ending = ends.partition_point(|out| (out.edge.track, out.edge.end) < boundary);
+            let starting =
+                final_clips.partition_point(|out| (out.edge.track, out.edge.start) < boundary);
+            let hidden = ends[ending..]
+                .iter()
+                .take_while(|out| (out.edge.track, out.edge.end) == boundary)
+                .any(|out| out.priority() > left.priority())
+                || final_clips[starting..]
+                    .iter()
+                    .take_while(|out| (out.edge.track, out.edge.start) == boundary)
+                    .any(|out| out.priority() > right.priority());
+            if !hidden {
+                auto.entry(a.end).or_default().push((a, b));
+            }
         }
         if a.fade_out != 0 || b.fade_in != 0 || left.copying != right.copying {
             continue;
@@ -260,9 +305,15 @@ pub(super) fn reconcile(
             }
         }
         let [before, after] = space.limits(a, b);
-        if original.before_ticks > before || original.after_ticks > after {
+        if original.before_ticks > before
+            || original.after_ticks > after
+            || outgoing.contains(&a.id)
+            || incoming.contains(&b.id)
+        {
             continue;
         }
+        outgoing.insert(a.id);
+        incoming.insert(b.id);
         let fade = Crossfade {
             left: a.id,
             right: b.id,
@@ -317,6 +368,9 @@ pub(super) fn reconcile(
             }
             let [before_ticks, after_ticks] = split_duration(duration, [before, after]);
             for (a, b) in edges {
+                if !outgoing.insert(a.id) || !incoming.insert(b.id) {
+                    continue;
+                }
                 let fade = Crossfade {
                     left: a.id,
                     right: b.id,

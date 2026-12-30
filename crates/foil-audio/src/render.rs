@@ -8,6 +8,7 @@ use std::{
 };
 
 use foil_dsp::click::ClickSounds;
+use foil_project::session::MAX_WAV_VOICES_PER_TRACK;
 use rtrb::{Consumer, Producer, PushError};
 
 use crate::{
@@ -18,7 +19,7 @@ use crate::{
         BeatGrid, CaptureSignals, CommitBlock, LiveTrack, Monitor, MonitorBlock, MonitorMask,
         RecordingRun, StopCause, audio_offset_ns,
     },
-    streaming::{PAGE_COUNT, PAGE_FRAMES, Page, is_prereading},
+    streaming::{Auxiliary, PAGE_COUNT, PAGE_FRAMES, Page, is_prereading},
 };
 
 mod automation;
@@ -760,53 +761,56 @@ impl<const N: usize> Ramp<N> {
 #[derive(Clone, Copy, Default)]
 struct TrackRamps {
     fader: Ramp<4>,
-    clips: [ClipRamp; 2],
+    /// The first `voices` entries ramp the clips of the current span, main first.
+    clips: [ClipRamp; MAX_WAV_VOICES_PER_TRACK],
+    voices: usize,
 }
 
 #[derive(Clone, Copy, Default)]
 struct ClipRamp {
     gain: Ramp<1>,
-    slot: Option<usize>,
-}
-
-impl ClipRamp {
-    fn retarget(&mut self, slot: usize, controls: &Coefficients, frames: u32) {
-        let same_clip = self.slot == Some(slot);
-        self.gain.retarget(
-            [controls.clip_gain(slot)],
-            if same_clip { frames } else { 0 },
-        );
-        self.slot = Some(slot);
-    }
+    slot: usize,
 }
 
 impl TrackRamps {
     fn clear_clips(&mut self) {
-        for clip in &mut self.clips {
-            clip.slot = None;
-        }
+        self.voices = 0;
     }
 
+    /// Orders the ramps like the span's voices. A clip that stays audible keeps its
+    /// ramp by slot wherever it moves; a new clip starts at its gain.
     fn retarget_clips(
         &mut self,
         main: usize,
-        auxiliary: Option<usize>,
+        auxiliary: &[Auxiliary],
         controls: &Coefficients,
         frames: u32,
     ) {
-        // At the join the foreground clip becomes the previous auxiliary.
-        // Preserve both ramps by slot as they trade places.
-        if self.clips[1].slot == Some(main)
-            || (auxiliary.is_some() && self.clips[0].slot == auxiliary)
-        {
-            self.clips.swap(0, 1);
+        let wanted = || std::iter::once(main).chain(auxiliary.iter().map(|aux| aux.clip_slot));
+        let mut kept = 0;
+        for index in 0..self.voices {
+            if wanted().any(|slot| slot == self.clips[index].slot) {
+                self.clips.swap(kept, index);
+                kept += 1;
+            }
         }
-        self.clips[0].retarget(main, controls, frames);
-        if let Some(auxiliary) = auxiliary {
-            self.clips[1].retarget(auxiliary, controls, frames);
-        } else {
-            self.clips[1].slot = None;
+        for (index, slot) in wanted().enumerate() {
+            let found = (index..kept).find(|&at| self.clips[at].slot == slot);
+            if let Some(at) = found {
+                self.clips.swap(index, at);
+            } else {
+                if index < kept {
+                    self.clips[kept] = self.clips[index];
+                    kept += 1;
+                }
+                self.clips[index].slot = slot;
+            }
+            self.clips[index].gain.retarget(
+                [controls.clip_gain(slot)],
+                if found.is_some() { frames } else { 0 },
+            );
         }
+        self.voices = 1 + auxiliary.len();
     }
 }
 
@@ -873,7 +877,10 @@ fn mix_gap(
 struct Mixing {
     rate_hz: u32,
     reset_fader: [bool; MAX_TRACKS],
-    tracks: [TrackRamps; MAX_TRACKS],
+    /// Heap storage: every track holds a ramp for each possible voice.
+    tracks: Box<[TrackRamps]>,
+    /// Holds the old layout while `rearrange` moves ramps, without allocating.
+    previous: Box<[TrackRamps]>,
     master: Ramp<2>,
     snapshot: TrackSnapshot,
     sequence: Option<u64>,
@@ -886,7 +893,8 @@ impl Mixing {
         Self {
             rate_hz,
             reset_fader: [false; MAX_TRACKS],
-            tracks: [TrackRamps::default(); MAX_TRACKS],
+            tracks: vec![TrackRamps::default(); MAX_TRACKS].into_boxed_slice(),
+            previous: vec![TrackRamps::default(); MAX_TRACKS].into_boxed_slice(),
             master: Ramp::default(),
             snapshot: TrackSnapshot::default(),
             sequence: None,
@@ -897,12 +905,13 @@ impl Mixing {
 
     fn rearrange(&mut self, change: Option<(&[u8], &Coefficients, &Coefficients)>) {
         if let Some((slots, old, new)) = change {
-            let previous = self.tracks;
+            self.previous.copy_from_slice(&self.tracks);
             for (slot, (track, &old_ix)) in self.tracks.iter_mut().zip(slots).enumerate() {
                 // An automated axis has a neutral base. Never ramp the old base through the new curve.
                 self.reset_fader[slot] =
                     old.automated_axes(old_ix.into()) != new.automated_axes(slot);
-                *track = previous
+                *track = self
+                    .previous
                     .get(usize::from(old_ix))
                     .copied()
                     .unwrap_or_default();
@@ -983,14 +992,16 @@ impl Mixing {
                         );
                         track.clear_clips();
                     }
+                    let (first_voice, count) = span.auxiliary;
+                    let auxiliary = &page.auxiliary[first_voice..][..count];
                     track.retarget_clips(
                         span.clip_slot,
-                        span.auxiliary.map(|aux| aux.clip_slot),
+                        auxiliary,
                         block.controls,
                         self.ramp_frames,
                     );
                     let pan = if span.mono { 2 } else { 0 };
-                    let [main, peer] = &mut track.clips;
+                    let [main, peers @ ..] = &mut track.clips;
                     let mut add = |frame, fader, input| {
                         let signal = live.add(frame, fader, input);
                         reading.sample(signal, meter.serial);
@@ -999,25 +1010,20 @@ impl Mixing {
                         mixed[1] += signal[1];
                     };
                     let frames = a - offset..b - offset;
-                    if let Some(aux) = span.auxiliary {
-                        let other_pan = if aux.mono { 2 } else { 0 };
-                        let aux_start = aux.offset + a - span.start;
-                        let auxiliary = &page.auxiliary_samples[aux_start..][..b - a];
-                        for ((frame, &[l, r]), &[other_l, other_r]) in
-                            frames.zip(&input[a..b]).zip(auxiliary)
-                        {
+                    if !auxiliary.is_empty() {
+                        for (frame, at) in frames.zip(a..b) {
                             let fader = cursor.next(frame, track.fader.next()).0;
                             let [clip] = main.gain.next();
-                            let [other_clip] = peer.gain.next();
-                            add(
-                                frame,
-                                fader,
-                                [
-                                    l * clip * fader[pan] + other_l * other_clip * fader[other_pan],
-                                    r * clip * fader[pan + 1]
-                                        + other_r * other_clip * fader[other_pan + 1],
-                                ],
-                            );
+                            let [l, r] = input[at];
+                            let mut sum = [l * clip * fader[pan], r * clip * fader[pan + 1]];
+                            for (voice, peer) in auxiliary.iter().zip(peers.iter_mut()) {
+                                let [l, r] = page.auxiliary_samples[voice.offset + at - span.start];
+                                let [clip] = peer.gain.next();
+                                let pan = if voice.mono { 2 } else { 0 };
+                                sum[0] += l * clip * fader[pan];
+                                sum[1] += r * clip * fader[pan + 1];
+                            }
+                            add(frame, fader, sum);
                         }
                     } else {
                         for (frame, &[l, r]) in frames.zip(&input[a..b]) {

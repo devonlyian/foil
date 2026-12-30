@@ -131,6 +131,7 @@ impl SessionMix {
             plans.push(TrackPlan {
                 id,
                 kind,
+                play_overlaps: channel.play_overlaps(),
                 clips: Vec::new(),
             });
         }
@@ -208,10 +209,18 @@ impl SessionMix {
             let crossfade = crossfades
                 .binary_search_by_key(&clip.id(), |fade| fade.left)
                 .ok()
-                .map(|ix| [crossfades[ix].before_ticks, crossfades[ix].after_ticks]);
+                .map(|ix| {
+                    let fade = crossfades[ix];
+                    let ClipId::Project(right) = fade.right else {
+                        return Err(AudioError::Plan("A crossfade has no incoming clip."));
+                    };
+                    Ok((right, [fade.before_ticks, fade.after_ticks]))
+                })
+                .transpose()?;
             track.clips.push(ClipPlan {
                 id,
                 range_ticks: time.start.ticks()..time.end.ticks(),
+                layer: clip.layer(),
                 source,
                 fades: FadePlan {
                     in_ticks: fade_in.ticks(),
@@ -223,7 +232,7 @@ impl SessionMix {
         for track in &mut plans {
             track
                 .clips
-                .sort_unstable_by_key(|clip| clip.range_ticks.start);
+                .sort_unstable_by_key(|clip| (clip.range_ticks.start, clip.layer, clip.id));
         }
         if print.is_some() {
             let used: HashSet<_> = plans

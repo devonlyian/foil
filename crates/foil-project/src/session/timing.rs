@@ -14,6 +14,7 @@ pub use marker::{Marker, MarkerBase, MarkerTrack};
 pub enum TimingChange {
     Map(TempoMap),
     Markers(MarkerTrack),
+    PlayOverlaps(ChannelId, bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +23,7 @@ pub enum TimingAction {
     Meter,
     Markers,
     Import,
+    PlayOverlaps,
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +89,18 @@ impl TimingEdit {
                 draft.retime(&map)?;
                 action
             }
+            TimingChange::PlayOverlaps(id, enabled) => {
+                let index = draft
+                    .channels
+                    .iter()
+                    .position(|track| track.id() == id && id.is_source() && !track.is_instrument())
+                    .ok_or(EditError::InvalidTarget(id))?;
+                if draft.channels[index].play_overlaps != enabled {
+                    Arc::make_mut(&mut draft.channels)[index].play_overlaps = enabled;
+                    draft.check_layers()?;
+                }
+                TimingAction::PlayOverlaps
+            }
             TimingChange::Markers(markers) => {
                 markers.validate(draft.tempo())?;
                 draft.markers = markers;
@@ -142,6 +156,14 @@ impl TimingEdit {
 }
 
 impl Session {
+    pub(super) fn check_layers(&self) -> Result<(), EditError> {
+        super::check_layers(
+            &self.channels,
+            self.clips.iter().map(Arc::as_ref),
+            &self.crossfades,
+        )
+    }
+
     fn retime(&mut self, map: &TempoMap) -> Result<(), EditError> {
         self.markers.validate(map)?;
         if self.tempo() != map {
@@ -180,6 +202,7 @@ impl Session {
         });
         self.push_edit(match edit.action {
             TimingAction::Markers => Edit::Markers(delta),
+            TimingAction::PlayOverlaps => Edit::AudioTiming(delta),
             TimingAction::Import
                 if delta.added.is_empty() && delta.before.tempo() == delta.after.tempo() =>
             {

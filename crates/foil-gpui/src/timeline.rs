@@ -44,8 +44,8 @@ use crate::{
     },
     messages::{
         self, Locale, analysis as analysis_copy, clip_edit as edit_copy, editor as piano_copy,
-        import as import_copy, mixer as mixer_copy, print as print_copy, recording as rec,
-        timeline as m, transport::elapsed_time,
+        import as import_copy, mixer as mixer_copy, overlaps as overlap_copy, print as print_copy,
+        recording as rec, timeline as m, transport::elapsed_time,
     },
     recording::RecordingSetup,
     theme::{CAPTION_SIZE, MONO, Palette, RULER_TEXT_SIZE, palette, unit},
@@ -510,7 +510,10 @@ struct TrackView {
     name_focus: FocusHandle,
     actions_focus: FocusHandle,
     overview_detail: Vec<(f64, f64)>,
+    /// Sorted by start. Priority between overlapping clips is applied when drawing.
     clips: Vec<ClipId>,
+    /// The latest end among `clips[..=i]`, so overlaps are found by bisection. Empty in the demo.
+    ends: Vec<Time>,
     _focus: Subscription,
 }
 
@@ -710,6 +713,7 @@ impl Timeline {
                         _automation_blur: blur,
                         overview_detail: Vec::new(),
                         clips: Vec::new(),
+                        ends: Vec::new(),
                         _focus: focus,
                     }
                 })
@@ -746,6 +750,14 @@ impl Timeline {
                 track
                     .clips
                     .sort_unstable_by_key(|id| (clips[id].clip.time_range().unwrap().start, *id));
+            }
+            track.ends.clear();
+            if !session.is_demo() {
+                let mut latest = Time::ZERO;
+                track.ends.extend(track.clips.iter().map(|id| {
+                    latest = latest.max(clips[id].clip.time_range().unwrap().end);
+                    latest
+                }));
             }
             track.overview_detail =
                 overview_detail(track.clips.iter().map(|id| clips[id].clip.as_ref()), tempo);
@@ -793,13 +805,17 @@ impl Timeline {
         track: ChannelId,
         time: Range<Time>,
     ) -> impl Iterator<Item = ClipId> + '_ {
-        let clips = self.tracks.get(&track).map_or(&[][..], |t| &t.clips);
-        let first =
-            clips.partition_point(|id| self.clips[id].clip.time_range().unwrap().end <= time.start);
+        let (clips, ends) = self
+            .tracks
+            .get(&track)
+            .map_or((&[][..], &[][..]), |t| (&t.clips[..], &t.ends[..]));
+        let first = ends.partition_point(|&end| end <= time.start);
+        let start = time.start;
         clips[first..]
             .iter()
             .copied()
             .take_while(move |id| self.clips[id].clip.time_range().unwrap().start < time.end)
+            .filter(move |id| self.clips[id].clip.time_range().unwrap().end > start)
     }
 
     pub(crate) fn range_contains_clips(&self, tracks: &[ChannelId], time: &Range<Time>) -> bool {
@@ -1717,6 +1733,10 @@ impl FoilApp {
         if !channel.is_audio_track() {
             return Some(import_copy::AUDIO_TRACK_REQUIRED);
         }
+        // Layering keeps what is under the drop.
+        if self.audio_layers() {
+            return None;
+        }
         let track = self.time.tracks.get(&channel.id())?;
         let start = self.session.tempo().time_at(target.beat()).ok()?;
         let length = paths.iter().try_fold(Time::ZERO, |length, path| {
@@ -1725,12 +1745,7 @@ impl FoilApp {
                 .ok()
         });
         let end = length.and_then(|duration| start.checked_add(duration).ok());
-        let ix = track.clips.partition_point(|id| {
-            self.time.clips[id]
-                .clip
-                .time_range()
-                .is_some_and(|range| range.end <= start)
-        });
+        let ix = track.ends.partition_point(|&end| end <= start);
         let range = self
             .time
             .clips
@@ -1811,18 +1826,69 @@ impl FoilApp {
     ) -> impl Iterator<Item = &'a Arc<Clip>> + use<'a> {
         let tempo = self.session.tempo();
         let (from, to) = (axis.first(), axis.last());
-        // Project clips in a lane do not overlap; end coordinates are sorted too.
-        let first = if self.session.is_demo() {
-            0
-        } else {
-            track
-                .clips
-                .partition_point(|id| self.time.clips[id].clip.beat_range(tempo).end <= from)
-        };
+        let first = track
+            .ends
+            .partition_point(|&end| tempo.beat_at(end) <= from);
         track.clips[first..]
             .iter()
             .map(|id| &self.time.clips[id].clip)
             .take_while(move |clip| clip.beat_range(tempo).start < to)
+            .filter(move |clip| clip.beat_range(tempo).end > from)
+    }
+
+    /// Hatching where one clip covers another, unless the track plays both.
+    fn covered_marks(
+        &self,
+        id: ChannelId,
+        track: &TrackView,
+        axis: &TimeAxis,
+        p: Palette,
+        cx: &App,
+    ) -> Vec<AnyElement> {
+        let mut covered: Vec<Range<Time>> = Vec::new();
+        if self.session.is_demo() || self.session.channel(id).is_none_or(Channel::play_overlaps) {
+            return Vec::new();
+        }
+        let mut latest = Time::ZERO;
+        for time in self
+            .visible_clips(track, axis)
+            .filter_map(|clip| clip.time_range())
+        {
+            let end = time.end.min(latest);
+            if time.start < end {
+                match covered.last_mut() {
+                    Some(last) if time.start <= last.end => last.end = last.end.max(end),
+                    _ => covered.push(time.start..end),
+                }
+            }
+            latest = latest.max(time.end);
+        }
+        let tempo = self.session.tempo();
+        covered
+            .into_iter()
+            .filter_map(|time| {
+                let beats = tempo.beat_at(time.start)..tempo.beat_at(time.end);
+                if !axis.intersects(beats.start, beats.end) {
+                    return None;
+                }
+                let (left, width) =
+                    axis.interval(beats.start.max(axis.first()), beats.end.min(axis.last()));
+                Some(
+                    div()
+                        .id(timeline_id("covered", (id, time.start.ticks())))
+                        .test_support()
+                        .role(Role::Note)
+                        .aria_label(overlap_copy::COVERED_CLIP.text(cx))
+                        .absolute()
+                        .left(left)
+                        .w(width)
+                        .bottom_1()
+                        .h_2()
+                        .bg(pattern_slash(p.secondary, 1., 3.))
+                        .into_any_element(),
+                )
+            })
+            .collect()
     }
 
     pub(crate) fn refresh_waveforms(&mut self, window: &Window) {
@@ -1913,14 +1979,18 @@ impl FoilApp {
             .clips
             .iter()
             .map(|id| (*id, self.time.clips[id].clip.beat_range(tempo)));
+        // Layered clips can share a start; the ID keeps each of them reachable.
+        let order = |(a, x): &(ClipId, Range<f64>), (b, y): &(ClipId, Range<f64>)| {
+            x.start.total_cmp(&y.start).then_with(|| a.cmp(b))
+        };
         let next = if later {
             candidates
-                .filter(|(_, beats)| beats.start > start)
-                .min_by(|(_, a), (_, b)| a.start.total_cmp(&b.start))
+                .filter(|(other, beats)| (beats.start, *other) > (start, id))
+                .min_by(order)
         } else {
             candidates
-                .filter(|(_, beats)| beats.start < start)
-                .max_by(|(_, a), (_, b)| a.start.total_cmp(&b.start))
+                .filter(|(other, beats)| (beats.start, *other) < (start, id))
+                .max_by(order)
         };
         if let Some((id, beats)) = next
             && let Some(focus) = self.time.clips.get(&id).map(|clip| clip.focus.clone())
@@ -3708,6 +3778,8 @@ impl FoilApp {
         let safe = self.session.solo_safe(id);
         let instrument = !self.session.is_demo() && channel.is_instrument();
         let prints = !self.session.is_demo() && id.is_source();
+        let overlaps = (!self.session.is_demo() && channel.is_audio_track())
+            .then(|| (channel.play_overlaps(), self.recording_busy()));
         let focus = focus.clone();
         button(timeline_id("header-actions", id), "…")
             .track_focus(&focus)
@@ -3755,6 +3827,21 @@ impl FoilApp {
                         menu = menu.separator();
                     }
                     menu = Self::print_menu(menu, id, &app, &focus, cx);
+                }
+                if let Some((checked, busy)) = overlaps {
+                    let app = app.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(overlap_copy::PLAY_OVERLAPS.text(cx))
+                            .checked(checked)
+                            .disabled(busy)
+                            .on_click(move |_, w, cx| {
+                                let app = app.clone();
+                                w.defer(cx, move |w, cx| {
+                                    app.update(cx, |app, cx| app.toggle_play_overlaps(id, w, cx))
+                                        .ok();
+                                });
+                            }),
+                    );
                 }
                 if instrument && let Some(view) = app.upgrade() {
                     menu = menu.separator();
@@ -4074,6 +4161,9 @@ impl FoilApp {
     ) -> AnyElement {
         let p = palette(cx);
         let instrument = self.session.channel(id).is_some_and(Channel::is_instrument);
+        // Later children are drawn on top, so the highest layer goes last.
+        let mut shown: Vec<_> = self.visible_clips(track, axis).collect();
+        shown.sort_by_key(|clip| clip.layer());
         // A group's lane holds no clips: it selects the group and places the cursor.
         let group = id.is_group();
         let lane = div()
@@ -4115,7 +4205,7 @@ impl FoilApp {
                     }
                 }))
             })
-            .children(self.visible_clips(track, axis).filter_map(|clip| {
+            .children(shown.into_iter().filter_map(|clip| {
                 let clip = self.piano_projection(clip);
                 let beats = clip.beat_range(self.session.tempo());
                 if !axis.intersects(beats.start, beats.end) {
@@ -4124,6 +4214,7 @@ impl FoilApp {
                 let value = self.value(clip.param())?;
                 self.timeline_clip(clip, beats, axis, value, device_per_unit, cx)
             }))
+            .children(self.covered_marks(id, track, axis, p, cx))
             .when_some(mark, |d, mark| d.children(review_range(mark, axis, p, cx)))
             .children(self.track_comparison_changes(id).filter_map(|change| {
                 let side = change

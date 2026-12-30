@@ -16,6 +16,7 @@ pub(crate) mod mastering;
 pub(crate) mod midi_file;
 pub(crate) mod mixer;
 pub(crate) mod output;
+pub(crate) mod overlaps;
 mod pack;
 pub(crate) mod preferences;
 pub(crate) mod print;
@@ -401,6 +402,7 @@ pub(crate) fn translatable() -> impl Iterator<Item = Message> {
         midi_file::CATALOG,
         mixer::CATALOG,
         output::CATALOG,
+        overlaps::CATALOG,
         preferences::CATALOG,
         print::CATALOG,
         project::CATALOG,

@@ -2414,6 +2414,7 @@ fn a_project_cannot_name_impossible_merges() {
 mod built_in;
 mod clap;
 mod groups;
+mod layers;
 mod plugin_automation;
 mod print;
 mod timing;

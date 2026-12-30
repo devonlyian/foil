@@ -5,8 +5,8 @@ use std::{
 };
 
 use super::{
-    ChannelId, Clip, ClipId, ClipSpan, EditError, Material, MediaId, MediaSource, Param, Session,
-    Take, TakeId, TakeKind,
+    Channel, ChannelId, Clip, ClipId, ClipSpan, EditError, Material, MediaId, MediaSource, Param,
+    Session, Take, TakeId, TakeKind, check_layers,
     import::{Names, next_id},
     midi::{self, MidiPhrase},
 };
@@ -76,6 +76,7 @@ pub struct ClipEdit {
     origin: u64,
     base_revision: u64,
     operation: Operation,
+    layers: bool,
 }
 
 impl ClipEdit {
@@ -84,7 +85,15 @@ impl ClipEdit {
             origin: session.origin(),
             base_revision: session.revision(),
             operation,
+            layers: false,
         }
+    }
+
+    /// Stacks placed audio above what is already there instead of replacing it.
+    /// Instrument parts never overlap, so this leaves them unchanged.
+    pub fn with_layers(mut self, enabled: bool) -> Self {
+        self.layers = enabled;
+        self
     }
 
     pub const fn origin(&self) -> u64 {
@@ -205,6 +214,7 @@ enum SoundKind<P> {
         gain: f32,
         source_start: Time,
         fades: [u64; 2],
+        layer: u64,
     },
     Midi {
         phrase: P,
@@ -228,12 +238,14 @@ impl<P> SoundKind<P> {
                 gain,
                 source_start,
                 fades,
+                layer,
             } => SoundKind::Wav {
                 media,
                 take,
                 gain,
                 source_start,
                 fades,
+                layer,
             },
             Self::Midi {
                 phrase,
@@ -262,12 +274,14 @@ impl Sound<Arc<str>, Arc<MidiPhrase>> {
                 gain,
                 source_start,
                 fades,
+                layer,
             } => SoundKind::Wav {
                 media: *media,
                 take: *take,
                 gain: *gain,
                 source_start: *source_start,
                 fades: *fades,
+                layer: *layer,
             },
             SoundKind::Midi {
                 phrase,
@@ -429,6 +443,7 @@ impl Piece<'_> {
             gain,
             source_start,
             fades: [fade_in, fade_out],
+            ..
         } = self.sound.kind
         else {
             let tempo = sources.session.tempo();
@@ -476,6 +491,9 @@ struct Position {
 struct Entry {
     clip_index: usize,
     time: Span,
+    layer: u64,
+    /// The latest end among this and all earlier entries of the row.
+    reach: Time,
 }
 
 #[derive(Debug)]
@@ -539,6 +557,8 @@ impl Session {
                         start: time.start,
                         end: time.end,
                     },
+                    layer: clip.layer(),
+                    reach: time.end,
                 });
             }
         }
@@ -547,8 +567,11 @@ impl Session {
             // Storage index breaks ties in clip ID order.
             entries
                 .clips
-                .sort_unstable_by_key(|entry| (entry.time.start, entry.clip_index));
-            for (column, entry) in entries.clips.iter().enumerate() {
+                .sort_unstable_by_key(|entry| (entry.time.start, entry.layer, entry.clip_index));
+            let mut reach = Time::ZERO;
+            for (column, entry) in entries.clips.iter_mut().enumerate() {
+                reach = reach.max(entry.time.end);
+                entry.reach = reach;
                 ids.insert(
                     self.clips()[entry.clip_index].id(),
                     Position { row, column },
@@ -661,6 +684,7 @@ impl EditBasis {
                 gain: value,
                 source_start: *source_start,
                 fades: [*fade_in_ticks, *fade_out_ticks],
+                layer: entry.layer,
             },
             (Material::Midi(phrase), ClipSpan::Midi { length_pulses, .. }) => SoundKind::Midi {
                 phrase,
@@ -979,7 +1003,10 @@ impl<'a> Plan<'a> {
         layout: Option<Layout>,
         midi_time: Option<Span>,
         source: &[Hit],
-    ) {
+        layers: bool,
+    ) -> Result<(), EditError> {
+        // Layered audio keeps what it lands on; only its own intervals can cover clips.
+        let stacks = |row: usize| layers && !basis.rows[row].instrument;
         self.result_range = layout
             .filter(|layout| layout.rectangular)
             .map(|mut layout| {
@@ -992,23 +1019,67 @@ impl<'a> Plan<'a> {
                 layout
             });
         let rectangle = self.result_range.into_iter().flat_map(|layout| {
-            (layout.top..layout.top + layout.height).map(move |row| {
-                (
-                    row,
-                    if basis.rows[row].instrument {
-                        midi_time.expect("MIDI rectangle")
-                    } else {
-                        layout.time
-                    },
-                )
-            })
+            (layout.top..layout.top + layout.height)
+                .filter(|&row| !stacks(row))
+                .map(move |row| {
+                    (
+                        row,
+                        if basis.rows[row].instrument {
+                            midi_time.expect("MIDI rectangle")
+                        } else {
+                            layout.time
+                        },
+                    )
+                })
         });
         let pieces = self
             .outputs
             .iter()
-            .filter(|_| self.result_range.is_none())
+            .filter(|output| self.result_range.is_none() || stacks(output.piece.row))
             .map(|output| (output.piece.row, output.piece.time));
         self.replaced = basis.replacements(rectangle.chain(pieces), source, None);
+        if layers {
+            self.stack(basis)?;
+        }
+        Ok(())
+    }
+
+    /// Raises placed audio above the highest clip it lands on, keeping the order
+    /// within each row's group, and leaves those clips whole.
+    fn stack(&mut self, basis: &EditBasis) -> Result<(), EditError> {
+        let mut tops = HashMap::<usize, u64>::new();
+        self.replaced.retain(|&(position, _)| {
+            if basis.rows[position.row].instrument {
+                return true;
+            }
+            let layer = basis.entry(position).layer;
+            let top = tops.entry(position.row).or_insert(layer);
+            *top = (*top).max(layer);
+            false
+        });
+        for (row, top) in tops {
+            let floor = self
+                .outputs
+                .iter()
+                .filter(|output| output.piece.row == row)
+                .filter_map(|output| match output.piece.sound.kind {
+                    SoundKind::Wav { layer, .. } => Some(layer),
+                    SoundKind::Midi { .. } => None,
+                })
+                .min()
+                .unwrap_or_default();
+            for output in &mut self.outputs {
+                if output.piece.row == row
+                    && let SoundKind::Wav { layer, .. } = &mut output.piece.sound.kind
+                {
+                    *layer = top
+                        .checked_add(1)
+                        .and_then(|base| base.checked_add(*layer - floor))
+                        .ok_or(EditError::Exhausted)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn retain_survivors(
@@ -1045,7 +1116,7 @@ impl<'a> Plan<'a> {
             let split = from.map_or(masks.len(), |(_, hit)| {
                 masks.partition_point(|&(_, mask)| mask.start < hit.time.start)
             });
-            // Destination cuts are disjoint from the (at most one) source cut.
+            // Destination cuts are merged, and disjoint from the (at most one) source cut.
             let cuts = masks[..split]
                 .iter()
                 .map(|&(_, span)| span)
@@ -1095,8 +1166,10 @@ impl<'a> Plan<'a> {
         let mut previous: Option<Piece<'_>> = None;
         for output in &self.outputs {
             let piece = output.piece;
-            if previous
-                .is_some_and(|last| last.row == piece.row && last.time.end > piece.time.start)
+            // Audio clips may stack; instrument parts may not.
+            if basis.rows[piece.row].instrument
+                && previous
+                    .is_some_and(|last| last.row == piece.row && last.time.end > piece.time.start)
             {
                 return Err(EditError::Invalid);
             }
@@ -1106,10 +1179,11 @@ impl<'a> Plan<'a> {
             piece.validate(sources)?;
             previous = Some(piece);
         }
-        // Clips outside the delta stay put; none may intersect an output interval.
+        // Clips outside the delta stay put; no instrument part may intersect an output.
         let masks = self
             .outputs
             .iter()
+            .filter(|output| basis.rows[output.piece.row].instrument)
             .map(|output| (output.piece.row, output.piece.time));
         let mut originals = self.originals.iter().copied().peekable();
         let mut conflict = false;
@@ -1204,6 +1278,7 @@ impl<'a> Plan<'a> {
                     gain,
                     source_start,
                     fades: [fade_in_ticks, fade_out_ticks],
+                    layer,
                 } => {
                     let rate_hz = sources
                         .media(media)
@@ -1218,6 +1293,7 @@ impl<'a> Plan<'a> {
                             take,
                             fade_in_ticks,
                             fade_out_ticks,
+                            layer,
                         },
                         Material::Wav(media),
                         gain,
@@ -1285,6 +1361,24 @@ impl<'a> Plan<'a> {
             &after,
             &placements,
         )?;
+        // Without a track that sounds its overlaps, no edit can exceed the voice limits.
+        if session.channels().iter().any(Channel::play_overlaps) {
+            let crossfades = fades
+                .crossfades
+                .as_ref()
+                .map_or(session.crossfades(), |(_, next)| next);
+            let mut removed = before.iter().peekable();
+            let kept = session
+                .clips()
+                .iter()
+                .filter(|clip| removed.next_if(|(old, _)| old.id() == clip.id()).is_none())
+                .map(Arc::as_ref);
+            check_layers(
+                session.channels(),
+                kept.chain(after.iter().map(|(clip, _)| clip.as_ref())),
+                crossfades,
+            )?;
+        }
         Ok(ClipDelta {
             action: self.action,
             after_end: remaining_end(session, &before, new_end),
@@ -1346,6 +1440,7 @@ impl EditBasis {
         let mut preview = plan.preview(self);
         if matches!(plan.fade_intent, FadeIntent::Set { .. })
             || !session.crossfades().is_empty()
+            || session.channels().iter().any(Channel::play_overlaps)
             || plan.originals.iter().any(|&pos| {
                 session.clips()[self.entry(pos).clip_index]
                     .fades()
@@ -1372,37 +1467,41 @@ impl EditBasis {
         }
     }
 
-    // Masks are ordered and disjoint per row; the cursor never revisits a clip
-    // except when that clip spans more than one mask. Skip gaps by binary search.
+    /// Entries of a row that intersect `mask`, in column order. Binary search skips
+    /// the prefix that ends before it.
+    fn overlapping(&self, row: usize, mask: Span) -> impl Iterator<Item = (usize, Span)> + '_ {
+        let clips = &self.rows[row].clips;
+        let first = clips.partition_point(|clip| clip.reach <= mask.start);
+        clips[first..]
+            .iter()
+            .take_while(move |clip| clip.time.start < mask.end)
+            .enumerate()
+            .filter_map(move |(ix, clip)| Some((first + ix, clip.time.intersection(mask)?)))
+    }
+
+    /// Reports each clip's covered intervals once, merged and in position order.
     fn intersections(
         &self,
         masks: impl IntoIterator<Item = (usize, Span)>,
         mut hit: impl FnMut(Position, Span),
     ) {
-        let mut last_row = None;
-        let mut column = 0;
+        let mut found = Vec::new();
         for (row, mask) in masks {
-            let clips = &self.rows[row].clips;
-            if last_row != Some(row) {
-                last_row = Some(row);
-                column = 0;
+            found.extend(
+                self.overlapping(row, mask)
+                    .map(|(column, time)| (Position { row, column }, time)),
+            );
+        }
+        found.sort_unstable_by_key(|&(position, time)| (position, time.start));
+        found.dedup_by(|next, last| {
+            let merges = next.0 == last.0 && next.1.start <= last.1.end;
+            if merges {
+                last.1.end = last.1.end.max(next.1.end);
             }
-            if clips
-                .get(column)
-                .is_some_and(|clip| clip.time.end <= mask.start)
-            {
-                column += clips[column..].partition_point(|clip| clip.time.end <= mask.start);
-            }
-            while let Some(clip) = clips.get(column) {
-                let Some(time) = clip.time.intersection(mask) else {
-                    break;
-                };
-                hit(Position { row, column }, time);
-                if clip.time.end > mask.end {
-                    break;
-                }
-                column += 1;
-            }
+            merges
+        });
+        for (position, time) in found {
+            hit(position, time);
         }
     }
 
@@ -1420,15 +1519,7 @@ impl EditBasis {
             }
             while source.next_if(|hit| hit.position < position).is_some() {}
             let mut add = |start, end| {
-                if start >= end {
-                    return;
-                }
-                if let Some((last, span)) = replaced.last_mut()
-                    && *last == position
-                    && span.end == start
-                {
-                    span.end = end;
-                } else {
+                if start < end {
                     replaced.push((position, Span { start, end }));
                 }
             };
@@ -1448,6 +1539,7 @@ impl EditBasis {
         action: ClipAction,
         picking: Picking,
         to: Layout,
+        layers: bool,
     ) -> Result<Plan<'a>, EditError> {
         let mut plan = Plan::new(action);
         let Picking { layout, hits } = picking;
@@ -1512,7 +1604,7 @@ impl EditBasis {
             plan.add(piece, moving, true);
         }
         let source = if moving { &hits[..] } else { &[] };
-        plan.place(self, Some(to), midi_time, source);
+        plan.place(self, Some(to), midi_time, source, layers)?;
         plan.retain_survivors(self, session, source)?;
         Ok(plan)
     }
@@ -1542,14 +1634,14 @@ impl EditBasis {
                 let picking = self.pick(selection)?.nonempty()?;
                 let row = self.track(*track, picking.layout.height)?;
                 let to = picking.layout.at(row, *at)?;
-                self.transfer(session, ClipAction::Move, picking, to)?
+                self.transfer(session, ClipAction::Move, picking, to, edit.layers)?
             }
             Operation::Duplicate(selection) => {
                 let picking = self.pick(selection)?.nonempty()?;
                 let to = picking
                     .layout
                     .at(picking.layout.top, picking.layout.time.end)?;
-                self.transfer(session, ClipAction::Duplicate, picking, to)?
+                self.transfer(session, ClipAction::Duplicate, picking, to, edit.layers)?
             }
             Operation::Paste { content, at, track } => {
                 if !content.available_in(session) {
@@ -1598,7 +1690,7 @@ impl EditBasis {
                         true,
                     );
                 }
-                plan.place(self, Some(layout), midi_time, &[]);
+                plan.place(self, Some(layout), midi_time, &[], edit.layers)?;
                 plan.retain_survivors(self, session, &[])?;
                 plan
             }
@@ -1694,7 +1786,7 @@ impl EditBasis {
                 };
                 if time != old {
                     plan.input_ids.push(*clip);
-                    plan.add(piece.slice(time, &self.tempo)?, true, true);
+                    let mut trimmed = piece.slice(time, &self.tempo)?;
                     let extension = match edge {
                         Edge::Start if time.start < old.start => Some(Span {
                             start: time.start,
@@ -1711,6 +1803,28 @@ impl EditBasis {
                         &[],
                         Some(position),
                     );
+                    if edit.layers
+                        && let SoundKind::Wav { layer, .. } = &mut trimmed.sound.kind
+                    {
+                        // Raise the clip only if something it newly reaches would hide it.
+                        let index = self.entry(position).clip_index;
+                        let own = (*layer, time.start, index);
+                        let above = plan.replaced.iter().any(|&(other, _)| {
+                            let entry = self.entry(other);
+                            (entry.layer, entry.time.start, entry.clip_index) > own
+                        });
+                        if above {
+                            let top = plan
+                                .replaced
+                                .iter()
+                                .map(|&(other, _)| self.entry(other).layer)
+                                .max()
+                                .unwrap_or_default();
+                            *layer = top.checked_add(1).ok_or(EditError::Exhausted)?;
+                        }
+                        plan.replaced.clear();
+                    }
+                    plan.add(trimmed, true, true);
                     plan.retain_survivors(self, session, &[])?;
                     let index = plan.originals.partition_point(|&old| old < position);
                     plan.originals.insert(index, position);
@@ -1855,6 +1969,7 @@ impl Session {
                         take: Some(take.id()),
                         gain: take.gain_db(),
                         fades: [0; 2],
+                        layer: 0,
                         source_start: take
                             .source_start_at(time.start)
                             .ok_or(EditError::ClipBounds)?,
@@ -1867,14 +1982,13 @@ impl Session {
             if action == ClipAction::Comp {
                 // Keep already matching pieces (and their IDs) even when the swipe also
                 // covers gaps or different takes.
-                let clips = &basis.rows[row].clips;
-                for entry in &clips[clips.partition_point(|clip| clip.time.end <= time.start)..] {
-                    let Some(overlap) = time.intersection(entry.time) else {
-                        break;
-                    };
+                for (column, overlap) in basis.overlapping(row, time) {
+                    let entry = basis.entry(Position { row, column });
                     let clip = &self.clips[entry.clip_index];
                     if self.value(clip.param()) != Some(take.gain_db())
                         || take.active_range(clip).as_ref() != Some(&entry.time.range())
+                        // A stacked clip is replaced, so only the take remains here.
+                        || basis.overlapping(row, overlap).nth(1).is_some()
                     {
                         continue;
                     }
@@ -1916,7 +2030,7 @@ impl Session {
         }
         plan.outputs
             .sort_unstable_by_key(|out| (out.piece.row, out.piece.time.start));
-        plan.place(&basis, None, None, &[]);
+        plan.place(&basis, None, None, &[], false)?;
         let mut originals = Vec::new();
         for &(position, time) in &plan.replaced {
             let clip = &self.clips[basis.entry(position).clip_index];

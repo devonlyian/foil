@@ -249,6 +249,46 @@ fn tempo_map_restore_refuses_a_tempo_that_puts_a_marker_out_of_range() {
     assert!(session.markers().items().is_empty());
 }
 
+#[test]
+fn tempo_map_restores_overlap_switch_and_clip_layer_separately() {
+    let mut session = Session::empty();
+    let wav = |name| source(name, 48_000, 48_000 * 4);
+    add(&mut session, vec![wav("under.wav")], at(0), NEW_TRACK);
+    let track = session.channels()[0].id();
+    let onto = Placement::Sequence {
+        target: Some(track),
+    };
+    add(&mut session, vec![wav("over.wav")], at(10), onto);
+    let over = session.clips()[1].id();
+    let from = checkpoint(&mut session);
+    timing(&mut session, TimingChange::PlayOverlaps(track, true));
+    let operation = Operation::Move {
+        selection: Selection::Clips(vec![over]),
+        at: at(1),
+        track,
+    };
+    run(&mut session, |session| {
+        Command::EditClips(ClipEdit::new(session, operation).with_layers(true))
+    });
+    let switch = Key::Channel(track, ChannelProperty::PlayOverlaps);
+    let layer = Key::Clip(over, ClipProperty::Layer);
+
+    let op = restore(&session, from, &[layer]);
+    apply(&mut session, op);
+    let clip = session.clip(over).unwrap();
+    assert_eq!(clip.layer(), 0);
+    assert_eq!(clip.time_range().unwrap().start, at(1));
+    assert!(session.channels()[0].play_overlaps());
+
+    let op = restore(&session, from, &[switch]);
+    apply(&mut session, op);
+    assert!(!session.channels()[0].play_overlaps());
+    assert_eq!(
+        session.clip(over).unwrap().time_range().unwrap().start,
+        at(1)
+    );
+}
+
 pub(in crate::session::versions) fn keys(
     before: &SongSnapshot,
     after: &SongSnapshot,

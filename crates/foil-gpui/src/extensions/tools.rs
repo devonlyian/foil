@@ -36,8 +36,8 @@ impl FoilApp {
         self.extensions.retry = Some(key);
     }
     pub(crate) fn end_extension_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.extensions.saving.take().is_some() || self.extensions.has_work() {
-            self.invalidate_extension_calls(&Scope::All, window, cx);
+        let saving = self.extensions.saving.take().is_some();
+        if saving || self.extensions.has_work() {
             let reason = if self
                 .audio
                 .as_ref()
@@ -47,7 +47,10 @@ impl FoilApp {
             } else {
                 m::STALE
             };
-            self.extension_status(reason.into(), cx);
+            self.cancel_extension_calls(&Scope::All, reason, window, cx);
+            if saving {
+                self.extension_status(reason.into(), cx);
+            }
         }
     }
     pub(crate) fn extension_panel(&self, cx: &mut Context<Self>) -> AnyElement {

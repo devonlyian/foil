@@ -465,7 +465,7 @@ impl FoilApp {
                 actions.push(("toggle", m::DISABLE, stuck, |app, id, window, cx| {
                     app.disable_tool(id, window, cx)
                 }));
-            } else if !untrusted {
+            } else if !untrusted && !lifecycle.lost(id) && !pending {
                 actions.push(("toggle", m::ENABLE, blocked, |app, id, window, cx| {
                     app.enable_tool(id, window, cx)
                 }));
@@ -486,7 +486,7 @@ impl FoilApp {
                     FoilApp::review_extension_update,
                 ));
             }
-            if folder.is_some() || failure.is_some() {
+            if (folder.is_some() && enabled) || (folder.is_none() && failure.is_some()) {
                 let label = if failure.is_some() {
                     m::RETRY
                 } else {

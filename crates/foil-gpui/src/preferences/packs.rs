@@ -259,7 +259,12 @@ impl ExtensionsPage {
     }
 
     /// Returns whether there was a pending installation or the rules to leave.
-    pub(super) fn cancel(&mut self, window: &mut Window, cx: &mut App) -> bool {
+    pub(super) fn cancel(
+        &mut self,
+        extensions: &mut crate::extensions::ExtensionState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         if self.writing {
             return false;
         }
@@ -267,8 +272,11 @@ impl ExtensionsPage {
             self.rules_focus.focus(window, cx);
             return true;
         }
-        if self.candidate.take().is_none() {
+        let Some(pending) = self.candidate.take() else {
             return false;
+        };
+        if let Candidate::Tool(tool) = &pending.candidate {
+            extensions.reject_folder_update(tool);
         }
         self.problem = None;
         self.install_focus.focus(window, cx);
@@ -692,10 +700,7 @@ impl FoilApp {
                             .track_focus(&page.cancel_focus)
                             .disabled(busy)
                             .on_click(cx.listener(|app, _, window, cx| {
-                                if let Some(page) = app.extensions_page() {
-                                    page.cancel(window, cx);
-                                    cx.notify();
-                                }
+                                app.dismiss_preferences(window, cx);
                             })),
                     )
                     .child(

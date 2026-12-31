@@ -28,6 +28,10 @@ pub(crate) const WAIT_DOCUMENT: Message = Message::new(
     "Wait for the project change to finish.",
     "프로젝트 변경이 끝날 때까지 기다리세요.",
 );
+pub(crate) const TARGET_EXCLUDED: Message = Message::new(
+    "A target track is muted or excluded by solo. Restore its audio path.",
+    "대상 트랙이 음소거되었거나 솔로에서 제외되었습니다. 오디오 경로를 복원하세요.",
+);
 pub(crate) const HEAR_B: Message = Message::new(
     "Listen to B before applying.",
     "적용하기 전에 B를 들어 보세요.",

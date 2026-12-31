@@ -328,14 +328,14 @@ impl FoilApp {
                 return Err(m::NOT_NOW.into());
             }
         }
-        // Once a proposal is under review its target stays, wherever the selection goes.
-        let check_selection = !request.notes().is_empty()
-            && matches!(
-                phase,
-                CallPhase::Start | CallPhase::Read | CallPhase::Propose
-            );
+        // Once a proposal is under review its target stays, wherever the selection goes. Until
+        // then, including when the finished run is offered for review, it must still match.
+        let check_selection = !request.notes().is_empty() && phase != CallPhase::Apply;
         if !self.extension_selection_current(call, check_selection) {
             return Err(m::SELECTION_CHANGED.into());
+        }
+        if !self.extension_overlap_current(call) {
+            return Err(m::OVERLAP_CHANGED.into());
         }
         Ok(())
     }

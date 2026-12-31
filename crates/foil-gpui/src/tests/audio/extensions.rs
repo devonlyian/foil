@@ -3,6 +3,8 @@
 //! The tool is a real package published to a temporary store. Only the child process is
 //! replaced: the test plays its events into the same path the supervisor's run feeds.
 
+mod guards;
+
 use std::io::Cursor;
 
 use async_channel::{Receiver, Sender};
@@ -660,6 +662,78 @@ async fn extension_window_closed_with_completed_event_queued(cx: &mut TestAppCon
     assert_eq!(app.notes(cx), original);
     assert_eq!(app.approvals(cx), 0);
     cx.update(|cx| assert!(app.view.read(cx).extensions.review.is_none()));
+}
+
+#[gpui_kit::test]
+async fn extension_failed_command_does_not_offer_retry_in_a_new_song(cx: &mut TestAppContext) {
+    let app = ToolApp::open(cx).await;
+    let child = app.host(cx);
+    app.invoke(cx);
+    app.click(cx, "extension-allow-once");
+    child.send(cx, Err(HostError::Timeout));
+    assert!(app.shows(cx, "extension-retry"));
+    act(cx, app.handle, |w, cx| {
+        app.view.update(cx, |owner, cx| {
+            owner.replace_session(foil_project::session::Session::empty(), None, w, cx);
+            owner.side(Some(crate::layout::Side::Tools), w, cx);
+        });
+    });
+    assert!(!app.shows(cx, "extension-retry"));
+    assert!(!app.shows(cx, "extension-status"));
+}
+
+#[gpui_kit::test]
+async fn extension_changed_archive_requires_separate_allow_and_cancels_cleanly(
+    cx: &mut TestAppContext,
+) {
+    let app = ToolApp::open(cx).await;
+    let old = cx.update(|cx| app.view.read(cx).extensions.records[TOOL].revision);
+    let mut bytes = package_as(TOOL);
+    // A different valid ZIP comment changes the digest, not the ID or package version.
+    let end = bytes.len();
+    assert_eq!(&bytes[end - 2..], &[0, 0]);
+    bytes[end - 2] = 1;
+    bytes.push(b'x');
+    let path = app.dir.path().join("replacement.foil-ext");
+    std::fs::write(&path, &bytes).unwrap();
+    let mut policy = Policy::default();
+    policy.set(
+        &Scope::Command(command_key()),
+        Capability::ReadNotes,
+        Some(Rule::Allow),
+    );
+    std::fs::write(
+        app.dir.path().join("config").join(POLICY_FILE),
+        policy.to_bytes().unwrap(),
+    )
+    .unwrap();
+    act(cx, app.handle, |w, cx| {
+        app.view
+            .update(cx, |owner, cx| owner.start_test_policy_watch(w, cx));
+    });
+    cx.run_until_parked();
+    choose_view(cx, app.handle, "Settings…").await;
+    app.click(cx, "settings-extensions");
+    app.click(cx, "extensions-install");
+    cx.simulate_path_prompt_response(|_| Some(vec![path]));
+    cx.run_until_parked();
+    assert!(act(cx, app.handle, |w, _| w
+        .find("extensions-confirm")
+        .disabled()
+        == Some(true)));
+    app.click(cx, "extensions-allow-existing");
+    assert!(act(cx, app.handle, |w, _| w
+        .find("extensions-confirm")
+        .disabled()
+        != Some(true)));
+    app.click(cx, "extensions-cancel");
+    cx.update(|cx| {
+        let state = &app.view.read(cx).extensions;
+        let record = state.records[TOOL].record.as_ref().unwrap();
+        assert_ne!(record.digest(), foil_extensions::Revision::of(&bytes));
+        assert_eq!(state.records[TOOL].revision, old);
+        assert!(state.catalog.get(record.id()).unwrap().enabled());
+    });
 }
 
 #[gpui_kit::test]

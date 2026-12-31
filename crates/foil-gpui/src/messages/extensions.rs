@@ -127,8 +127,12 @@ pub(crate) const DIFFERENT_ID: Message = Message::new(
     "다른 확장 파일입니다. 같은 ID의 파일을 선택하세요.",
 );
 pub(crate) const TOOL_CONTENT: Message = Message::new(
-    "An extension may contain only foil-extension.json, main.js, l10n/en.json and l10n/ko.json.",
-    "확장에는 foil-extension.json, main.js, l10n/en.json, l10n/ko.json만 담을 수 있습니다.",
+    "A tool extension may contain only foil-extension.json, main.js, l10n/en.json and l10n/ko.json.",
+    "도구 확장에는 foil-extension.json, main.js, l10n/en.json, l10n/ko.json만 담을 수 있습니다.",
+);
+const CHANGE_IN_PROGRESS: Message = Message::new(
+    "Another extension change is still in progress. Try again in a moment.",
+    "다른 확장 변경이 아직 진행 중입니다. 잠시 후 다시 시도하세요.",
 );
 pub(crate) const INVALID_TOOL: Message =
     Message::new("Couldn’t read the extension.", "확장을 읽을 수 없습니다.");
@@ -235,6 +239,9 @@ pub(crate) fn problem(locale: Locale, problem: &PackProblem) -> String {
             "Couldn’t read the extensions folder.\n{error}",
             "확장 폴더를 읽을 수 없습니다.\n{error}"
         ),
+        PackProblem::Write(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            CHANGE_IN_PROGRESS.in_locale(locale).to_string()
+        }
         PackProblem::Write(error) => sentence!(
             locale,
             "Couldn’t change the installed extensions. Check that the folder is writable and try again.\n{error}",
@@ -250,5 +257,21 @@ pub(crate) fn problem(locale: Locale, problem: &PackProblem) -> String {
             "Couldn’t open the file picker.\n{error}",
             "파일 선택기를 열 수 없습니다.\n{error}"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_install_during_another_change_asks_to_retry() {
+        let contended = PackProblem::Write(std::fs::TryLockError::WouldBlock.into());
+        assert_eq!(
+            problem(Locale::En, &contended),
+            CHANGE_IN_PROGRESS.in_locale(Locale::En)
+        );
+        let denied = PackProblem::Write(std::io::ErrorKind::PermissionDenied.into());
+        assert!(problem(Locale::En, &denied).contains("writable"));
     }
 }

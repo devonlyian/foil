@@ -3,9 +3,11 @@
 //! A restriction takes effect before it is saved and stays if saving fails. A permission takes
 //! effect only once the file holds it.
 
+use std::{cell::RefCell, rc::Rc};
+
 use foil_extensions::{
     Revision,
-    policy::{Capability, Policy, PolicyError, Rule, Scope},
+    policy::{Capability, Policy, PolicyError, Restriction, Rule, Scope},
     watch::{self, Update, Watch, WatchError},
 };
 use foil_registry::packs::tools::ToolPackage;
@@ -36,7 +38,9 @@ pub(crate) struct RulesState {
     seen: Option<u64>,
     writing: bool,
     /// Restrictions in effect that the file does not hold.
-    unsaved: Vec<RuleChange>,
+    unsaved: Vec<Restriction>,
+    /// Restrictions made during a write, which that write's task saves after it.
+    queued: Rc<RefCell<Vec<Restriction>>>,
     /// Saves waiting for the watch to read back what they wrote.
     confirming: Vec<(Revision, Confirm)>,
 }
@@ -138,8 +142,9 @@ impl FoilApp {
     }
 
     /// Saves `next` if the file is still at `expected`. With `restrictive`, what `next` forbids
-    /// beyond the rules in effect applies at once and stays even if saving fails. `done` receives
-    /// `true` once the file holds `next` and has been read back.
+    /// beyond the rules in effect applies at once and stays even if saving fails; during another
+    /// write it is saved after that one. `done` receives `true` once the file holds `next` and
+    /// has been read back. A window that can't run tools never writes.
     pub(crate) fn persist_extension_policy(
         &mut self,
         next: Policy,
@@ -149,62 +154,130 @@ impl FoilApp {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        if restrictive {
-            let changes = self.restrictions(&next);
+        let mut queued = false;
+        if restrictive && self.extensions.writable {
+            let changes = self.extensions.policy.restrictions(&next);
             if !changes.is_empty() {
-                self.extensions.rules.unsaved.extend(changes);
+                let rules = &mut self.extensions.rules;
+                if rules.writing {
+                    rules.queued.borrow_mut().extend_from_slice(&changes);
+                    queued = true;
+                }
+                rules.unsaved.extend(changes);
                 let policy = self.extensions.policy.clone();
                 self.adopt_policy(policy, false, window, cx);
             }
         }
-        let store =
-            self.extensions.policy_store.clone().filter(|_| {
-                !self.extensions.rules.writing && self.extensions.policy_error.is_none()
-            });
-        let Some(store) = store else {
-            self.extensions.notice = Some(m::NOT_SAVED.into());
+        if !self.extensions.writable
+            || self.extensions.policy_store.is_none()
+            || self.extensions.policy_error.is_some()
+            || self.extensions.rules.writing
+        {
+            if !queued {
+                self.extensions.notice = Some(m::NOT_SAVED.into());
+            }
             cx.notify();
             done(self, false, window, cx);
+            return;
+        }
+        self.write_policy(Some((next, expected)), Box::new(done), window, cx);
+    }
+
+    /// Saves `first`, if any, and then whatever is restricted until the queue is empty. The
+    /// writes go on if the window closes, so that a withdrawal still reaches the file.
+    fn write_policy(
+        &mut self,
+        first: Option<(Policy, Option<Revision>)>,
+        done: Confirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.extensions.policy_store.clone() else {
             return;
         };
         let rules = &mut self.extensions.rules;
         rules.writing = true;
-        // Restarted after the write, so its own events need no telling apart.
+        // Restarted after the writes, so their own events need no telling apart.
         rules.watching = None;
         rules.watch = None;
         rules.seen = None;
         let covered = rules.unsaved.len();
-        let write = cx.background_spawn(async move { (store.save(expected, &next), next) });
+        let queue = rules.queued.clone();
         cx.spawn_in(window, async move |view, cx| {
-            let (result, next) = write.await;
+            let mut stored = false;
+            if let Some((next, expected)) = first {
+                let store = store.clone();
+                let result = cx
+                    .background_spawn(async move {
+                        store.save(expected, &next).map(|revision| (next, revision))
+                    })
+                    .await;
+                stored = result.is_ok();
+                view.update_in(cx, |app, window, cx| {
+                    if result.is_ok() {
+                        app.extensions.rules.unsaved.drain(..covered);
+                    }
+                    app.policy_written(result, window, cx);
+                })
+                .ok(); // The window closed.
+            }
+            loop {
+                let batch = queue.take();
+                if batch.is_empty() {
+                    break;
+                }
+                let store = store.clone();
+                let (result, batch) = cx
+                    .background_spawn(async move { (store.restrict(&batch), batch) })
+                    .await;
+                view.update_in(cx, |app, window, cx| {
+                    if result.is_ok() {
+                        let unsaved = &mut app.extensions.rules.unsaved;
+                        unsaved.retain(|restriction| !batch.contains(restriction));
+                    }
+                    app.policy_written(result, window, cx);
+                })
+                .ok(); // The window closed.
+            }
             view.update_in(cx, |app, window, cx| {
                 app.extensions.rules.writing = false;
-                match result {
-                    Ok(revision) => {
-                        app.extensions.rules.unsaved.drain(..covered);
-                        app.extensions.policy_revision = Some(revision);
-                        app.adopt_policy(next, false, window, cx);
-                        app.extensions
-                            .rules
-                            .confirming
-                            .push((revision, Box::new(done)));
-                        app.start_policy_watch(window, cx);
-                    }
-                    Err(error) => {
-                        app.extensions.notice = Some(match error {
-                            PolicyError::Conflict => m::CONFLICT.into(),
-                            error => Notice::detail(m::NOT_SAVED, error),
-                        });
-                        app.start_policy_watch(window, cx);
-                        done(app, false, window, cx);
-                    }
+                if let Some(revision) = app.extensions.policy_revision.filter(|_| stored) {
+                    app.extensions.rules.confirming.push((revision, done));
+                    app.start_policy_watch(window, cx);
+                } else {
+                    app.start_policy_watch(window, cx);
+                    done(app, false, window, cx);
                 }
                 cx.notify();
             })
-            .ok(); // The window closed; the write finishes regardless.
+            .ok(); // The window closed.
         })
         .detach();
         cx.notify();
+    }
+
+    fn policy_written(
+        &mut self,
+        result: Result<(Policy, Revision), PolicyError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok((policy, revision)) => {
+                self.extensions.policy_revision = Some(revision);
+                // An earlier save still waiting to be read back is part of this one.
+                for (saved, _) in &mut self.extensions.rules.confirming {
+                    *saved = revision;
+                }
+                self.adopt_policy(policy, false, window, cx);
+            }
+            Err(error) => {
+                self.extensions.notice = Some(match error {
+                    PolicyError::Conflict => m::CONFLICT.into(),
+                    error => Notice::detail(m::NOT_SAVED, error),
+                });
+            }
+        }
     }
 
     /// Stops what `scope` permits now, then saves it as asking again, or as `denied`.
@@ -216,30 +289,29 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         self.invalidate_extension(&scope, window, cx);
-        let mut next = self.extensions.policy.clone();
-        for capability in CAPABILITIES {
-            if next.rule(&scope, capability) != Some(Rule::Deny) {
-                let rule = if denied.contains(&capability) {
-                    Rule::Deny
-                } else {
-                    Rule::Ask
-                };
-                next.set(&scope, capability, Some(rule));
-            }
-            // A narrower allow would keep permitting what was just withdrawn.
-            for narrower in self.rule_scopes() {
-                let below = match (&scope, &narrower) {
-                    (Scope::All, narrower) => *narrower != Scope::All,
-                    (Scope::Extension(id), Scope::Command(key)) => key.tool_id() == id.as_str(),
-                    _ => false,
-                };
-                if below && next.rule(&narrower, capability) == Some(Rule::Allow) {
-                    next.set(&narrower, capability, Some(Rule::Ask));
-                }
-            }
+        if !self.extensions.writable {
+            return;
         }
-        let expected = self.extensions.policy_revision;
-        self.persist_extension_policy(next, expected, true, window, cx, |_, _, _, _| {});
+        let restriction = Restriction::Revoke {
+            scope,
+            denied: denied.iter().copied().collect(),
+        };
+        let rules = &mut self.extensions.rules;
+        rules.unsaved.push(restriction.clone());
+        rules.queued.borrow_mut().push(restriction);
+        let writing = rules.writing;
+        let policy = self.extensions.policy.clone();
+        self.adopt_policy(policy, false, window, cx);
+        if writing {
+            return;
+        }
+        if self.extensions.policy_store.is_none() || self.extensions.policy_error.is_some() {
+            self.extensions.rules.queued.borrow_mut().clear();
+            self.extensions.notice = Some(m::NOT_SAVED.into());
+            cx.notify();
+            return;
+        }
+        self.write_policy(None, Box::new(|_, _, _, _| {}), window, cx);
     }
 
     /// The added tools whose rules can be edited.
@@ -251,36 +323,6 @@ impl FoilApp {
             .map(|snapshot| &*snapshot.package)
     }
 
-    /// Every level at which the rules of an added tool can be written, broadest first.
-    fn rule_scopes(&self) -> impl Iterator<Item = Scope> {
-        std::iter::once(Scope::All).chain(self.rule_packages().flat_map(|package| {
-            std::iter::once(Scope::Extension(package.id().clone())).chain(
-                package
-                    .commands()
-                    .iter()
-                    .map(|command| Scope::Command(command.key().clone())),
-            )
-        }))
-    }
-
-    /// The rules of `next` that forbid more than the rules in effect.
-    fn restrictions(&self, next: &Policy) -> Vec<RuleChange> {
-        let mut changes = Vec::new();
-        for scope in self.rule_scopes() {
-            for capability in CAPABILITIES {
-                let old = self.extensions.policy.rule(&scope, capability);
-                let new = next.rule(&scope, capability);
-                let stricter = old != new
-                    && old != Some(Rule::Deny)
-                    && (matches!(new, Some(Rule::Ask | Rule::Deny)) || old == Some(Rule::Allow));
-                if stricter {
-                    changes.push((scope.clone(), capability, new));
-                }
-            }
-        }
-        changes
-    }
-
     /// Puts `next`, narrowed by the unsaved restrictions, into effect and ends what it affects.
     fn adopt_policy(
         &mut self,
@@ -289,14 +331,8 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for (scope, capability, rule) in &self.extensions.rules.unsaved {
-            let loosens = match next.rule(scope, *capability) {
-                Some(Rule::Deny) => true,
-                current => rule.is_none() && current != Some(Rule::Allow),
-            };
-            if !loosens {
-                next.set(scope, *capability, *rule);
-            }
+        for restriction in &self.extensions.rules.unsaved {
+            next.restrict(restriction);
         }
         let old = std::mem::replace(&mut self.extensions.policy, next);
         if deleted {
@@ -377,5 +413,175 @@ impl FoilApp {
             ),
             None => Notice::detail(message, error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, time::Duration};
+
+    use foil_audio::{AudioEngine, ManualOutput};
+    use foil_extensions::policy::{POLICY_FILE, PolicyStore};
+    use foil_registry::packs::tools::CommandKey;
+    use gpui_kit::{AppContext as _, TestAppContext, test::TestAppContextExt};
+
+    use super::{AnyWindowHandle, Capability, Entity, FoilApp, Policy, Rc, Rule, Scope};
+    use crate::{SessionMode, extensions::ExtensionStartup, tests::open_mode};
+
+    fn rules_dir() -> (tempfile::TempDir, PolicyStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PolicyStore::new(dir.path().join("config").join(POLICY_FILE));
+        (dir, store)
+    }
+
+    async fn open(
+        cx: &mut TestAppContext,
+        dir: &tempfile::TempDir,
+    ) -> (AnyWindowHandle, Entity<FoilApp>, ManualOutput) {
+        cx.update(crate::initialize).unwrap();
+        let startup = ExtensionStartup::load(
+            Some(dir.path().join("config")),
+            Some(&dir.path().join("extensions")),
+            false,
+        );
+        cx.update(|cx| startup.install(cx));
+        let (engine, output) = AudioEngine::with_manual_output(48_000).unwrap();
+        let (handle, view) =
+            open_mode(cx, 1280., 800., SessionMode::ManualAudio(Box::new(engine))).await;
+        (handle, view, output)
+    }
+
+    /// The real watch: an outside rewrite closes the gate before the file has been read again.
+    #[gpui_kit::test]
+    async fn extension_rules_are_not_current_between_a_rewrite_and_its_reading(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, store) = rules_dir();
+        store.save(None, &Policy::default()).unwrap();
+        let (handle, view, _output) = open(cx, &dir).await;
+        // The watch reports from a thread of its own.
+        cx.executor().allow_parking();
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |app, cx| app.start_policy_watch(window, cx));
+        })
+        .unwrap();
+        let deadline = Duration::from_secs(10);
+        cx.wait_for(handle, deadline, |_, cx| {
+            view.read(cx).extensions.rules.current()
+        })
+        .await;
+
+        let mut denied = Policy::default();
+        denied.set(&Scope::All, Capability::ProposeEdits, Some(Rule::Deny));
+        std::fs::write(store.path(), denied.to_bytes().unwrap()).unwrap();
+        cx.update(|cx| {
+            let state = &view.read(cx).extensions;
+            // Deliver the invalidation synchronously, before a settled read can run.
+            state.rules.watch.as_ref().unwrap().request_scan();
+            assert!(!state.available());
+            assert_eq!(state.policy, Policy::default());
+        });
+        cx.wait_for(handle, deadline, |_, cx| {
+            let state = &view.read(cx).extensions;
+            state.available() && state.policy == denied
+        })
+        .await;
+    }
+
+    enum Meanwhile {
+        Nothing,
+        ExternalEdit,
+        WindowCloses,
+    }
+
+    /// Revokes everything while an "Always Allow" rule is still being written.
+    async fn revoke_during_a_grant(cx: &mut TestAppContext, meanwhile: Meanwhile) {
+        let (dir, store) = rules_dir();
+        let granted: CommandKey = "studio.transpose/upOctave".parse().unwrap();
+        let removed: CommandKey = "studio.gone/run".parse().unwrap();
+        let allow = |policy: &mut Policy, key: &CommandKey| {
+            let scope = Scope::Command(key.clone());
+            policy.set(&scope, Capability::ProposeEdits, Some(Rule::Allow));
+        };
+        let mut initial = Policy::default();
+        allow(&mut initial, &removed);
+        store.save(None, &initial).unwrap();
+
+        let (handle, view, _output) = open(cx, &dir).await;
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |app, cx| app.start_test_policy_watch(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let saved = Rc::new(Cell::new(None));
+        let done = saved.clone();
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |app, cx| {
+                let mut next = app.extensions.policy.clone();
+                allow(&mut next, &granted);
+                let expected = app.extensions.policy_revision;
+                app.persist_extension_policy(
+                    next,
+                    expected,
+                    false,
+                    window,
+                    cx,
+                    move |_, stored, _, _| done.set(Some(stored)),
+                );
+                app.revoke_extension_permissions(Scope::All, &[], window, cx);
+            });
+            match meanwhile {
+                Meanwhile::Nothing => {}
+                Meanwhile::ExternalEdit => {
+                    let mut edited = initial.clone();
+                    edited.set(&Scope::All, Capability::ReadNotes, Some(Rule::Deny));
+                    std::fs::write(store.path(), edited.to_bytes().unwrap()).unwrap();
+                }
+                Meanwhile::WindowCloses => window.remove_window(),
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let (disk, revision) = store.load().unwrap();
+        for key in [&granted, &removed] {
+            assert_ne!(
+                disk.resolve(key, Capability::ProposeEdits).rule,
+                Rule::Allow
+            );
+        }
+        match meanwhile {
+            Meanwhile::WindowCloses => return,
+            Meanwhile::Nothing => assert_eq!(saved.get(), Some(true)),
+            Meanwhile::ExternalEdit => {
+                assert_eq!(saved.get(), Some(false));
+                assert_eq!(
+                    disk.rule(&Scope::All, Capability::ReadNotes),
+                    Some(Rule::Deny)
+                );
+            }
+        }
+        cx.update(|cx| {
+            let state = &view.read(cx).extensions;
+            assert_eq!(state.policy, disk);
+            assert_eq!(state.policy_revision, revision);
+            assert!(state.rules.current() && !state.rules.unsaved());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn extension_revoke_outlasts_the_grant_being_saved(cx: &mut TestAppContext) {
+        revoke_during_a_grant(cx, Meanwhile::Nothing).await;
+    }
+
+    #[gpui_kit::test]
+    async fn extension_revoke_is_merged_into_an_edited_file(cx: &mut TestAppContext) {
+        revoke_during_a_grant(cx, Meanwhile::ExternalEdit).await;
+    }
+
+    #[gpui_kit::test]
+    async fn extension_revoke_reaches_the_file_after_the_window_closes(cx: &mut TestAppContext) {
+        revoke_during_a_grant(cx, Meanwhile::WindowCloses).await;
     }
 }

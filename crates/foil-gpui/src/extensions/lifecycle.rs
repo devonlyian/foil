@@ -19,6 +19,11 @@ use foil_extensions::{
 use foil_registry::packs::tools::{CommandKey, ToolId, ToolPackage};
 use gpui_kit::*;
 
+#[cfg(test)]
+mod tests;
+mod writes;
+
+use self::writes::Writes;
 use super::Installed;
 use crate::{
     arrange::FoilApp,
@@ -34,6 +39,7 @@ pub(crate) struct ToolCandidate {
     pub(crate) folder: Option<Arc<Development>>,
     pub(crate) record: Option<Arc<ToolRecord>>,
     pub(crate) digest: Revision,
+    generation: Option<u64>,
 }
 
 impl ToolCandidate {
@@ -44,6 +50,7 @@ impl ToolCandidate {
             folder: None,
             digest: record.digest(),
             record: Some(Arc::new(record)),
+            generation: None,
         }
     }
 
@@ -62,6 +69,7 @@ impl ToolCandidate {
             folder: Some(folder),
             record: None,
             digest: snapshot.digest,
+            generation: None,
         }
     }
 }
@@ -69,16 +77,17 @@ impl ToolCandidate {
 #[derive(Default)]
 pub(crate) struct Lifecycle {
     tools: BTreeMap<ToolId, Tool>,
-    /// The end of each tool's queue of writes; closed once the last one has finished.
-    writes: BTreeMap<ToolId, async_channel::Receiver<()>>,
+    writes: Writes,
     recovery: Option<Task<()>>,
 }
 
 #[derive(Default)]
 struct Tool {
     folder: Option<Arc<Development>>,
-    /// Holds the folder watch; dropping the task ends it.
     watch: Option<Task<()>>,
+    scanner: Option<watch::Watch<Result<Snapshot, DevelopmentError>>>,
+    manual: bool,
+    lost: bool,
     /// The registration check. Dropping it stops the child.
     check: Option<Task<()>>,
     /// A manual reading of the folder.
@@ -120,28 +129,16 @@ enum Write {
     Remove,
 }
 
-/// The right to write one tool's record after the writes queued before it.
-struct Turn {
-    before: Option<async_channel::Receiver<()>>,
-    /// Dropping it lets the next write start.
-    done: async_channel::Sender<()>,
-}
-
-impl Turn {
-    async fn wait(&self) {
-        if let Some(before) = &self.before {
-            // Nothing is ever sent: the channel closing is the signal.
-            before.recv().await.ok();
-        }
-    }
-}
-
 impl Lifecycle {
     pub(crate) fn busy(&self, id: &ToolId) -> bool {
         self.tools
             .get(id)
-            .is_some_and(|tool| tool.check.is_some() || tool.reading.is_some())
-            || self.writes.get(id).is_some_and(|write| !write.is_closed())
+            .is_some_and(|tool| tool.manual || tool.check.is_some() || tool.reading.is_some())
+            || self.writes.pending(id)
+    }
+
+    pub(crate) fn lost(&self, id: &ToolId) -> bool {
+        self.tools.get(id).is_some_and(|tool| tool.lost)
     }
 
     /// The changed folder contents that wait for the user's confirmation.
@@ -167,14 +164,6 @@ impl Lifecycle {
         self.tools.entry(id.clone()).or_default()
     }
 
-    fn turn(&mut self, id: &ToolId) -> Turn {
-        let (done, end) = async_channel::bounded(1);
-        Turn {
-            before: self.writes.insert(id.clone(), end),
-            done,
-        }
-    }
-
     /// Abandons whatever is still being checked, read or watched for `id`.
     fn stop(&mut self, id: &ToolId) {
         if let Some(tool) = self.tools.get_mut(id) {
@@ -188,6 +177,10 @@ impl Lifecycle {
 }
 
 impl FoilApp {
+    fn interrupt_tool(&mut self, id: &ToolId, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_extension_calls(&Scope::Extension(id.clone()), m::RELOADED, window, cx);
+    }
+
     /// Installs, updates or connects what the user has just confirmed. `policy_revision` is that
     /// of the rules shown with the confirmation.
     pub(crate) fn confirm_tool(
@@ -204,7 +197,7 @@ impl FoilApp {
         if let Some(folder) = candidate.folder.clone() {
             self.confirm_folder(candidate, folder, window, cx);
         } else if let Some(record) = candidate.record {
-            self.confirm_record((*record).clone(), policy_revision, window, cx);
+            self.confirm_record(Arc::unwrap_or_clone(record), policy_revision, window, cx);
         }
         cx.notify();
     }
@@ -214,15 +207,12 @@ impl FoilApp {
         if !self.may_add_tool(&id, policy, cx) {
             return;
         }
-        if self.extensions.lifecycle.folder(&id).is_some() {
-            if let Err(error) = self.extensions.catalog.set_enabled(&id, true) {
-                self.report_tool(&id, catalog_notice(error), cx);
+        if let Some(folder) = self.extensions.lifecycle.folder(&id).cloned() {
+            if self.extensions.lifecycle.lost(&id) {
+                self.report_tool(&id, m::FOLDER_MOVED.into(), cx);
                 return;
             }
-            self.extensions.lifecycle.tool(&id).error = None;
-            self.watch_folder(&id, window, cx);
-            self.extension_surfaces_changed(window, cx);
-            cx.notify();
+            self.read_folder(id, folder, window, cx);
             return;
         }
         let Some(Installed {
@@ -306,6 +296,25 @@ impl FoilApp {
             self.report_tool(&id, m::DISABLED.into(), cx);
             return;
         }
+        let tool = self.extensions.lifecycle.tool(&id);
+        if let Some(scanner) = &tool.scanner {
+            tool.manual = true;
+            scanner.request_scan();
+            cx.notify();
+            return;
+        }
+        // Don't let an opening watch race a one-off read when retrying a failed watch.
+        tool.watch = None;
+        self.read_folder(id, folder, window, cx);
+    }
+
+    fn read_folder(
+        &mut self,
+        id: ToolId,
+        folder: Arc<Development>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let source = folder.source();
         let reading = cx.background_spawn(async move { folder.snapshot() });
         let tool_id = id.clone();
@@ -433,7 +442,8 @@ impl FoilApp {
             Some(entry) if matches!(entry.source(), Source::Folder(open) if Arc::ptr_eq(open, &folder)) => {
                 match (entry.status(), entry.candidate()) {
                     (Status::NeedsConfirmation { generation }, Some(waiting))
-                        if waiting.digest == candidate.digest =>
+                        if waiting.digest == candidate.digest
+                            && candidate.generation == Some(generation) =>
                     {
                         self.extensions.catalog.confirm(&id, generation)
                     }
@@ -444,7 +454,7 @@ impl FoilApp {
         };
         match ticket {
             Ok(ticket) => {
-                self.invalidate_extension_calls(&Scope::Extension(id.clone()), window, cx);
+                self.interrupt_tool(&id, window, cx);
                 let tool = self.extensions.lifecycle.tool(&id);
                 tool.folder = Some(folder);
                 tool.pending = None;
@@ -507,7 +517,7 @@ impl FoilApp {
         };
         match self.extensions.catalog.install(snapshot) {
             Ok(ticket) => {
-                self.invalidate_extension_calls(&Scope::Extension(id.clone()), window, cx);
+                self.interrupt_tool(&id, window, cx);
                 let tool = self.extensions.lifecycle.tool(&id);
                 tool.error = None;
                 tool.retry = None;
@@ -529,13 +539,56 @@ impl FoilApp {
             self.check_failed(&ticket, Failure::Probe(HostError::Spawn), installation, cx);
             return;
         };
+        let policy = self.extensions.policy_revision;
+        let rules = self.extensions.policy_store.clone();
+        let folder = self.extensions.lifecycle.folder(&id).cloned();
         let task = cx.spawn_in(window, async move |view, cx| {
-            // `None` means the catalog no longer wants this check.
-            let Some(outcome) = probe(&supervisor, &ticket).await else {
-                return;
+            // A user may have changed rules or replaced the directory before the OS reports it.
+            let digest = ticket.digest;
+            let verify = || {
+                let rules = rules.clone();
+                let folder = folder.clone();
+                async move {
+                    if !rules.is_some_and(|store| {
+                        store.load().is_ok_and(|(_, revision)| revision == policy)
+                    }) {
+                        return Err(m::RULES_CHANGED);
+                    }
+                    if let Some(folder) = folder {
+                        match folder.snapshot() {
+                            Ok(current) if current.digest == digest => {}
+                            Err(DevelopmentError::RootChanged) => return Err(m::FOLDER_MOVED),
+                            _ => return Err(m::STALE),
+                        }
+                    }
+                    Ok(())
+                }
+            };
+            let outcome = match cx.background_spawn(verify()).await {
+                Err(reason) => Err(reason),
+                Ok(()) => match probe(&supervisor, &ticket).await {
+                    None => return,
+                    Some(Err(error)) => Ok(Err(error)),
+                    Some(Ok(())) => cx.background_spawn(verify()).await.map(|()| Ok(())),
+                },
             };
             view.update_in(cx, |app, window, cx| {
-                app.tool_checked(ticket, installation, outcome, window, cx)
+                if !app.extensions.catalog.is_pending(&ticket) {
+                    return;
+                }
+                app.extensions.lifecycle.tool(&ticket.tool).check = None;
+                match outcome {
+                    Ok(outcome) => {
+                        app.tool_checked(ticket, installation, policy, outcome, window, cx)
+                    }
+                    Err(reason) if reason == m::FOLDER_MOVED => {
+                        app.folder_lost(&ticket.tool, window, cx)
+                    }
+                    Err(reason) => {
+                        app.check_failed(&ticket, Failure::Probe(HostError::Cancelled), None, cx);
+                        app.report_tool(&ticket.tool, reason.into(), cx);
+                    }
+                }
             })
             .ok(); // The window closed.
         });
@@ -546,12 +599,14 @@ impl FoilApp {
         &mut self,
         ticket: ProbeTicket,
         installation: Option<Installation>,
+        policy: Option<Revision>,
         outcome: Result<(), HostError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.extensions.lifecycle.tool(&ticket.tool).check = None;
-        if !self.extensions.catalog.is_pending(&ticket) {
+        if !self.rules_unchanged(policy) {
+            self.check_failed(&ticket, Failure::Probe(HostError::Cancelled), None, cx);
+            self.report_tool(&ticket.tool, m::RULES_CHANGED.into(), cx);
             return;
         }
         match (outcome, installation) {
@@ -580,12 +635,13 @@ impl FoilApp {
             return;
         }
         let id = &ticket.tool;
-        let dropped = self.extensions.catalog.get(id).is_none();
-        let tool = self.extensions.lifecycle.tool(id);
-        if dropped {
-            tool.folder = None;
+        if self.extensions.catalog.get(id).is_none() && !self.extensions.records.contains_key(id) {
+            // No row can offer Retry. Release the failed archive and let the user choose again.
+            self.extensions.lifecycle.tools.remove(id);
+        } else {
+            self.extensions.lifecycle.tool(id).retry =
+                installation.as_ref().map(Installation::retry);
         }
-        tool.retry = installation.as_ref().map(Installation::retry);
         self.report_tool(id, notice, cx);
     }
 
@@ -615,8 +671,14 @@ impl FoilApp {
         tool.pending = None;
         tool.error = None;
         tool.retry = None;
-        if tool.folder.is_some() && tool.watch.is_none() {
-            self.watch_folder(id, window, cx);
+        if tool.folder.is_some() {
+            if let Err(error) = self.extensions.catalog.set_enabled(id, true) {
+                self.report_tool(id, catalog_notice(error), cx);
+                return;
+            }
+            if tool.watch.is_none() {
+                self.watch_folder(id, window, cx);
+            }
         }
     }
 
@@ -627,40 +689,47 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let turn = self.extensions.lifecycle.turn(&ticket.tool);
+        let Some(store) = self.extensions.store.clone() else {
+            let failure = Failure::Save(Arc::new(StoreError::Trust));
+            self.check_failed(&ticket, failure, Some(installation), cx);
+            self.report_tool(&ticket.tool, m::NO_STORE.into(), cx);
+            return;
+        };
+        let expected = installation.expected;
+        let rules = self.extensions.policy_store.clone();
+        let queued = self.extensions.lifecycle.writes.push(
+            ticket.tool.clone(),
+            expected,
+            move |saved| {
+                // The file may have changed before the view heard of it. `None` publishes
+                // nothing.
+                let current = rules.is_some_and(|rules| {
+                    rules
+                        .load()
+                        .is_ok_and(|(_, revision)| revision == installation.policy)
+                });
+                let result = current.then(|| store.publish(&installation.record, expected));
+                let now = match &result {
+                    Some(Ok(revision)) => Some(*revision),
+                    _ => saved,
+                };
+                ((installation, result), now)
+            },
+            cx,
+        );
         cx.spawn_in(window, async move |view, cx| {
-            turn.wait().await;
-            // Checked at the last moment: a tool turned off meanwhile must not be written.
-            let ready = view.update(cx, |app, cx| {
-                if !app.extensions.catalog.is_pending(&ticket) {
-                    return None;
-                }
-                if !app.rules_unchanged(installation.policy) {
+            let Some(((installation, result), applied)) = queued.finish().await else {
+                return;
+            };
+            view.update_in(cx, |app, window, cx| {
+                drop(applied);
+                if let Some(result) = result {
+                    app.tool_published(ticket, installation, result, window, cx);
+                } else if app.extensions.catalog.is_pending(&ticket) {
                     let failure = Failure::Probe(HostError::Cancelled);
                     app.check_failed(&ticket, failure, None, cx);
                     app.report_tool(&ticket.tool, m::RULES_CHANGED.into(), cx);
-                    return None;
                 }
-                let Some(store) = app.extensions.store.clone() else {
-                    let failure = Failure::Save(Arc::new(StoreError::Trust));
-                    app.check_failed(&ticket, failure, Some(installation), cx);
-                    app.report_tool(&ticket.tool, m::NO_STORE.into(), cx);
-                    return None;
-                };
-                Some((store, installation, ticket))
-            });
-            // `Err` means the window closed before the write started.
-            let Ok(Some((store, installation, ticket))) = ready else {
-                return;
-            };
-            let write = cx.background_spawn(async move {
-                let result = store.publish(&installation.record, installation.expected);
-                (installation, result)
-            });
-            let (installation, result) = write.await;
-            view.update_in(cx, |app, window, cx| {
-                drop(turn.done);
-                app.tool_published(ticket, installation, result, window, cx);
             })
             .ok(); // The window closed; the change is on disk.
         })
@@ -727,7 +796,14 @@ impl FoilApp {
     /// Ends everything the tool is doing, before anything is written.
     fn stop_tool(&mut self, id: &ToolId, window: &mut Window, cx: &mut Context<Self>) {
         self.extensions.notice = None;
-        self.invalidate_extension(&Scope::Extension(id.clone()), window, cx);
+        let scope = Scope::Extension(id.clone());
+        self.extensions.grants.revoke(&scope);
+        self.cancel_extension_calls(
+            &scope,
+            crate::messages::extensions::tools::CANCELLED,
+            window,
+            cx,
+        );
         self.extensions.lifecycle.stop(id);
         if self.extensions.catalog.get(id).is_some() {
             match self.extensions.catalog.set_enabled(id, false) {
@@ -757,52 +833,60 @@ impl FoilApp {
             self.report_tool(&id, m::READ_ONLY.into(), cx);
             return;
         }
-        let turn = self.extensions.lifecycle.turn(&id);
-        cx.spawn_in(window, async move |view, cx| {
-            turn.wait().await;
-            let ready = view.update(cx, |app, cx| {
-                // Read now, after any write queued before this one.
-                let revision = app
-                    .extensions
-                    .records
-                    .get(&id)
-                    .map(|installed| installed.revision)
-                    .or_else(|| {
-                        app.extensions
-                            .recovery
-                            .iter()
-                            .find(|entry| entry.id == id)
-                            .map(|entry| entry.revision)
-                    });
-                let Some(revision) = revision else {
-                    // Nothing was ever saved.
-                    if matches!(write, Write::Remove) {
-                        app.forget_tool(&id);
-                        cx.notify();
-                    }
-                    return None;
-                };
-                let Some(store) = app.extensions.store.clone() else {
-                    app.report_tool(&id, m::NO_STORE.into(), cx);
-                    return None;
-                };
-                Some((store, revision, id))
+        let saved = self
+            .extensions
+            .records
+            .get(&id)
+            .map(|installed| installed.revision)
+            .or_else(|| {
+                self.extensions
+                    .recovery
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .map(|entry| entry.revision)
             });
-            // `Err` means the window closed before the write started.
-            let Ok(Some((store, revision, id))) = ready else {
+        // A queued install has a revision the view does not know yet.
+        if saved.is_none() && !self.extensions.lifecycle.writes.pending(&id) {
+            // Nothing was ever saved.
+            if matches!(write, Write::Remove) {
+                self.forget_tool(&id);
+            }
+            return;
+        }
+        let Some(store) = self.extensions.store.clone() else {
+            self.report_tool(&id, m::NO_STORE.into(), cx);
+            return;
+        };
+        let tool = id.clone();
+        let queued = self.extensions.lifecycle.writes.push(
+            id.clone(),
+            saved,
+            move |saved| {
+                // `None` if the install queued before this one failed.
+                let Some(revision) = saved else {
+                    return (Ok(None), None);
+                };
+                let result = match write {
+                    Write::Disable => store.disable(&tool, revision).map(Some),
+                    Write::Remove => store.remove(&tool, revision).map(|()| None),
+                };
+                let now = *result.as_ref().unwrap_or(&Some(revision));
+                (result, now)
+            },
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let Some((result, applied)) = queued.finish().await else {
                 return;
             };
-            let task = cx.background_spawn(async move {
-                let result = match write {
-                    Write::Disable => store.disable(&id, revision).map(Some),
-                    Write::Remove => store.remove(&id, revision).map(|()| None),
-                };
-                (id, result)
-            });
-            let (id, result) = task.await;
             view.update(cx, |app, cx| {
-                drop(turn.done);
-                app.tool_written(id, write, result, cx);
+                drop(applied);
+                // A failed install leaves nothing to turn off; a removal still forgets it.
+                if matches!((write, &result), (Write::Disable, Ok(None))) {
+                    cx.notify();
+                } else {
+                    app.tool_written(id, write, result, cx);
+                }
             })
             .ok(); // The window closed; the change is on disk.
         })
@@ -829,33 +913,31 @@ impl FoilApp {
             cx.notify();
             return;
         }
+        let (store, record, revision) = match self.shortcut_change(&id, key.local(), chord) {
+            Ok(change) => change,
+            Err(notice) => {
+                self.extensions.bindings.problem = Some((key, notice));
+                cx.notify();
+                return;
+            }
+        };
         self.extensions.bindings.saving = Some(key.clone());
-        let turn = self.extensions.lifecycle.turn(&id);
+        let queued = self.extensions.lifecycle.writes.push(
+            id.clone(),
+            Some(revision),
+            move |_| {
+                let result = store.publish(&record, Some(revision));
+                let now = result.as_ref().ok().copied().or(Some(revision));
+                ((record, result), now)
+            },
+            cx,
+        );
         cx.spawn_in(window, async move |view, cx| {
-            turn.wait().await;
-            let ready = view.update(cx, |app, cx| {
-                let change = app.shortcut_change(&id, key.local(), chord);
-                match change {
-                    Ok(change) => Some(change),
-                    Err(notice) => {
-                        app.extensions.bindings.saving = None;
-                        app.extensions.bindings.problem = Some((key.clone(), notice));
-                        cx.notify();
-                        None
-                    }
-                }
-            });
-            // `Err` means the window closed before the write started.
-            let Ok(Some((store, record, revision))) = ready else {
+            let Some(((record, result), applied)) = queued.finish().await else {
                 return;
             };
-            let write = cx.background_spawn(async move {
-                let result = store.publish(&record, Some(revision));
-                (record, result)
-            });
-            let (record, result) = write.await;
             view.update(cx, |app, cx| {
-                drop(turn.done);
+                drop(applied);
                 app.extensions.bindings.saving = None;
                 match result {
                     Ok(revision) => {
@@ -960,31 +1042,53 @@ impl FoilApp {
             let opened = cx
                 .background_spawn(async move { watch::development(folder) })
                 .await;
-            let error = match opened {
-                Err(error) => error,
-                Ok(watch) => loop {
-                    match watch.next().await {
-                        Err(error) => break error,
-                        // Already overtaken: the reading of the newer change follows.
-                        Ok(update) if update.generation != watch.generation() => {}
-                        Ok(update) => {
-                            let applied = view.update_in(cx, |app, window, cx| {
-                                app.apply_reading(
-                                    &tool_id,
-                                    source,
-                                    update.result,
-                                    Trigger::Auto,
-                                    window,
-                                    cx,
-                                )
-                            });
-                            if applied.is_err() {
-                                return; // The window closed.
+            let error =
+                match opened {
+                    Err(error) => error,
+                    Ok(watch) => {
+                        let updates = watch.updates();
+                        if view
+                            .update(cx, |app, _| {
+                                app.extensions.lifecycle.tool(&tool_id).scanner = Some(watch);
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        loop {
+                            let update = match updates.next().await {
+                                Ok(update) => update,
+                                Err(error) => break error,
+                            };
+                            if view
+                                .update_in(cx, |app, window, cx| {
+                                    let tool = app.extensions.lifecycle.tool(&tool_id);
+                                    if tool.scanner.as_ref().is_none_or(|scanner| {
+                                        scanner.generation() != update.generation
+                                    }) {
+                                        return;
+                                    }
+                                    let trigger = if std::mem::take(&mut tool.manual) {
+                                        Trigger::Manual
+                                    } else {
+                                        Trigger::Auto
+                                    };
+                                    app.apply_reading(
+                                        &tool_id,
+                                        source,
+                                        update.result,
+                                        trigger,
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .is_err()
+                            {
+                                return;
                             }
                         }
                     }
-                },
-            };
+                };
             view.update_in(cx, |app, window, cx| {
                 app.watch_stopped(&tool_id, error, window, cx)
             })
@@ -1015,15 +1119,25 @@ impl FoilApp {
             self.folder_lost(id, window, cx);
             return;
         }
-        let offer = self
-            .extensions
-            .catalog
-            .offer(id, source, reading.map_err(Arc::new), trigger);
+        let catalog = &mut self.extensions.catalog;
+        let offer = if trigger == Trigger::Manual
+            && catalog.get(id).is_some_and(|entry| !entry.enabled())
+        {
+            match reading {
+                Ok(snapshot) if snapshot.package.id() == id => catalog.resume(id, source, snapshot),
+                Ok(_) => return self.report_tool(id, m::ID_CHANGED.into(), cx),
+                Err(error) => {
+                    return self.report_tool(id, Notice::detail(m::FOLDER_INVALID, error), cx);
+                }
+            }
+        } else {
+            catalog.offer(id, source, reading.map_err(Arc::new), trigger)
+        };
         match offer {
             Ok(Offer::Ignored) => {}
             Ok(Offer::Probe(ticket)) => {
                 // What the user allowed still holds; only the runs of the old code end.
-                self.invalidate_extension_calls(&Scope::Extension(id.clone()), window, cx);
+                self.interrupt_tool(id, window, cx);
                 let tool = self.extensions.lifecycle.tool(id);
                 tool.pending = None;
                 tool.error = None;
@@ -1045,11 +1159,13 @@ impl FoilApp {
         let (pending, error) = match entry.status() {
             Status::Checking => return,
             Status::Active | Status::Disabled => (None, None),
-            Status::NeedsConfirmation { .. } => {
+            Status::NeedsConfirmation { generation } => {
                 let folder = self.extensions.lifecycle.folder(id).cloned();
-                let pending = folder
-                    .zip(entry.candidate())
-                    .map(|(folder, waiting)| ToolCandidate::of_folder(folder, waiting.clone()));
+                let pending = folder.zip(entry.candidate()).map(|(folder, waiting)| {
+                    let mut candidate = ToolCandidate::of_folder(folder, waiting.clone());
+                    candidate.generation = Some(generation);
+                    candidate
+                });
                 (pending, None)
             }
             Status::Failed(failure) => {
@@ -1080,7 +1196,10 @@ impl FoilApp {
             self.folder_lost(id, window, cx);
             return;
         }
-        self.extensions.lifecycle.tool(id).watch = None;
+        let tool = self.extensions.lifecycle.tool(id);
+        tool.watch = None;
+        tool.scanner = None;
+        tool.manual = false;
         self.report_tool(id, Notice::detail(m::AUTO_RELOAD_STOPPED, error), cx);
     }
 
@@ -1088,9 +1207,28 @@ impl FoilApp {
     fn folder_lost(&mut self, id: &ToolId, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_tool(id, window, cx);
         if self.extensions.catalog.get(id).is_none() {
-            self.extensions.lifecycle.tool(id).folder = None;
+            self.extensions.lifecycle.tools.remove(id);
+        } else {
+            self.extensions.lifecycle.tool(id).lost = true;
         }
         self.report_tool(id, m::FOLDER_MOVED.into(), cx);
+    }
+}
+
+impl super::ExtensionState {
+    pub(crate) fn reject_folder_update(&mut self, candidate: &ToolCandidate) {
+        let Some(generation) = candidate.generation else {
+            return;
+        };
+        let id = candidate.package.id();
+        if self
+            .lifecycle
+            .pending(id)
+            .is_some_and(|current| current.generation == Some(generation))
+        {
+            self.catalog.reject(id, generation);
+            self.lifecycle.tool(id).pending = None;
+        }
     }
 }
 

@@ -165,6 +165,12 @@ impl FoilApp {
         self.piano.prevent_overlap()
     }
 
+    /// Whether a call that may propose still runs by the overlap setting it started with.
+    pub(crate) fn extension_overlap_current(&self, call: &Invocation) -> bool {
+        call.base.scope().allowed().is_empty()
+            || call.prevent_overlap == self.extension_prevent_overlap()
+    }
+
     /// The piano roll's overlap rule, for a proposal made while prevention is on.
     pub(crate) fn extension_overlap(proposal: &EditProposal) -> Result<(), Notice> {
         if piano::proposal_overlaps(proposal).map_err(edit_notice)? {

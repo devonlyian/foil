@@ -46,6 +46,10 @@ pub(crate) const SELECTION_CHANGED: Message = Message::new(
     "The selection or its locks changed. Run again.",
     "선택이나 잠금이 바뀌었습니다. 다시 실행하세요.",
 );
+pub(crate) const OVERLAP_CHANGED: Message = Message::new(
+    "Overlap prevention changed. Run again.",
+    "겹침 방지 설정이 바뀌었습니다. 다시 실행하세요.",
+);
 pub(crate) const SONG_CHANGED: Message = Message::new(
     "Song changed. Run again.",
     "곡이 바뀌었습니다. 다시 실행하세요.",

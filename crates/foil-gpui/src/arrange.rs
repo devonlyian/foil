@@ -532,6 +532,8 @@ impl FoilApp {
         self.extensions.grants.clear();
         self.clear_music_comparison(cx);
         self.end_extension_work(window, cx);
+        self.extensions.status = None;
+        self.extensions.retry = None;
         self.document.cancel_collection();
         self.stop_playback(cx);
         self.stop_listening(cx);

@@ -324,7 +324,9 @@ impl FoilApp {
         let store = state.policy_store.as_ref();
         let writing = state.rules.writing();
         let conflict = !editor.edits.is_empty() && editor.base != state.policy_revision;
-        let blocked = store.is_none() || state.policy_error.is_some() || writing;
+        // A window that can't run tools shows the rules but leaves the file to the one that can.
+        let read_only = store.is_none() || !state.writable;
+        let blocked = read_only || state.policy_error.is_some() || writing;
         let draft = editor.draft(&state.policy);
         let rows = CAPABILITIES.map(|capability| self.rule_row(editor, &draft, capability, cx));
         let path = store.map(|store| display_path(store.path()).to_string());
@@ -384,6 +386,7 @@ impl FoilApp {
                         button("extension-policy-revoke", m::REVOKE.in_locale(locale))
                             .outline()
                             .tab_stop(true)
+                            .disabled(read_only)
                             .on_click(
                                 cx.listener(|app, _, window, cx| {
                                     app.revoke_shown_rules(window, cx)

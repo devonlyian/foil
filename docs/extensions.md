@@ -48,6 +48,8 @@ To make a theme only, omit `languages`. Foil identifies the theme as `studio.col
 
 Put `{"commands.upOctave":"Transpose up one octave"}` in `l10n/en.json` and `{"commands.upOctave":"한 옥타브 올리기"}` in `l10n/ko.json`. These translations apply only to this extension. Bind shortcuts to `studio.transpose/upOctave`, not to the translated title.
 
+A tool package may contain only `foil-extension.json`, `main.js`, `l10n/en.json` and, optionally, `l10n/ko.json`. Any other file, such as a README or source map, makes Foil refuse the archive.
+
 `main.js` is a single UTF-8 JavaScript module without imports. Compile TypeScript before distribution. After confirmation Foil calls `activate` in a temporary process to check command registration. Register each declared command exactly once. Each command invocation gets a fresh process and calls `activate` again. Only the handler may read the selection or make a proposal.
 
 ```js
@@ -83,6 +85,8 @@ Open **Permissions…** in Extensions to see the path to `extension-permissions.
 A `deny` at any level wins. Otherwise the first explicit rule wins, from command to extension to defaults. Omit a rule to inherit it. Without a rule Foil asks. You can allow once, for the open song, or always. Permanent choices in a prompt affect only that command's requested permissions shown in the prompt. A broken rules file blocks execution and approval until corrected. No rule skips listening or edit approval.
 
 A folder stays connected only while Foil is open. Saved changes in that same folder can run under existing grants after validation. New commands or permissions require confirmation. If a reload fails, correct the indicated file or close the folder; closing does not delete it. A replacement archive must be confirmed even at the same version. Start `foil-app --safe-mode` to use built-in resources and disable or remove installed tools without evaluating them.
+
+Automatic reload keeps song permissions only for existing commands and permissions in that same open folder. If **Reload Extension** finds different code, confirm it again. A confirmed manual update clears song permissions. If you decline the update, saving identical contents will not activate them automatically.
 
 ## Menus and auxiliary panels
 

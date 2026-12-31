@@ -20,6 +20,9 @@ use foil_registry::packs::tools::{CommandKey, ToolPackage};
 use serde_json::json;
 use uuid::Uuid;
 
+#[path = "extension_host/end_to_end.rs"]
+mod end_to_end;
+
 const APP: &str = env!("CARGO_BIN_EXE_foil-app");
 const HOST_FLAG: &str = "--foil-extension-host";
 /// Longer than the supervisor's own three second deadline.

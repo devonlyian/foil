@@ -320,6 +320,21 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_extension_calls(
+            scope,
+            crate::messages::extensions::tools::REVOKED,
+            window,
+            cx,
+        );
+    }
+
+    fn cancel_extension_calls(
+        &mut self,
+        scope: &Scope,
+        reason: crate::messages::Message,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut interrupted = false;
         self.extensions.running.retain(|_, running| {
             if running.call.matches(scope) {
@@ -348,7 +363,7 @@ impl FoilApp {
             interrupted = true;
         }
         if interrupted {
-            self.extension_status(crate::messages::extensions::tools::REVOKED.into(), cx);
+            self.extension_status(reason.into(), cx);
         }
         cx.notify();
     }

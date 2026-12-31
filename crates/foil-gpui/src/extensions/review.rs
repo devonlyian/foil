@@ -23,7 +23,10 @@ use crate::{
     comparison::ComparisonInput,
     editor::piano::pitch_name,
     messages::{
-        Locale, Notice, clip_edit, extensions::review as m, history::EXTENSION_PROVIDER, notice,
+        Locale, Notice, assistant as assistant_m, clip_edit,
+        extensions::{invoke as invoke_m, review as m},
+        history::EXTENSION_PROVIDER,
+        notice,
     },
     theme::palette,
 };
@@ -173,7 +176,7 @@ impl FoilApp {
             || review.call.request().revision() != self.session.revision()
     }
 
-    /// The reasons that can be shown while drawing. Applying also rechecks the invocation.
+    /// The reasons that can be shown while drawing. Applying also rechecks the whole invocation.
     fn extension_apply_blocked(&self) -> Option<Notice> {
         let review = self.extensions.review.as_ref()?;
         if self.extension_review_stale(review) {
@@ -185,6 +188,9 @@ impl FoilApp {
         if self.version_pending() || self.version_dialog_open() || self.replacing() {
             return Some(m::WAIT_DOCUMENT.into());
         }
+        if !self.extension_overlap_current(&review.call) {
+            return Some(invoke_m::OVERLAP_CHANGED.into());
+        }
         let Some(preview) = review
             .preview
             .as_ref()
@@ -192,7 +198,14 @@ impl FoilApp {
         else {
             return Some(m::HEAR_B.into());
         };
-        self.proposal_audition_blocked(preview.master_muted, preview.audible, &preview.tracks)
+        let blocked =
+            self.proposal_audition_blocked(preview.master_muted, preview.audible, &preview.tracks)?;
+        // A tool proposal has no rows to uncheck.
+        Some(if blocked.is(assistant_m::TARGET_EXCLUDED) {
+            m::TARGET_EXCLUDED.into()
+        } else {
+            blocked
+        })
     }
 
     fn apply_extension_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -6,6 +6,10 @@ pub(crate) const UNAVAILABLE: Message = Message::new(
     "Extensions can’t run right now. Check the permission rules or restart Foil.",
     "지금은 확장을 실행할 수 없습니다. 권한 규칙을 확인하거나 Foil을 다시 시작하세요.",
 );
+pub(crate) const RELOADED: Message = Message::new(
+    "The extension is being updated. Nothing was applied.",
+    "확장을 업데이트하는 중입니다. 변경한 내용이 없습니다.",
+);
 pub(crate) const RULES_CHANGED: Message = Message::new(
     "The permission rules changed. Review the extension again.",
     "권한 규칙이 바뀌었습니다. 확장을 다시 확인하세요.",

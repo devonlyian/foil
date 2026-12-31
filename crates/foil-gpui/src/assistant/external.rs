@@ -349,7 +349,7 @@ impl FoilApp {
         if self.assistant.busy() || self.assistant.disclose {
             return Err(McpRefusal::Busy);
         }
-        if self.assistant.review.is_some() {
+        if self.assistant.review.is_some() || self.extensions.review.is_some() {
             return Err(McpRefusal::ReviewPending);
         }
         if self.assistant_recording_busy() || self.version_blocked(cx).is_some() {

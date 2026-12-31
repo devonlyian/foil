@@ -607,6 +607,15 @@ impl FoilApp {
             self.stop_piano_preview(cx);
             self.release_performance_notes(cx);
             self.panic_music_comparison(cx);
+            if self
+                .extensions
+                .review
+                .as_ref()
+                .is_some_and(|review| self.extension_owns_comparison(review.call.request_id))
+            {
+                self.clear_music_comparison(cx);
+            }
+            self.end_extension_work(window, cx);
             self.stop_listening(cx);
             self.stop_print(cx);
             self.close_tempo_analysis(window, cx);

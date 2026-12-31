@@ -7,7 +7,7 @@ use crate::layout::{
 use foil_project::{session::midi::MidiPhrase, time::MIDI_PPQ};
 use gpui_kit::{Bounds, Modifiers, test::ClickOptions};
 
-fn phrase(app: &FoilApp) -> &MidiPhrase {
+pub(in crate::tests::audio) fn phrase(app: &FoilApp) -> &MidiPhrase {
     let clip = app.selected_clip().expect("MIDI clip is selected");
     let Material::Midi(phrase) = clip.material() else {
         panic!("real MIDI clip required");
@@ -15,7 +15,7 @@ fn phrase(app: &FoilApp) -> &MidiPhrase {
     phrase
 }
 
-fn add_from_browser(w: &mut Window, cx: &mut App) {
+pub(in crate::tests::audio) fn add_from_browser(w: &mut Window, cx: &mut App) {
     show_browser(w, cx);
     w.click("browser-tab-instruments", cx);
     assert!(w.find("browser-foil-piano").visible());
@@ -23,7 +23,12 @@ fn add_from_browser(w: &mut Window, cx: &mut App) {
     w.press("enter", cx);
 }
 
-fn roll_position(w: &Window, pulse: u64, pitch: u8, span: f32) -> Point<Pixels> {
+pub(in crate::tests::audio) fn roll_position(
+    w: &Window,
+    pulse: u64,
+    pitch: u8,
+    span: f32,
+) -> Point<Pixels> {
     let grid = w.find("piano-grid").bounds();
     let scale = w.rem_size() / px(16.);
     let gutter = px(PIANO_KEY_WIDTH * scale);
@@ -42,7 +47,13 @@ fn controller_height(grid: Bounds<Pixels>, scale: f32) -> Pixels {
     px(PIANO_CONTROLLER_HEIGHT * scale).min(grid.size.height * PIANO_CONTROLLER_FRACTION)
 }
 
-fn add_note(w: &mut Window, cx: &mut App, pulse: u64, pitch: u8, span: f32) {
+pub(in crate::tests::audio) fn add_note(
+    w: &mut Window,
+    cx: &mut App,
+    pulse: u64,
+    pitch: u8,
+    span: f32,
+) {
     let offset = roll_position(w, pulse, pitch, span) - w.find("piano-grid").bounds().origin;
     w.click_with_options(
         "piano-grid",

@@ -1,7 +1,7 @@
 mod automation;
 mod gestures;
 mod peaks;
-mod piano;
+pub(super) mod piano;
 mod surface;
 mod takes;
 

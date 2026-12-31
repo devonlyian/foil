@@ -10,10 +10,7 @@ use foil_ai::{
     tools::ToolId,
 };
 use foil_project::{
-    review::music::{
-        ComparisonCacheKey, ComparisonMode, ComparisonSideKey, ComparisonVersion, MusicChange,
-        MusicChangeKey, MusicRange, MusicValue,
-    },
+    review::music::{MusicChange, MusicChangeKey, MusicValue},
     review::proposal::{EditProposal, GroupId, GroupStatus, ProposalBranchError, ProposalGroup},
     session::{
         ChannelId, Command, Session,
@@ -227,24 +224,17 @@ impl PendingReview {
 
     fn comparison(&mut self, session: &Session, rate_hz: u32) -> Result<ComparisonInput, Notice> {
         let proposal = &self.proposal;
-        let a = proposal.base().clone();
-        let (candidate, preview_rows) = proposal
-            .preview_with(&self.checked)
-            .map_err(proposal_error)?;
-        let b = candidate.song_snapshot();
-        let changes = || preview_rows.iter().map(|row| row.change());
-        let tracks = proposal.targets(changes());
-        let affected = changes()
-            .filter(|change| change.key() != MusicChangeKey::Tempo)
-            .flat_map(MusicChange::affected_tracks)
-            .collect();
-        let checked_rows = proposal
-            .groups()
-            .iter()
-            .filter(|group| self.checked.contains(&group.id()))
-            .flat_map(|group| group.rows())
-            .map(|row| row.change().key())
-            .collect();
+        let generation = self.preview_generation + 1;
+        let (input, candidate, preview_rows) = ComparisonInput::proposal(
+            session,
+            proposal,
+            &self.checked,
+            self.rows.clone(),
+            generation,
+            rate_hz,
+        )?;
+        let [a, b] = input.songs();
+        let tracks = proposal.targets(preview_rows.iter().map(|row| row.change()));
         let mut notes: [NoteStats; 2] = Default::default();
         let mut counted = BTreeSet::new();
         for row in preview_rows.iter().map(|row| row.change()) {
@@ -254,7 +244,7 @@ impl PendingReview {
                 for ((summary, side), song) in notes
                     .iter_mut()
                     .zip([row.before(), row.after()])
-                    .zip([&a, &b])
+                    .zip([a, b])
                 {
                     if let Some(MusicValue::Note { clip, note }) = side.map(|side| &side.value) {
                         let percent = song
@@ -268,58 +258,15 @@ impl PendingReview {
                 }
             }
         }
-        let audible = tracks.iter().all(|&track| candidate.is_audible(track));
-        let master_muted = candidate.silenced(ChannelId::Master);
-        let pulses = proposal.scope().request().pulses();
-        let tempo = if a.clips().is_empty() {
-            b.tempo()
-        } else {
-            a.tempo()
-        };
-        let at = |pulse| {
-            tempo
-                .time_at_pulse(pulse)
-                .map_err(|_| Notice::from(m::INVALID_SCOPE))
-        };
-        let time = at(pulses.start)?..at(pulses.end)?;
-        self.preview_generation += 1;
-        let book = session.versions();
-        let branch = book.active_branch();
-        let working = ComparisonVersion::Working {
-            origin: session.origin(),
-            revision: session.revision(),
-        };
-        let preview = ComparisonVersion::Preview {
-            request_id: proposal.scope().request().request_id(),
-            revision: self.preview_generation,
-        };
-        let mut key = ComparisonCacheKey::new(
-            book.project_id(),
-            ComparisonSideKey::new(branch, working, &a),
-            ComparisonSideKey::new(branch, preview, &b),
-            MusicRange::new(time, Some(pulses)),
-            affected,
-            rate_hz,
-            ComparisonMode::Context,
-        );
-        key.checked = checked_rows;
+        self.preview_generation = generation;
         self.preview = Some(Preview {
             song: b.clone(),
-            audible,
-            master_muted,
+            audible: tracks.iter().all(|&track| candidate.is_audible(track)),
+            master_muted: candidate.silenced(ChannelId::Master),
             tracks,
             notes,
         });
-        let labels = [
-            book.current().name().to_owned().into(),
-            book.current().name().to_owned().into(),
-        ];
-        let projected = preview_rows
-            .into_iter()
-            .map(|row| (row.id().original_key(), row.change().clone()))
-            .collect();
-        Ok(ComparisonInput::new(key, [a, b], labels, self.rows.clone())
-            .with_preview_rows(projected))
+        Ok(input)
     }
 }
 
@@ -410,18 +357,7 @@ impl FoilApp {
         else {
             return Some(m::HEAR_B.into());
         };
-        if preview.master_muted {
-            return Some(m::MASTER_MUTED.into());
-        }
-        if !preview.audible
-            || self
-                .comparison_solo_track()
-                .is_some_and(|solo| preview.tracks.iter().any(|&track| track != solo))
-        {
-            return Some(m::TARGET_EXCLUDED.into());
-        }
-        self.comparison_audition_issue()
-            .or_else(|| (!self.comparison_heard_b()).then(|| m::HEAR_B.into()))
+        self.proposal_audition_blocked(preview.master_muted, preview.audible, &preview.tracks)
     }
 
     pub(super) fn apply_assistant_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {

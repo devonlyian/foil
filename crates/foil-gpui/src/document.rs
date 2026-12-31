@@ -226,7 +226,7 @@ impl FoilApp {
     }
 
     pub(crate) fn allows_document(&self) -> bool {
-        self.allows_behind_print() && !self.document.print.modal()
+        self.allows_behind_print() && !self.document.print.modal() && !self.extension_modal()
     }
 
     /// `allows_document`, for the print dialog itself.

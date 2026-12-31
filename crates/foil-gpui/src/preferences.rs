@@ -550,7 +550,7 @@ enum AudioTab {
 
 enum Subpage {
     Connections(Entity<ConnectionSelector>),
-    Extensions(packs::ExtensionsPage),
+    Extensions(Box<packs::ExtensionsPage>),
     External,
 }
 
@@ -864,7 +864,7 @@ impl FoilApp {
                 let view = view.clone();
                 view.update(cx, |selector, cx| selector.dismiss(window, cx))
             }
-            Some(Subpage::Extensions(page)) => page.cancel(window, cx),
+            Some(Subpage::Extensions(page)) => page.cancel(&mut self.extensions, window, cx),
             Some(Subpage::External) => false,
             None => return self.close_preferences(window, cx),
         };

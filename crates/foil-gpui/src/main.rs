@@ -10,6 +10,7 @@ mod connections;
 mod document;
 mod editor;
 mod effects;
+mod extensions;
 mod external;
 mod import;
 mod layout;
@@ -89,8 +90,25 @@ fn initialize(cx: &mut App) -> anyhow::Result<()> {
     Ok(())
 }
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    let host = match (args.next(), args.next()) {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args.iter().any(|arg| arg == "--foil-extension-host") {
+        if args.len() != 1 || foil_extension_host::run_stdio().is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
+    let safe_mode = args.iter().any(|arg| arg == "--safe-mode");
+    if safe_mode
+        && args.iter().any(|arg| {
+            matches!(
+                arg.to_str(),
+                Some("--foil-au-host" | "--foil-clap-host" | "--foil-vst3-host")
+            )
+        })
+    {
+        std::process::exit(2);
+    }
+    let host = match (args.first(), args.get(1)) {
         #[cfg(target_os = "macos")]
         (Some(arg), None) if arg == "--foil-au-host" => Some(foil_audio::plugin::run_host()),
         (Some(arg), None) if arg == "--foil-clap-host" => Some(foil_audio::plugin::run_clap_host()),
@@ -109,18 +127,28 @@ fn main() {
     );
     gpui_kit::application()
         .with_assets(app_assets::FoilAssets)
-        .run(|cx| {
-            let settings = cx.background_spawn(async {
-                preferences::Preferences::load(
-                    dirs::config_dir().map(|dir| dir.join("Foil").join("settings.json")),
+        .run(move |cx| {
+            let settings = cx.background_spawn(async move {
+                let config = dirs::config_dir().map(|dir| dir.join("Foil"));
+                let packs = dirs::data_local_dir().map(|dir| dir.join("Foil").join("extensions"));
+                let preferences = preferences::Preferences::load(
+                    config.as_ref().map(|dir| dir.join("settings.json")),
                     sys_locale::get_locale().as_deref(),
-                )
-                .with_packs(dirs::data_local_dir().map(|dir| dir.join("Foil").join("extensions")))
+                );
+                let extensions =
+                    extensions::ExtensionStartup::load(config, packs.as_deref(), safe_mode);
+                let preferences = if safe_mode {
+                    preferences
+                } else {
+                    preferences.with_packs(packs)
+                };
+                (preferences, extensions)
             });
             cx.spawn(async move |cx| {
-                let preferences = settings.await;
+                let (preferences, extensions) = settings.await;
                 let open = cx.update(|cx| {
                     cx.set_global(preferences);
+                    extensions.install(cx);
                     if let Err(error) = initialize(cx) {
                         eprintln!("Foil could not start: {error:#}");
                         cx.quit();
@@ -139,7 +167,11 @@ fn main() {
                 handle.update(cx, |_, window, cx| {
                     view.update(cx, |app, cx| {
                         app.sweep_exports(cx);
-                        app.report_missing_pack(cx);
+                        if !safe_mode {
+                            app.report_missing_pack(cx);
+                            app.start_policy_watch(window, cx);
+                            app.reconcile_shortcuts();
+                        }
                         app.offer_startup_recovery(window, cx);
                         app.start_external_tools(window, cx);
                     });

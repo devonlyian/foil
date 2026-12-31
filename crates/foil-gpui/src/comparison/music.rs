@@ -6,20 +6,24 @@ use std::{
 
 use foil_audio::{AuditionRate, AuditionSide, AuditionState as Playback, AuditionStatus};
 use foil_project::{
-    review::music::{
-        self as diff, ChangeSide, ComparisonCacheKey, ComparisonMode, ComparisonSideKey,
-        ComparisonVersion, MusicChange, MusicChangeKey, MusicRange, MusicValue,
+    review::{
+        music::{
+            self as diff, ChangeSide, ComparisonCacheKey, ComparisonMode, ComparisonSideKey,
+            ComparisonVersion, MusicChange, MusicChangeKey, MusicRange, MusicValue,
+        },
+        proposal::{EditProposal, GroupId, ProposalRow},
     },
     session::{
-        ChannelId, ClipId,
+        ChannelId, ClipId, Session,
         editing::Selection,
         versions::{BranchId, CheckpointId, MergePlan, RestoreSource, SongSnapshot},
     },
     time::{MIDI_PPQ, TempoMap, Time},
 };
+use uuid::Uuid;
 
 use super::{merge::MergeReview, music_copy as copy, *};
-use crate::messages::{Locale, Message, Notice};
+use crate::messages::{Locale, Message, Notice, assistant as assistant_copy};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HistorySource {
@@ -27,8 +31,8 @@ pub(super) enum HistorySource {
     Branch(BranchId),
 }
 
-/// In Assistant review, pass all proposal rows, including the unchecked ones,
-/// but give B only the checked candidate. In History, B is the whole working mix
+/// In Assistant and extension review, pass all proposal rows, including the unchecked
+/// ones, but give B only the checked candidate. In History, B is the whole working mix
 /// and checks only choose what to restore from A.
 pub(crate) struct ComparisonInput {
     key: ComparisonCacheKey,
@@ -38,6 +42,8 @@ pub(crate) struct ComparisonInput {
     preview_rows: Option<BTreeMap<MusicChangeKey, MusicChange>>,
     history: Option<HistorySource>,
     merging: bool,
+    /// The tool request that owns this comparison; `None` for the Assistant and History.
+    extension_request: Option<Uuid>,
 }
 
 impl ComparisonInput {
@@ -55,7 +61,92 @@ impl ComparisonInput {
             preview_rows: None,
             history: None,
             merging: false,
+            extension_request: None,
         }
+    }
+
+    /// A and B of an edit proposal, with B holding the checked groups. Also returns B
+    /// and the rows that separate it from A. `preview_generation` must change whenever
+    /// B is built again, so that earlier listening does not count for it.
+    pub(crate) fn proposal(
+        session: &Session,
+        proposal: &EditProposal,
+        checked: &BTreeSet<GroupId>,
+        rows: Arc<[MusicChange]>,
+        preview_generation: u64,
+        rate_hz: u32,
+    ) -> Result<(Self, Session, Vec<ProposalRow>), Notice> {
+        let a = proposal.base().clone();
+        let (candidate, preview_rows) = proposal.preview_with(checked).map_err(|error| {
+            crate::messages::notice!(crate::messages::clip_edit::edit_error, cause = error => ref)
+        })?;
+        let b = candidate.song_snapshot();
+        let affected = preview_rows
+            .iter()
+            .map(|row| row.change())
+            .filter(|change| change.key() != MusicChangeKey::Tempo)
+            .flat_map(MusicChange::affected_tracks)
+            .collect();
+        let checked_rows = proposal
+            .groups()
+            .iter()
+            .filter(|group| checked.contains(&group.id()))
+            .flat_map(|group| group.rows())
+            .map(|row| row.change().key())
+            .collect();
+        let pulses = proposal.scope().request().pulses();
+        let tempo = if a.clips().is_empty() {
+            b.tempo()
+        } else {
+            a.tempo()
+        };
+        let at = |pulse| {
+            tempo
+                .time_at_pulse(pulse)
+                .map_err(|_| Notice::from(assistant_copy::INVALID_SCOPE))
+        };
+        let time = at(pulses.start)?..at(pulses.end)?;
+        let book = session.versions();
+        let branch = book.active_branch();
+        let working = ComparisonVersion::Working {
+            origin: session.origin(),
+            revision: session.revision(),
+        };
+        let preview = ComparisonVersion::Preview {
+            request_id: proposal.scope().request().request_id(),
+            revision: preview_generation,
+        };
+        let mut key = ComparisonCacheKey::new(
+            book.project_id(),
+            ComparisonSideKey::new(branch, working, &a),
+            ComparisonSideKey::new(branch, preview, &b),
+            MusicRange::new(time, Some(pulses)),
+            affected,
+            rate_hz,
+            ComparisonMode::Context,
+        );
+        key.checked = checked_rows;
+        let labels = [
+            book.current().name().to_owned().into(),
+            book.current().name().to_owned().into(),
+        ];
+        let projected = preview_rows
+            .iter()
+            .map(|row| (row.id().original_key(), row.change().clone()))
+            .collect();
+        let input = Self::new(key, [a, b], labels, rows).with_preview_rows(projected);
+        Ok((input, candidate, preview_rows))
+    }
+
+    /// A and B as this comparison renders them.
+    pub(crate) fn songs(&self) -> &[SongSnapshot; 2] {
+        &self.songs
+    }
+
+    /// Gives the comparison to one tool request instead of the Assistant.
+    pub(crate) fn with_extension(mut self, request: Uuid) -> Self {
+        self.extension_request = Some(request);
+        self
     }
 
     /// Rows of the checked candidate, keyed by the stable original review row.
@@ -520,7 +611,12 @@ impl FoilApp {
         input: super::ComparisonInput,
         cx: &mut Context<Self>,
     ) {
-        let assistant_owned = self.assistant_owns_comparison();
+        // Only a rebuilt candidate of the same proposal owner keeps anything of the old one.
+        let same_owner = self.comparison.music.as_ref().is_some_and(|old| {
+            old.history.is_none()
+                && input.history.is_none()
+                && old.input.extension_request == input.extension_request
+        });
         if input.history.is_none() {
             let book = self.session.versions();
             let active = book.active_branch();
@@ -533,7 +629,7 @@ impl FoilApp {
                         revision: self.session.revision(),
                     });
             if !verified {
-                if assistant_owned {
+                if same_owner {
                     self.clear_music_comparison(cx);
                     cx.notify();
                 }
@@ -543,8 +639,8 @@ impl FoilApp {
         let mut review = MusicComparison::new(input, self);
         if let Some(old) = self.comparison.music.take() {
             // A new checked subset retains review navigation and A/B intent;
-            // replacing a History comparison with Assistant (or vice versa) does not.
-            if assistant_owned && review.history.is_none() && old.origin == review.origin {
+            // replacing the comparison of another owner does not.
+            if same_owner && old.origin == review.origin {
                 review.list = old.list;
                 review.located = old.located;
                 review.solo = old.solo;
@@ -564,7 +660,39 @@ impl FoilApp {
     }
 
     pub(crate) fn assistant_owns_comparison(&self) -> bool {
-        self.has_music_comparison() && !self.music_history_open()
+        self.comparison
+            .music
+            .as_ref()
+            .is_some_and(|music| music.history.is_none() && music.input.extension_request.is_none())
+    }
+
+    pub(crate) fn extension_owns_comparison(&self, request: Uuid) -> bool {
+        self.comparison
+            .music
+            .as_ref()
+            .is_some_and(|music| music.input.extension_request == Some(request))
+    }
+
+    /// Why a proposal shown in the comparison cannot be applied by what is heard now.
+    /// The caller checks first that the comparison is its own.
+    pub(crate) fn proposal_audition_blocked(
+        &self,
+        master_muted: bool,
+        audible: bool,
+        tracks: &BTreeSet<ChannelId>,
+    ) -> Option<Notice> {
+        if master_muted {
+            return Some(assistant_copy::MASTER_MUTED.into());
+        }
+        if !audible
+            || self
+                .comparison_solo_track()
+                .is_some_and(|solo| tracks.iter().any(|&track| track != solo))
+        {
+            return Some(assistant_copy::TARGET_EXCLUDED.into());
+        }
+        self.comparison_audition_issue()
+            .or_else(|| (!self.comparison_heard_b()).then(|| assistant_copy::HEAR_B.into()))
     }
 
     pub(crate) fn comparison_solo_track(&self) -> Option<ChannelId> {

@@ -15,7 +15,9 @@ ALLOWED_ROLES = {
     "foil-registry": (),
     "foil-audio": ("foil-project", "foil-dsp", "foil-registry"),
     "foil-ai": ("foil-project", "foil-registry"),
-    "foil-gpui": LOWER_ROLES,
+    "foil-extensions": ("foil-registry",),
+    "foil-extension-host": ("foil-extensions", "foil-registry"),
+    "foil-gpui": LOWER_ROLES + ("foil-extensions", "foil-extension-host"),
     "foil-cli": LOWER_ROLES,
 }
 DEPENDENCY_TABLES = (

@@ -10,6 +10,7 @@ use super::{
 use crate::time::{MeterChange, TempoMap, TempoPoint, TempoRate, Transition};
 
 mod mix;
+mod transpose;
 
 fn instrument(name: &str) -> MidiOp {
     MidiOp::AddTrack {

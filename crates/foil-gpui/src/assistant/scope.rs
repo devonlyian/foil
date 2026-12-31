@@ -333,14 +333,7 @@ impl ScopeForm {
             })
             .map(|clip| clip.id())
             .collect::<BTreeSet<_>>();
-        let mut locked_events = self.locked_events.clone();
-        if self.protect_last {
-            locked_events.extend(
-                last_onset_notes(session, &clips, pulses.clone())
-                    .into_iter()
-                    .map(|(_, note, _)| note.id),
-            );
-        }
+        let locked_events = self.locked_events_in(session, &clips, pulses.clone());
         let current = replaceable_tempo(session)
             .filter(|_| self.tempo_explicit && matches!(self.target, Target::New));
         let tempo = if let Some(current) = current {
@@ -373,6 +366,24 @@ impl ScopeForm {
             locked_clips: self.locked_clips.clone(),
             locked_events,
         })
+    }
+
+    /// The locked events of a target, including its last notes if they are protected.
+    fn locked_events_in(
+        &self,
+        session: &Session,
+        clips: &BTreeSet<ClipId>,
+        pulses: Range<u64>,
+    ) -> BTreeSet<EventId> {
+        let mut locked = self.locked_events.clone();
+        if self.protect_last {
+            locked.extend(
+                last_onset_notes(session, clips, pulses)
+                    .into_iter()
+                    .map(|(_, note, _)| note.id),
+            );
+        }
+        locked
     }
 
     pub(super) fn limits(&self, cx: &App) -> Result<Limits, Notice> {
@@ -413,6 +424,21 @@ pub(super) fn empty_project(session: &Session) -> bool {
 }
 
 impl FoilApp {
+    /// An extension's scope over `request`, holding the same locks as the Assistant's.
+    pub(crate) fn extension_scope(&self, request: RequestScope, may_propose: bool) -> EditScope {
+        let form = &self.assistant.scope;
+        let events = form.locked_events_in(&self.session, request.clips(), request.pulses());
+        EditScope::new(
+            request,
+            may_propose.then_some(ProposalOperation::EditEvents),
+        )
+        .with_locks(
+            form.locked_tracks.iter().copied(),
+            form.locked_clips.iter().copied(),
+            events,
+        )
+    }
+
     pub(super) fn assistant_scope_selection(
         &mut self,
         window: &mut Window,

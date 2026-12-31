@@ -9,6 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = (
+    "foil-extensions", "foil-extension-host",
     "foil-project", "foil-dsp", "foil-registry", "foil-audio", "foil-ai", "foil-gpui", "foil-cli",
 )
 NORMAL_AND_DEV_KIT = """
@@ -95,8 +96,12 @@ foil-registry.workspace = true
 project.workspace = true
 foil-registry.workspace = true
 """,
+                "foil-extensions": "[dependencies]\nfoil-registry.workspace = true",
+                "foil-extension-host": "[dependencies]\nfoil-extensions.workspace = true",
                 "foil-gpui": """
 [dependencies]
+foil-extensions.workspace = true
+foil-extension-host.workspace = true
 foil-ai.workspace = true
 foil-audio.workspace = true
 """,
@@ -110,11 +115,31 @@ foil-audio.workspace = true
 project = { package = "foil-project", path = "crates/foil-project" }
 foil-dsp = { path = "crates/foil-dsp" }
 foil-registry = { path = "crates/foil-registry" }
+foil-extensions = { path = "crates/foil-extensions" }
+foil-extension-host = { path = "crates/foil-extension-host" }
 foil-ai = { path = "crates/foil-ai" }
 foil-audio = { path = "crates/foil-audio" }
 """,
         )
         self.assert_allowed(result)
+
+    def test_extension_boundaries_through_build_helpers(self):
+        for source, target in (
+            ("foil-extensions", "foil-project"),
+            ("foil-extension-host", "foil-project"),
+            ("foil-ai", "foil-extension-host"),
+            ("foil-cli", "foil-extension-host"),
+            ("foil-extensions", "foil-extension-host"),
+            ("foil-cli", "foil-extensions"),
+            ("foil-audio", "foil-extensions"),
+            ("foil-ai", "foil-extensions"),
+        ):
+            with self.subTest(source=source, target=target):
+                result = self.check({
+                    source: '[build-dependencies]\nhelper = { path = "../helper" }',
+                    "helper": f'[dependencies]\n{target} = {{ path = "../{target}" }}',
+                })
+                self.assert_rejected(result, f"{source} -> helper -> {target}")
 
     def test_missing_lint_inheritance(self):
         result = self.check(without_lints=("foil-registry",))

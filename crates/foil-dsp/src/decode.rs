@@ -54,6 +54,26 @@ pub fn decode<W: Write + Seek>(
     max_seconds: u64,
     cancelled: impl Fn() -> bool,
 ) -> Result<W, DecodeError> {
+    decode_tolerating(source, sink, max_seconds, cancelled, MAX_DAMAGED_PACKETS)
+}
+
+/// Like [`decode`], but refuses a file with even one damaged packet.
+pub fn decode_strict<W: Write + Seek>(
+    source: File,
+    sink: W,
+    max_seconds: u64,
+    cancelled: impl Fn() -> bool,
+) -> Result<W, DecodeError> {
+    decode_tolerating(source, sink, max_seconds, cancelled, 0)
+}
+
+fn decode_tolerating<W: Write + Seek>(
+    source: File,
+    sink: W,
+    max_seconds: u64,
+    cancelled: impl Fn() -> bool,
+    max_damaged_packets: usize,
+) -> Result<W, DecodeError> {
     let stream = MediaSourceStream::new(Box::new(source), MediaSourceStreamOptions::default());
     let mut format = symphonia::default::get_probe()
         .probe(
@@ -95,7 +115,7 @@ pub fn decode<W: Write + Seek>(
         }
         let audio = match decoder.decode(&packet) {
             Ok(audio) => audio,
-            Err(Error::DecodeError(_)) if damaged_packets < MAX_DAMAGED_PACKETS => {
+            Err(Error::DecodeError(_)) if damaged_packets < max_damaged_packets => {
                 damaged_packets += 1;
                 continue;
             }
@@ -224,5 +244,20 @@ mod tests {
             decode(source, Cursor::new(Vec::new()), 1, || true),
             Err(DecodeError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn strict_decoding_refuses_a_damaged_packet_that_decode_skips() {
+        let mut bytes = MP3.to_vec();
+        bytes[8_567..8_867].fill(0xff);
+        assert!(decode_bytes(&bytes, 2).is_ok());
+        for (bytes, damaged) in [(&bytes[..], true), (MP3, false), (FLAC, false)] {
+            let mut source = tempfile::tempfile().unwrap();
+            source.write_all(bytes).unwrap();
+            source.rewind().unwrap();
+            let strict = decode_strict(source, Cursor::new(Vec::new()), 2, || false);
+            assert_eq!(matches!(strict, Err(DecodeError::Damaged(_))), damaged);
+            assert_eq!(strict.is_err(), damaged);
+        }
     }
 }

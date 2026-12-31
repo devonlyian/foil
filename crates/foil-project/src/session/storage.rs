@@ -36,6 +36,7 @@ const RECORDINGS_DIR: &str = "recordings";
 const RENDERS_DIR: &str = "renders";
 
 mod fx;
+pub mod live;
 mod timing;
 mod versions;
 pub use fx::ChannelRef;

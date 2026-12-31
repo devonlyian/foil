@@ -8,6 +8,7 @@ mod device;
 mod engine;
 mod export;
 mod instrument;
+pub mod live;
 mod mastering;
 mod midi;
 mod monitor;

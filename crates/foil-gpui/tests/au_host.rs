@@ -3,6 +3,7 @@
 use std::{f32::consts::TAU, path::Path, process::Command, sync::Arc};
 
 use foil_audio::CallbackAllocator;
+use foil_audio::live::{Installation, installation};
 use foil_audio::{
     AudioEngine, AuditionCache, AuditionError, AuditionJob, BufferChoice, EffectFailureKind,
     EffectSlotState, EngineStatus, ExportDepth, ExportError, ExportJob, ExportRange,
@@ -3344,4 +3345,19 @@ fn tempo_map_positions_reach_audio_unit_blocks() {
     };
     let held = at(stopped, 49_000);
     assert_eq!((held.sample_position, held.beat), (192_000., 8.));
+}
+
+#[test]
+fn live_slots_report_an_audio_unit_of_another_version() {
+    plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app"))).unwrap();
+    let components = plugin::enumerate().unwrap();
+    let delay = find(&components, &[*b"dely"]);
+    assert_eq!(
+        installation(&delay.key, &components),
+        Installation::Installed(delay.key.clone())
+    );
+    assert_eq!(
+        installation(&other_version(delay).key, &components),
+        Installation::VersionMismatch(delay.key.clone())
+    );
 }

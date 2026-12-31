@@ -96,6 +96,7 @@ impl AudioEngine {
 
     /// Starts listening on the existing output, saving the normal transport until Close.
     pub fn start_audition(&mut self, pair: AuditionPair, looping: bool) -> Result<(), AudioError> {
+        self.require_no_live()?;
         self.require_no_recording()?;
         let client = &mut self.client;
         let signals = &client.signals;

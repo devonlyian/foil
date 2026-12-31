@@ -16,6 +16,10 @@ static ALLOCATOR: foil_audio::CallbackAllocator = foil_audio::CallbackAllocator;
 use foil_audio::{
     AudioEngine, BufferChoice, EffectFailureKind, EffectSlotState, EngineStatus, ExportDepth,
     ExportError, ExportJob, ExportRange, ExportSettings, ManualOutput, MidiMessage, PrintJob,
+    live::{
+        EditorEvent, LiveAudioError, LiveCommand, LiveEditor, LiveMix, LivePlayback, PreparedSong,
+        VocalError,
+    },
     plugin::{
         self, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent, Transport, UnitSpec,
     },
@@ -29,9 +33,11 @@ use foil_project::{
         },
         editing::{ClipEdit, Operation},
         effects::BuiltInEffect,
+        live::{LiveChange, LiveSet},
         midi::{MidiClipInput, MidiEdit, MidiOp, NoteInput},
         print::{PrintEdit, PrintKind, PrintPlan, Tail},
         routing::{ParameterValues, PluginKey, PluginState, RoutingEdit, RoutingOp},
+        storage::live::LiveFile,
     },
     time::Time,
 };
@@ -39,6 +45,8 @@ use foil_project::{
 #[path = "clap_fixture/bundle.rs"]
 mod bundle;
 use bundle::install;
+#[path = "clap_fixture/live_rig.rs"]
+mod live_rig;
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 256;
@@ -1793,4 +1801,132 @@ fn tempo_map_transport_reaches_a_clap_plugin_in_its_process() {
         );
     }
     worker.close().unwrap();
+}
+
+#[test]
+fn live_editor_returns_what_the_window_changed_under_the_installed_version() {
+    setup();
+    let saved = PluginState::new(key(GAIN, "0.9.0"), "Gain", gain_state(0.25, 0.));
+    let mut editor = LiveEditor::open(&saved, config(false)).unwrap();
+    let opened = wait_for(|| editor.poll());
+    assert!(matches!(opened, EditorEvent::Opened), "{opened:?}");
+    // Longer than the view and the host wait before they report a change.
+    let start = Instant::now();
+    wait_for(|| (start.elapsed() > Duration::from_millis(600)).then_some(()));
+    editor.finish();
+    let EditorEvent::Finished {
+        unit,
+        latency_seconds,
+    } = wait_for(|| editor.poll())
+    else {
+        panic!("the window did not finish")
+    };
+    assert_eq!(unit.key(), &key(GAIN, "1.2.3"));
+    assert_eq!(*unit.state(), gain_state(0.25, 480.));
+    assert_eq!((latency_seconds * f64::from(RATE)).round(), 480.);
+    assert!(editor.poll().is_none());
+}
+
+#[test]
+fn live_editor_fails_without_the_plugin() {
+    setup();
+    let saved = PluginState::new(key("org.foil.fixture.absent", "1"), "Absent", Arc::from([]));
+    let mut editor = LiveEditor::open(&saved, config(false)).unwrap();
+    let event = wait_for(|| editor.poll());
+    assert!(matches!(event, EditorEvent::Failed(_)), "{event:?}");
+}
+
+fn half_gain(latency: f64) -> PluginState {
+    PluginState::new(key(GAIN, "1.2.3"), "Gain", gain_state(0.5, latency))
+}
+
+#[test]
+fn live_external_inserts_run_in_series_and_talk_bypasses_them() {
+    setup();
+    let song = live_rig::song(vec![half_gain(0.), half_gain(0.)]);
+    let inserts: Vec<_> = song.preset().inserts().iter().map(|slot| slot.id).collect();
+    let mut rig = live_rig::Rig::new(&song);
+    let through = rig.level(200);
+    let status = rig.status();
+    assert!(!status.vocal_failed);
+    let slots: Vec<_> = status.slots.iter().map(|(id, _)| *id).collect();
+    assert_eq!(slots, inserts);
+    assert!(status.slots.iter().all(|(_, slot)| slot.dropouts == 0));
+
+    rig.handle.set_talk(true);
+    let talk = rig.level(100);
+    assert!(talk > 0.1, "{talk}");
+    assert!((through - talk * 0.25).abs() < 1e-3, "{through} / {talk}");
+
+    // A bypassed insert leaves the chain at once, without preparing it again.
+    rig.handle.set_talk(false);
+    let preset = song.preset();
+    let scene = preset.scene(preset.initial_scene()).unwrap();
+    let mut mix = LiveMix::scene(1, preset, scene);
+    mix.bypass = 1;
+    rig.submit(LiveCommand::Mix(mix));
+    let bypassed = rig.level(200);
+    assert!((bypassed - talk * 0.5).abs() < 1e-3, "{bypassed} / {talk}");
+}
+
+#[test]
+fn live_results_for_an_earlier_cue_are_dropped() {
+    setup();
+    let song = live_rig::song(vec![half_gain(0.)]);
+    let mut rig = live_rig::Rig::new(&song);
+    rig.cue(&song, 2, true);
+    rig.level(20);
+    let voice = rig.level(100);
+    rig.attach(&song, 1, 0.5);
+    rig.submit(LiveCommand::Play);
+    let after = rig.level(100);
+    let status = rig.status();
+    assert_eq!(status.generation, 2);
+    assert_eq!(status.state, LivePlayback::Empty);
+    assert!((after - voice).abs() < 1e-3, "{after} / {voice}");
+}
+
+#[test]
+fn live_set_keeps_each_slot_settings_of_the_same_plugin() {
+    setup();
+    let folder = tempfile::tempdir().unwrap();
+    let song = live_rig::song(vec![half_gain(0.), {
+        PluginState::new(key(GAIN, "1.2.3"), "Gain", gain_state(1., 0.))
+    }]);
+    let mut set = LiveSet::new("Set").unwrap();
+    let mut file = LiveFile::create(&folder.path().join("Set"), &set).unwrap();
+    set.execute(LiveChange::Add(vec![song.clone()])).unwrap();
+    file.save(&set).unwrap();
+    let path = file.path().to_owned();
+    drop(file);
+
+    let (_file, reopened) = LiveFile::open(&path).unwrap();
+    let saved = &reopened.songs()[0];
+    assert_eq!(saved.preset().inserts(), song.preset().inserts());
+    let mut rig = live_rig::Rig::new(saved);
+    let through = rig.level(200);
+    rig.handle.set_talk(true);
+    let talk = rig.level(100);
+    assert!((through - talk * 0.5).abs() < 1e-3, "{through} / {talk}");
+}
+
+#[test]
+fn live_rack_over_the_latency_budget_names_each_slot_and_is_refused() {
+    setup();
+    let song = live_rig::song(vec![half_gain(480.), half_gain(480.)]);
+    let prepared = PreparedSong::prepare(
+        &song,
+        1,
+        live_rig::RATE,
+        live_rig::QUANTUM,
+        true,
+        &[],
+        &plugin::Cancellation::default(),
+    );
+    let Err(LiveAudioError::Vocal(VocalError::Budget { slots, .. })) = prepared else {
+        panic!("a rack beyond 30 ms was prepared")
+    };
+    let inserts: Vec<_> = song.preset().inserts().iter().map(|slot| slot.id).collect();
+    assert_eq!(slots.iter().map(|(id, _)| *id).collect::<Vec<_>>(), inserts);
+    assert!(slots.iter().all(|&(_, frames)| frames >= 480));
 }

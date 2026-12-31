@@ -13,6 +13,7 @@ use rtrb::{Consumer, Producer, PushError};
 
 use crate::{
     MAX_BUSES, MAX_TRACKS, MasterMix, MixSlot, MixState, TrackMix,
+    engine::LiveSink,
     midi::{MIDI_BLOCK_EVENTS, MidiBlock, MidiOutput, MidiRenderer, MidiSignals},
     preview::{PreviewGate, PreviewRender},
     recording::{
@@ -1462,7 +1463,7 @@ pub(crate) struct RenderSetup {
     pub(crate) midi: Box<MidiRenderer>,
 }
 
-struct Click {
+pub(crate) struct Click {
     sounds: ClickSounds,
     samples: [f32; BLOCK_FRAMES],
     tail: Option<(bool, usize)>,
@@ -1470,7 +1471,7 @@ struct Click {
 }
 
 impl Click {
-    fn new(rate_hz: u32) -> Self {
+    pub(crate) fn new(rate_hz: u32) -> Self {
         Self {
             sounds: ClickSounds::new(rate_hz),
             samples: [0.; BLOCK_FRAMES],
@@ -1479,7 +1480,7 @@ impl Click {
         }
     }
 
-    fn block(
+    pub(crate) fn block(
         &mut self,
         grid: &BeatGrid,
         first: u64,
@@ -1550,6 +1551,8 @@ pub(crate) struct Renderer {
     midi_committed_generation: u64,
     fallback_ns: Option<i64>,
     previous_playback_ns: Option<i64>,
+    /// A Live stream plays this instead of the arrangement.
+    live: Option<LiveSink>,
 }
 
 impl Renderer {
@@ -1588,12 +1591,20 @@ impl Renderer {
             midi_committed_generation: 0,
             fallback_ns: None,
             previous_playback_ns: None,
+            live: None,
         }
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn pump_effects(&mut self) -> bool {
+        if let Some(live) = &mut self.live {
+            return live.pump_effects();
+        }
         self.setup.as_mut().is_some_and(|setup| setup.graphs.pump())
+    }
+
+    pub(crate) fn set_live(&mut self, live: LiveSink) {
+        self.live = Some(live);
     }
 
     pub(crate) fn set_preview(&mut self, preview: PreviewRender) {
@@ -1888,6 +1899,10 @@ impl Renderer {
         out.fill(silence);
         if channels < 2 {
             self.pause_monitor();
+            return;
+        }
+        if let Some(live) = &mut self.live {
+            live.render_into(out, channels, silence, convert, &self.signals);
             return;
         }
         let frames = out.len() / channels;

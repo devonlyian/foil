@@ -9,6 +9,7 @@ use std::{
 
 use foil_audio::{
     MidiMessage,
+    live::{EditorEvent, LiveCommand, LiveEditor, LivePlayback},
     plugin::{
         self, Cancellation, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent,
         PluginKind, ScanMode, Transport, UnitSpec,
@@ -19,6 +20,8 @@ use foil_project::session::routing::{PluginKey, PluginState};
 #[path = "clap_fixture/bundle.rs"]
 mod bundle;
 use bundle::install;
+#[path = "clap_fixture/live_rig.rs"]
+mod live_rig;
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 256;
@@ -787,4 +790,80 @@ fn tempo_map_transport_reaches_a_vst3_plugin_in_its_process() {
         );
     }
     worker.close().unwrap();
+}
+
+#[test]
+fn live_editor_returns_what_the_window_changed() {
+    setup();
+    let saved = PluginState::new(key(GAIN, false), "Gain", Arc::from([]));
+    let mut editor = LiveEditor::open(&saved, config(false)).unwrap();
+    let opened = wait_for(|| editor.poll());
+    assert!(matches!(opened, EditorEvent::Opened), "{opened:?}");
+    // Longer than the host waits before it reports a change.
+    let start = Instant::now();
+    wait_for(|| (start.elapsed() > Duration::from_millis(600)).then_some(()));
+    editor.finish();
+    let EditorEvent::Finished { unit: edited, .. } = wait_for(|| editor.poll()) else {
+        panic!("the window did not finish")
+    };
+    let mut restored = worker(&[UnitSpec::from(&edited)]);
+    let input = signal(BLOCK);
+    assert_eq!(process(&mut restored, &input).unwrap(), scaled(&input, 0.5));
+    restored.close().unwrap();
+}
+
+/// A gain insert that the fixture ends or stalls on its first block, by its mode.
+fn faulty(mode: f64) -> PluginState {
+    PluginState::new(key(GAIN, false), "Gain", Arc::from([])).with_own(Arc::from([(MODE, mode)]))
+}
+
+#[test]
+fn live_crash_mutes_the_song_voice_but_not_the_backing_or_talk() {
+    setup();
+    let song = live_rig::song(vec![faulty(3.)]);
+    let mut rig = live_rig::Rig::new(&song);
+    rig.attach(&song, 1, 0.5);
+    let failed = wait_for(|| {
+        rig.level(1);
+        let status = rig.status();
+        status.vocal_failed.then_some(status)
+    });
+    assert!(failed.slots[0].1.failure.is_some());
+    assert_eq!(rig.level(50), 0.);
+
+    rig.submit(LiveCommand::Play);
+    let backing = rig.level(100);
+    assert!((backing - 0.5).abs() < 1e-3, "{backing}");
+    assert_eq!(rig.status().state, LivePlayback::Playing);
+    rig.handle.set_talk(true);
+    assert!(rig.level(100) > backing + 0.1);
+}
+
+#[test]
+fn live_hung_plugin_never_stalls_the_callback_and_talk_still_works() {
+    setup();
+    let song = live_rig::song(vec![faulty(6.)]);
+    let mut rig = live_rig::Rig::with(&song, false);
+    let started = Instant::now();
+    wait_for(|| {
+        rig.level(1);
+        std::thread::park_timeout(Duration::from_millis(2));
+        rig.status().vocal_failed.then_some(())
+    });
+    // Well before the host's own ten-second limit would have answered.
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(rig.level(50), 0.);
+    rig.handle.set_talk(true);
+    assert!(rig.level(100) > 0.1);
+}
+
+#[test]
+fn live_output_stays_under_the_limiter_ceiling() {
+    setup();
+    let song = live_rig::song(Vec::new());
+    let mut rig = live_rig::Rig::new(&song);
+    rig.attach(&song, 1, 1.5);
+    rig.submit(LiveCommand::Play);
+    let peak = rig.level(100);
+    assert!(peak > 0.8 && peak <= 0.945, "{peak}");
 }

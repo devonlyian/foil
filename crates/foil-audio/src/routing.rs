@@ -22,6 +22,7 @@ use built_in::BuiltIn;
 mod curves;
 mod editor;
 mod realtime;
+pub(crate) mod vocal;
 use curves::BlockCurves;
 pub(crate) use curves::{CurveTable, DeviceCurves, compensated};
 pub(crate) use editor::{EditorAction, EditorControl, EditorTag, answer};

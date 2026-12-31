@@ -2,7 +2,7 @@
 
 > **Foil is an open-source desktop DAW where musicians compose, arrange, record, mix and master with AI in the same project they play and edit by hand.** They can audition an AI-generated version alongside the original and keep just the bars or settings they like.
 
-This document defines product goals and release criteria, not the current implementation. **Windows and macOS are equally required from the first release.** Foil uses Rust and GPUI Kit. The features of the original live vocal host remain available in the **Live** workspace within the same project.
+This document defines product goals and release criteria, not the current implementation. **Windows and macOS are equally required from the first release.** Foil uses Rust and GPUI Kit. The current Live Set is an independent monitor-only document. Pinned project arrangements and broadcasting remain separate release goals.
 
 ## 1. Product goals and scope
 
@@ -37,20 +37,20 @@ The first stable release should let one person finish a song and perform it live
 | Record | Record three vocal takes, then choose the first for the verse and the third for the chorus. | Create one comp while preserving all three takes. The user can restore just the vocal from a previous version. |
 | Mix | “The vocal gets buried in the backing. Soften the harsh highs but keep the breath sounds.” | Analyze masking, resonances and sibilance in the selection. The user can audition the vocal EQ and backing changes separately and apply only the EQ. |
 | Master | “Use a little less bass than the reference. Get it ready for streaming.” | Provide targets, measurements, a mastering chain and loudness-matched comparisons. Tag the approved version and export a WAV and stems. |
-| Perform live | Switch to Live in the same song and sing the lead. | Exclude the recorded lead vocal from monitoring and broadcast and use the live input. Click and chat are audible only in the headphones. The production mix stays intact. |
+| Perform live | Export a backing without the lead vocal, add it to a Live Set and select the song. | Load the vocal preset without starting playback. Play starts the copied backing. The production mix stays intact. |
 
 ## 3. DAW workspaces and tools
 
-### 3.1. Four views of one project
+### 3.1. Production views and the performance document
 
 | Workspace | Primary tasks | Retained state |
 |---|---|---|
 | **Arrange** | Multitrack timeline, recording, piano roll, audio editing, song structure and automation | Track and clip IDs, tempo map, selection and playhead position |
 | **Mix** | Channel strips, inserts, sends, buses, sidechains, meters and analysis | The same devices, parameters and automation as Arrange |
 | **Master** | Edit the mastering chain, compare references, measure the final result and export | Mastering settings separate from the source mix, and the output version |
-| **Live** | Play backing tracks, process live input, separate monitoring from broadcast and switch scenes | Scenes, beat corrections, transposition and live mixes stored separately on top of a pinned arrangement snapshot |
+| **Live** | Choose a song, play its backing and switch vocal presets and scenes | An independent `.foil-live` set, copied audio, per-song settings and one shared Talk preset |
 
-Assistant and History show the active workspace's base version and selection. In Live, they use the arrangement pinned to the Live set, not the latest Arrange working copy. Switching views alone must not change the sound, apply unapproved edits or start a broadcast. Enabling Live output is a separate action.
+Assistant and History belong to the production project. Switching views must not change the sound, apply edits or acquire devices. Live takes the monitor output only on Play or explicit microphone activation.
 
 ### 3.2. Composition and arrangement
 
@@ -158,6 +158,14 @@ Whenever placement, time stretching or connections change, recheck routing cycle
 
 ## 6. Live — vocals, backing and broadcast
 
+### Current scope: independent Live Set
+
+A set has up to 256 entries. Copy selected WAV, MP3 and FLAC files into the set folder and deduplicate by SHA-256. Repeated entries share beat and key corrections but not transposition, loops, vocal presets or scenes. Save neither the device mapping nor runtime switches. The set cannot import a `.foil` project, follow a branch, record or feed Out B.
+
+**Live Set acceptance (separate from AC-17):** Select A without playing, then press Play. Switch Talk on and off without interrupting the backing. With looping off, EOF leaves A and its last scene selected at zero. Choosing B during A fades out A’s backing over 20 ms and loads B’s starting scene without starting B. Do not prefetch, queue or automatically select another song. Pause alone keeps position. Talk works without a song, persists across selection and returns to the selected song’s last scene, or silence if none. It cannot enable input or release Panic.
+
+Use 44.1 or 48 kHz and fixed blocks of 32, 64, 128 or 256 frames. Cap vocal processing including limiter at 30 ms; the 50 ms round-trip target requires actual device measurements. The following routing and arrangement goals extend beyond this monitor-only scope.
+
 ### 6.1. Routing and performance
 
 | Path | Behavior |
@@ -177,7 +185,7 @@ One fader bank edits either Monitor or Broadcast. **Changing the editing target 
 - **Panic** mutes every output without waiting for AI or UI work. Device reconnection, scene changes and Undo must not clear it. Only the user can resume output. Place a −0.5 dBTP safety limiter at the end of the live output chain and verify actual latency and output peaks.
 - Exclude lookahead and linear-phase devices that exceed the latency budget from the live monitor path and show why. Leave the production chain untouched. Play AI comparisons only in the monitor mix. Applying a change to broadcast requires separate user approval.
 
-### 6.2. Pinning and updating a performance arrangement
+### 6.2. Future project integration: pinning and updating a performance arrangement
 
 - A **Live set** references a specific arrangement snapshot in the same project. Choose a commit or tag, or freeze uncommitted work into a new snapshot. The set does not follow a moving branch or tag. It can use frozen backing stems from that version when needed.
 - Store lead vocal exclusions, scenes, beat grid corrections, transposition and per-output mixes in the set. Recalling a scene does not change the base arrangement. If a track is deleted or the song length changes in Arrange, the existing set only indicates that a new arrangement is available.
@@ -269,7 +277,7 @@ Users can turn frequent edits into commands or install tools and themes made by 
 
 ### 8.4. Visual standards and responsive behavior
 
-Follow the [Foil design guide](design.md) for the current screens. For planned workspaces, including Live, §3, §6 and §8 of this document take precedence. Recording belongs to Arrange. Voice chat is a scene in Live.
+Follow the [Foil design guide](design.md) for the current screens. Recording belongs to Arrange. Talk is a set-wide microphone preset, not a song scene. Broadcast and voice chat are future routing goals.
 
 - On neutral surfaces, use differences in brightness between bars and beats, lane boundaries and the contrast of waveforms and notes to communicate song structure. Limit track colors to header markers and associated clips and show track names alongside them. Distinguish AI change markers from track colors and channel selection.
 - Built-in themes use neutral backgrounds and panels, one blue accent and signal colors reserved for meters and status. Use product spacing tokens based on 4, 8, 16, 24 and 48. Use Plus Jakarta Sans for titles, Pretendard for Korean and Latin body text and JetBrains Mono for numbers in columns and scales. Supply language-specific fallback fonts for missing glyphs. Keep Korean words together and align numbers using fixed-width digits.

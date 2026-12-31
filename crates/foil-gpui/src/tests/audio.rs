@@ -23,6 +23,7 @@ mod editing;
 mod effects;
 mod extensions;
 mod history;
+mod live;
 mod mastering;
 mod music_workflow;
 mod print;

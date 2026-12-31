@@ -229,8 +229,11 @@ impl FoilApp {
         Ok(())
     }
 
-    /// Panic and recording end a run at every stage.
+    /// Panic and recording end a run at every stage. Live owns the output, so nothing runs there.
     fn extension_output_ready(&self) -> Result<(), Notice> {
+        if self.live.visible {
+            return Err(m::NOT_NOW.into());
+        }
         if self
             .audio
             .as_ref()

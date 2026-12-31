@@ -22,6 +22,7 @@ use crate::{
     ProjectPlan, SourceOpener, StructureKey, TrackPlan, default_output,
     device::{self, DeviceStream, Heartbeat},
     frame_at,
+    live::LiveStatus,
     midi::{
         MIDI_QUEUE_CAPACITY, MidiControl, MidiInputRoute, MidiInputSource, MidiMessage, MidiPacket,
         MidiPort, MidiRenderer, enqueue_keyboard,
@@ -59,6 +60,12 @@ use audition::AuditionRequest;
 #[path = "engine/record.rs"]
 mod record;
 use record::{InFlight, InputConnection, RecordingRequest};
+
+#[path = "engine/performance.rs"]
+mod performance;
+pub(crate) use performance::LiveSink;
+pub use performance::{LiveCommand, LiveHandle};
+use performance::{LiveControl, LivePort};
 
 const CONTROL_INTERVAL: Duration = Duration::from_millis(2);
 const METER_CAPACITY: usize = 8;
@@ -134,6 +141,8 @@ pub struct EngineStatus {
     /// arrive without levels, and no frame does not imply disconnection.
     pub meters: Option<MeterFrame>,
     pub last_error: Option<Arc<str>>,
+    /// Set while Live owns the output.
+    pub live: Option<LiveStatus>,
 }
 
 impl EngineStatus {
@@ -141,6 +150,17 @@ impl EngineStatus {
     pub const fn position(&self) -> Time {
         Time::from_ticks(self.position_ticks)
     }
+}
+
+/// The parts of the Live state that are shown as soon as they change.
+fn live_notice(status: &EngineStatus) -> Option<impl PartialEq + '_> {
+    status.live.as_ref().map(|live| {
+        (
+            (live.song, live.generation, live.state),
+            (live.talk, live.talk_held, live.mic_on, live.vocal_failed),
+            (&live.error, &live.input_error, &live.backing_error),
+        )
+    })
 }
 
 fn state_for_gate(gate: Gate, panic: bool, consumed: bool) -> PlaybackState {
@@ -470,6 +490,8 @@ struct Request {
     reuse_layout_change: bool,
     seamless: bool,
     edit_fault: Option<Arc<str>>,
+    /// Live owns the output; the arrangement request above waits, stopped.
+    live: Option<Arc<LivePort>>,
 }
 
 impl Request {
@@ -1741,6 +1763,7 @@ impl AudioEngine {
         note: MidiMessage,
         held: bool,
     ) -> Result<u64, AudioError> {
+        self.require_no_live()?;
         if self.session_mix.as_ref().is_none_or(|binding| {
             binding.mix.structure != project::structure(session)
                 || binding.revision != session.revision()
@@ -1807,6 +1830,7 @@ impl AudioEngine {
     }
 
     fn preview_rate(&self) -> Result<u32, AudioError> {
+        self.require_no_live()?;
         self.require_no_recording()?;
         let signals = &self.client.signals;
         let request = &self.client.request;
@@ -1969,6 +1993,7 @@ impl AudioEngine {
     }
 
     fn install_project(&mut self, session: &Session, mode: InstallMode) -> Result<(), AudioError> {
+        self.require_no_live()?;
         self.require_no_recording()?;
         if self
             .session_mix
@@ -2015,6 +2040,7 @@ impl AudioEngine {
     }
 
     pub fn play(&mut self) -> Result<(), AudioError> {
+        self.require_no_live()?;
         self.require_no_recording()?;
         if self.client.request.audition.is_some() {
             self.stop();
@@ -2025,6 +2051,9 @@ impl AudioEngine {
     }
 
     pub fn stop(&mut self) {
+        if self.client.request.live.is_some() {
+            return;
+        }
         self.clear_midi_notes();
         if self.client.request.recording.is_some() {
             self.stop_recording();
@@ -2035,6 +2064,9 @@ impl AudioEngine {
     }
 
     pub fn seek(&mut self, at: Time) {
+        if self.client.request.live.is_some() {
+            return;
+        }
         if self.client.request.recording.is_some() {
             return;
         }
@@ -2046,6 +2078,7 @@ impl AudioEngine {
     }
 
     pub fn set_loop(&mut self, range: Option<Range<Time>>) -> Result<(), AudioError> {
+        self.require_no_live()?;
         self.require_no_recording()?;
         if self.client.request.audition.is_some() {
             return Err(AudioError::Plan(
@@ -2063,6 +2096,7 @@ impl AudioEngine {
         session: &Session,
         live: Option<(Param, f32)>,
     ) -> Result<(), AudioError> {
+        self.require_no_live()?;
         self.require_no_recording()?;
         let binding = self.session_mix.as_ref().ok_or(AudioError::Empty)?;
         let live = binding.preview(session, live)?;
@@ -2096,6 +2130,7 @@ impl AudioEngine {
         device: DeviceId,
         values: Option<&[(EffectParameter, f32)]>,
     ) -> Result<(), AudioError> {
+        self.require_no_live()?;
         self.require_no_recording()?;
         let binding = self.session_mix.as_ref().ok_or(AudioError::Empty)?;
         if binding.mix.structure != project::structure(session) {
@@ -2116,6 +2151,7 @@ impl AudioEngine {
         device: DeviceId,
         enabled: bool,
     ) -> Result<Arc<EffectMonitor>, AudioError> {
+        self.require_no_live()?;
         self.client.monitor_effect(device, enabled)
     }
 
@@ -2127,6 +2163,7 @@ impl AudioEngine {
         channel: ChannelId,
         enabled: bool,
     ) -> Result<Arc<EffectMonitor>, AudioError> {
+        self.require_no_live()?;
         self.client.monitor_channel(channel, enabled)
     }
 
@@ -2204,6 +2241,7 @@ impl AudioEngine {
     }
 
     fn submit_plugin_editor(&mut self, action: EditorAction) -> Result<(), AudioError> {
+        self.require_no_live()?;
         let plan = self.client.request.plan.as_ref().ok_or(AudioError::Empty)?;
         let mut commands = plan
             .editor
@@ -2244,6 +2282,7 @@ impl AudioEngine {
         &mut self,
         action: impl FnOnce(u64) -> EditorAction,
     ) -> Result<u64, AudioError> {
+        self.require_no_live()?;
         let plan = self.client.request.plan.as_ref().ok_or(AudioError::Empty)?;
         let mut commands = plan
             .editor
@@ -2305,6 +2344,7 @@ impl AudioEngine {
     /// Revalidates a failed playback attempt from the stopped frame without changing the selection.
     /// If an idle output failed, refreshes it without starting playback.
     pub fn retry(&mut self) -> Result<(), AudioError> {
+        self.require_no_live()?;
         self.require_no_recording()?;
         if self.client.request.audition.is_some() {
             self.stop();
@@ -2355,7 +2395,11 @@ impl AudioEngine {
             .plan
             .as_ref()
             .is_some_and(|plan| plan.editors().iter().any(|editor| editor.is_outdated()));
-        if is_outdated && request.audition.is_none() && request.recording.is_none() {
+        if is_outdated
+            && request.audition.is_none()
+            && request.recording.is_none()
+            && request.live.is_none()
+        {
             self.client.reload_effects()?;
             self.publish();
         }
@@ -2387,6 +2431,7 @@ impl AudioEngine {
     /// Routes MIDI to a single instrument. Enabling monitoring can open the selected
     /// audio output while stopped, but never opens an audio input.
     pub fn set_midi_input(&mut self, route: Option<MidiInputRoute>) -> Result<(), AudioError> {
+        self.require_no_live()?;
         self.require_no_recording()?;
         if let Some(route) = &route {
             self.require_audition_closed()?;
@@ -2464,6 +2509,7 @@ impl AudioEngine {
         process_frames: u32,
         instruments: bool,
     ) -> Result<(), AudioError> {
+        self.require_no_live()?;
         self.require_no_recording()?;
         let status = self.poll();
         let device_frames = device_block(&status).ok_or(AudioError::Plan(
@@ -2502,6 +2548,7 @@ impl AudioEngine {
     /// Commits an exact device/rate/buffer. Rejected choices leave the previous stream unchanged.
     /// Changing it stops playback without opening a stream until the next Play.
     pub fn select_output(&mut self, choice: OutputChoice) -> Result<(), AudioError> {
+        self.require_no_live()?;
         self.require_no_recording()?;
         let latest = self
             .client
@@ -2533,6 +2580,9 @@ impl AudioEngine {
 
     pub fn panic_output(&self) {
         self.client.panic_output();
+        if let Some(port) = &self.client.request.live {
+            port.kill();
+        }
         self.client.signals.preview.advance();
         self.clear_midi_notes();
         self.client.signals.monitor_mask.set([0; 2]);
@@ -2634,6 +2684,9 @@ impl AudioEngine {
                 result.output_timing_estimated |= recording.run.output_estimated.load(Relaxed);
                 result.input_timing_estimated |= recording.run.input_estimated.load(Relaxed);
             }
+        }
+        if request.live.is_none() {
+            result.live = None;
         }
         result.panic_latched = self.client.signals.panic.load(Acquire);
         let preview_generation = self.client.signals.preview.generation();
@@ -2930,6 +2983,7 @@ struct Control<B: OutputBackend + InputBackend> {
     last_input_generation: Option<u64>,
     recording: Option<InFlight>,
     last_recording: Option<RecordingId>,
+    live: Option<LiveControl>,
     closing_meter: Option<MeterFrame>,
     meter_notice_pending: bool,
     preview_notice_pending: bool,
@@ -2978,6 +3032,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             last_input_generation: None,
             recording: None,
             last_recording: None,
+            live: None,
             closing_meter: None,
             meter_notice_pending: false,
             preview_notice_pending: false,
@@ -3145,12 +3200,16 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             || latest.last_error != self.status.last_error
             || latest.xruns != self.status.xruns
             || latest.dropouts != self.status.dropouts
-            || latest.realtime_denied != self.status.realtime_denied;
+            || latest.realtime_denied != self.status.realtime_denied
+            || live_notice(&latest) != live_notice(&self.status);
         self.meter_notice_pending |= meter.is_some();
         self.preview_notice_pending |= latest.preview != self.status.preview;
         let now = self.backend.now();
+        // A manual Live output is stepped faster than real time and read after every block.
+        let due = now.duration_since(self.last_notice) >= Duration::from_millis(33)
+            || self.live.is_some() && self.backend.manual_recording();
         let changed = immediate
-            || (now.duration_since(self.last_notice) >= Duration::from_millis(33)
+            || (due
                 && (*latest != self.status
                     || self.meter_notice_pending
                     || self.preview_notice_pending));
@@ -3414,10 +3473,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             self.status.state = PlaybackState::Opening;
             self.emit(None);
         }
-        let device = self.backend.start(&config, renderer).map_err(|error| {
-            self.midi.close_output();
-            format!("Could not start the selected audio output: {error}. Retry or select another output.")
-        })?;
+        let device = self.start_device(&config, renderer)?;
         if !allowed(&self.signals) {
             self.midi.close_output();
             return Ok(());
@@ -3632,6 +3688,11 @@ impl<B: OutputBackend + InputBackend> Control<B> {
     }
 
     fn apply(&mut self, request: &Request) {
+        if let Some(port) = &request.live {
+            self.apply_live(request, port);
+            return;
+        }
+        self.end_live();
         if let Some(preparing) = &mut self.preparing {
             let stale = self.signals.state().0 != request.epoch
                 || request
@@ -3764,10 +3825,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         self.open_stream(request, arrangement, output, None, None)
     }
 
-    fn apply_request(&mut self, request: &Request) {
-        if self.signals.state().0 == request.epoch {
-            self.apply_midi(request);
-        }
+    fn apply_input_refresh(&mut self, request: &Request) {
         if self.last_input_refresh != Some(request.input_refresh) {
             self.status.input_catalog = Arc::new(self.backend.input_catalog());
             self.last_input_refresh = Some(request.input_refresh);
@@ -3781,6 +3839,13 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 self.input_fault(&error.to_string(), StopCause::CaptureLost);
             }
         }
+    }
+
+    fn apply_request(&mut self, request: &Request) {
+        if self.signals.state().0 == request.epoch {
+            self.apply_midi(request);
+        }
+        self.apply_input_refresh(request);
         if self.epoch == Some(request.epoch) {
             if request.seamless
                 && let (Some(active), Some(plan)) = (&self.active, &request.plan)
@@ -4375,6 +4440,10 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         if self.epoch != Some(epoch) {
             return;
         }
+        if self.live.is_some() {
+            self.observe_live();
+            return;
+        }
         if let Some((source_epoch, error)) = error
             && source_epoch == epoch
         {
@@ -4621,6 +4690,7 @@ fn control_main(
                 || control.idle_effects.is_some()
                 || control.active_input.is_some()
                 || control.recording.is_some()
+                || control.live.is_some()
                 || control.midi.needs_poll()
                 || control.epoch != Some(request.epoch))
             .then_some(CONTROL_INTERVAL),
@@ -4657,6 +4727,10 @@ mod midi_record_tests;
 
 #[cfg(test)]
 mod note_preview_tests;
+
+#[cfg(test)]
+#[path = "engine/performance/input_tests.rs"]
+mod performance_input_tests;
 
 #[cfg(test)]
 mod record_tests;

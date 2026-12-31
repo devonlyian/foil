@@ -156,6 +156,9 @@ impl FoilApp {
         if self.session.is_demo() {
             return Task::ready(Err(McpRefusal::NoProject));
         }
+        if self.live.visible {
+            return Task::ready(Err(McpRefusal::Busy));
+        }
         let answer = match &call.request {
             McpRequest::Summary => {
                 json(self.external_summary(cx)).map(|value| Task::ready(Ok(value)))

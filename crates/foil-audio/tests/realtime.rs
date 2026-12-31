@@ -31,6 +31,9 @@ mod effects;
 #[path = "realtime/groups.rs"]
 mod groups;
 
+#[path = "realtime/live.rs"]
+mod live;
+
 #[path = "realtime/sidechain.rs"]
 mod sidechain;
 

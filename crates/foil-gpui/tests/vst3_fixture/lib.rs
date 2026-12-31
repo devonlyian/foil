@@ -111,8 +111,9 @@ enum Mode {
     Crash,
     Reload,
     SameConnections,
+    Hang,
 }
-const MODES: i32 = Mode::SameConnections as i32;
+const MODES: i32 = Mode::Hang as i32;
 
 struct Control {
     name: &'static str,
@@ -627,6 +628,13 @@ impl Gain {
         }
         if self.values.is(Mode::Crash) {
             std::process::abort();
+        }
+        if self.values.is(Mode::Hang) {
+            // Longer than the host waits. The app kills the process.
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_secs(60) {
+                std::thread::park_timeout(std::time::Duration::from_secs(1));
+            }
         }
         if self.values.is(Mode::InvalidAudio) {
             left[frames - 1] = f32::NAN;

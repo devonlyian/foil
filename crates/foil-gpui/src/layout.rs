@@ -13,6 +13,39 @@ pub(crate) const MIN_WINDOW_HEIGHT: f32 = 480.;
 pub(crate) const TITLE_HEIGHT: f32 = 36.;
 pub(crate) const TOOLBAR_HEIGHT: f32 = 80. - TITLE_HEIGHT;
 pub(crate) const TRANSPORT_HEIGHT: f32 = 48.;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LiveColumns {
+    Three,
+    Two,
+    One,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LiveLayout {
+    pub(crate) columns: LiveColumns,
+    pub(crate) setlist: f32,
+    pub(crate) height: f32,
+    pub(crate) footer: f32,
+}
+
+impl LiveLayout {
+    pub(crate) fn new(width: f32, height: f32) -> Self {
+        let (columns, setlist, footer) = if width >= 1120. {
+            (LiveColumns::Three, 240., TRANSPORT_HEIGHT)
+        } else if width >= 768. {
+            (LiveColumns::Two, 200., TRANSPORT_HEIGHT)
+        } else {
+            (LiveColumns::One, width, 88.)
+        };
+        Self {
+            columns,
+            setlist,
+            height,
+            footer,
+        }
+    }
+}
 pub(crate) const FOOTER_MARGIN: f32 = 5.5;
 pub(crate) const FOOTER_GROUP_GAP: f32 = 11.;
 pub(crate) const TRANSPORT_PANEL_HEIGHT: f32 = TRANSPORT_HEIGHT - 4.;

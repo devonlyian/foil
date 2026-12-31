@@ -28,6 +28,7 @@ mod fixtures;
 mod import;
 mod layers;
 use layers::check_layers;
+pub mod live;
 pub mod media;
 pub mod midi;
 pub mod print;

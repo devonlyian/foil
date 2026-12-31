@@ -10,13 +10,13 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
+cap-std.workspace = true
+cap-fs-ext.workspace = true
 midly.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libm.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

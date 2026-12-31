@@ -47,6 +47,7 @@ impl AudioEngine {
     /// Select input routing without arming a stream. An enabled monitor is an explicit
     /// request to open the selected input and output while stopped.
     pub fn set_input(&mut self, setup: Option<InputSetup>) -> Result<(), AudioError> {
+        self.require_no_live()?;
         self.require_no_recording()?;
         self.require_audition_closed()?;
         if self.client.is_playing() {
@@ -115,6 +116,7 @@ impl AudioEngine {
     }
 
     pub fn start_recording(&mut self, plan: RecordingPlan) -> Result<RecordingId, AudioError> {
+        self.require_no_live()?;
         self.require_no_recording()?;
         self.require_audition_closed()?;
         if self.client.signals.panic.load(Acquire) {

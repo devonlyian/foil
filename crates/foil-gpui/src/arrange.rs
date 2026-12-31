@@ -24,6 +24,10 @@ use crate::{
         TOOLBAR_GROUP_GAP, TOOLBAR_HEIGHT, TOOLBAR_ICON_BUTTON_WIDTH, TOOLBAR_MARGIN,
         TRANSPORT_HEIGHT,
     },
+    live::{
+        LiveState,
+        workspace::{LIVE_SET, ShowLive},
+    },
     messages as m,
     mixer::Mixer,
     output::{AudioWindow, OpenOutput},
@@ -102,6 +106,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::preferences::bind_keys(cx);
     crate::extensions::palette::bind_keys(cx);
     crate::editor::takes::bind_keys(cx);
+    crate::live::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("enter", ApplyRecordingSetup, Some("FoilRecordingSetup")),
         KeyBinding::new("escape", CancelRecordingSetup, Some("FoilRecordingSetup")),
@@ -308,6 +313,7 @@ pub(crate) struct FoilApp {
     _focus_lost: Subscription,
     pub(crate) settings: SettingsWindow,
     pub(crate) extensions: crate::extensions::ExtensionState,
+    pub(crate) live: LiveState,
     pub(crate) assistant: AssistantState,
     pub(crate) external: ExternalTools,
     pub draft: Entity<InputState>,
@@ -412,11 +418,16 @@ impl FoilApp {
         // Virtual rows, clips, and transient controls can disappear between inputs.
         // Restore focus against the new tree so commands still reach Foil's context.
         let focus_lost = cx.on_focus_lost(window, |app, window, cx| {
+            let root = if app.live.visible {
+                &app.live.focus
+            } else {
+                &app.focus
+            };
             window
                 .focus_lost_restore_target(cx)
-                .filter(|target| app.focus.contains(target, window))
+                .filter(|target| root.contains(target, window))
                 .as_ref()
-                .unwrap_or(&app.focus)
+                .unwrap_or(root)
                 .focus(window, cx);
         });
         let mut last_clips = BTreeMap::new();
@@ -485,6 +496,7 @@ impl FoilApp {
             _focus_lost: focus_lost,
             settings: SettingsWindow::new(window, cx),
             extensions: crate::extensions::ExtensionState::take(demo, cx),
+            live: LiveState::new(window, cx),
             focus,
             error: None,
             previous_side: None,
@@ -492,7 +504,10 @@ impl FoilApp {
             draft: cx.new(|cx| InputState::new(window, cx).placeholder(m::DRAFT.text(cx))),
         }
     }
-    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.close_live_first(window, cx) {
+            return false;
+        }
         self.close_tempo_analysis(window, cx);
         if self.version_pending()
             || self.refuse_during_recording(cx)
@@ -515,6 +530,7 @@ impl FoilApp {
             return true;
         }
         if self.document.prompt.is_none() && self.document.busy.is_none() {
+            self.leave_live_to_close(window, cx);
             self.time.clear_drop_preview();
             self.request(Next::Close, window, cx);
         }
@@ -861,6 +877,7 @@ impl FoilApp {
             || self.version_dialog_open()
             || self.refuse_during_recording(cx)
             || self.replacing()
+            || self.live.visible
         {
             return;
         }
@@ -1504,6 +1521,7 @@ impl FoilApp {
                             add_enabled,
                         )
                         .menu(m::import::OPEN_DEMO.text(cx), Box::new(OpenDemo))
+                        .menu(LIVE_SET.text(cx), Box::new(ShowLive))
                         .separator()
                         .menu_with_enable(
                             m::recording::ADD_TRACK.text(cx),
@@ -2530,6 +2548,20 @@ impl FoilApp {
 }
 impl Render for FoilApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.live.visible {
+            self.render_live(window, cx)
+        } else {
+            self.render_arrange(window, cx).into_any_element()
+        }
+    }
+}
+
+impl FoilApp {
+    fn render_arrange(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let l = self.layout(window);
         let p = palette(cx);
         let title = TitleBar::new()
@@ -2559,7 +2591,13 @@ impl Render for FoilApp {
                         )
                     })
                     .children(self.export_feedback(l.width < 768., cx))
-                    .child(m::ARRANGE.text(cx)),
+                    .map(|row| {
+                        if self.session.is_demo() {
+                            row.child(m::ARRANGE.text(cx))
+                        } else {
+                            row.child(self.workspace_selector(cx))
+                        }
+                    }),
             );
         column()
             .size_full()
@@ -2628,6 +2666,7 @@ impl Render for FoilApp {
                 app.toggle_performance(w, cx)
             }))
             .on_action(cx.listener(|app, _: &AddAudioTrack, w, cx| app.add_audio_track(w, cx)))
+            .on_action(cx.listener(|app, _: &ShowLive, w, cx| app.show_live(true, w, cx)))
             .on_action(cx.listener(|app, _: &AddInstrumentTrack, w, cx| {
                 app.add_instrument_track(None, w, cx)
             }))

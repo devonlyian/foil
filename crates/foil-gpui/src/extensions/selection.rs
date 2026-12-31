@@ -214,6 +214,7 @@ impl FoilApp {
                                 detail,
                                 shortcut,
                             } = command;
+                            let label = title.clone();
                             menu = menu.item(
                                 PopupMenuItem::element(move |_, cx| {
                                     let muted = palette(cx).secondary;
@@ -239,6 +240,8 @@ impl FoilApp {
                                             div().flex_none().text_color(muted).child(shortcut)
                                         }))
                                 })
+                                // Typing finds an item by this label.
+                                .accessibility_label(label)
                                 .on_click(move |_, window, cx| {
                                     let view = view.clone();
                                     let key = key.clone();

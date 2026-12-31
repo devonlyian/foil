@@ -37,8 +37,8 @@ Theme packs can change only the surface colors listed in [Languages and themes](
 
 ## 3. Type
 
-- Geist is the UI face and Wanted Sans supplies Korean. Plus Jakarta Sans is for the app name and song title.
-- Running positions and tempo use Geist with fixed-width digits, so they do not shift. JetBrains Mono is for values in columns and scales.
+- Pretendard is the UI face for both Korean and Latin. Plus Jakarta Sans is for the app name and song title.
+- Running positions and tempo use Pretendard with fixed-width digits, so they do not shift. JetBrains Mono is for values in columns and scales.
 - Use the named sizes in `theme.rs`. Do not add a size for one view.
 - When space runs out, shorten the name or move metadata; do not shrink the text. A shortened name shows in full in its tooltip and accessibility label.
 - Write short sentence-case labels that name the action: “Import audio…”. Use an ellipsis when more input follows. Every string has English and Korean; check both at the smallest window.

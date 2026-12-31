@@ -4968,6 +4968,8 @@ mod tests {
                 Arc::from(bytes),
             )
         };
+        plan.mix.tempo = Some(TempoMap::audio());
+        plan.mix.routing.tempo = plan.mix.tempo.clone();
         plan.mix.routing.sources = vec![vec![crate::routing::Insert {
             device,
             unit: state(b"old"),

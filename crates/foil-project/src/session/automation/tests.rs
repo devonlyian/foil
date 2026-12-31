@@ -9,6 +9,7 @@ use crate::{
         fixtures::{add, at, source},
         midi::{MidiEdit, MidiOp},
         routing::{AuKey, PluginKey, PluginState, RoutingEdit, RoutingOp},
+        timing::{AudioTempo, TimingChange, TimingEdit},
     },
     time::{MIDI_PPQ, Time},
 };
@@ -340,6 +341,10 @@ fn automation_is_beat_anchored_without_extending_song_or_following_clip_edits() 
         at(1),
         target,
     );
+    // Only the automation may move with the tempo.
+    let fixed =
+        TimingEdit::new(&session, TimingChange::TrackMode(track, AudioTempo::Fixed)).unwrap();
+    session.execute(Command::Timing(Box::new(fixed))).unwrap();
     let clip = session.clips()[0].id();
     let points = [point(MIDI_PPQ, -12.), point(8 * MIDI_PPQ, 0.)];
     for point in points {

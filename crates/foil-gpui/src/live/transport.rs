@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use foil_audio::{AudioEngine, BufferChoice, plugin::Cancellation};
 use foil_dsp::peaks::Peak;
 
-use super::selection::{NEEDS_APPROVAL, NO_OUTPUT, NOT_PREPARED};
+use super::selection::{NEEDS_APPROVAL, NO_OUTPUT, NOT_PREPARED, OUTPUT_LOST};
 use super::*;
 use crate::messages::Message;
 
@@ -33,7 +33,10 @@ const DECK_FAULT: Message = Message::new(
     "The backing track stopped: it could not be read in time. Press Play to retry",
     "반주를 제때 읽지 못해 멈췄습니다. 다시 시도하려면 시작을 누르세요",
 );
-const AUDIO_FAILED: Message = Message::new("Audio problem", "오디오 문제");
+const MIC_LOST: Message = Message::new(
+    "The microphone is off; the backing track is not affected. Check it, then turn the mic on again",
+    "마이크가 꺼졌습니다. 반주에는 영향이 없습니다. 확인한 뒤 다시 켜세요",
+);
 
 const DEFAULT_RATE_HZ: u32 = 48_000;
 const DEFAULT_QUANTUM: usize = 128;
@@ -262,11 +265,19 @@ impl FoilApp {
         } else if self.live.rack.busy() {
             PLUGIN_WINDOW
         } else if self.live_output_choice().is_none() {
-            NO_OUTPUT
+            self.live_no_output()
         } else {
             return None;
         };
         Some(message.text(cx).into())
+    }
+
+    pub(super) fn live_no_output(&self) -> Message {
+        if self.live_needs_output() {
+            OUTPUT_LOST
+        } else {
+            NO_OUTPUT
+        }
     }
 
     /// Why Play is disabled, or `None` when it is enabled.
@@ -467,7 +478,7 @@ impl FoilApp {
         let Some((choice, (rate_hz, quantum))) =
             self.live_output_choice().zip(self.live_output_format())
         else {
-            self.fail_live_start(NO_OUTPUT.text(cx), cx);
+            self.fail_live_start(self.live_no_output().text(cx), cx);
             return;
         };
         let Some(talk) = self.live.set().map(|set| set.talk().clone()) else {
@@ -620,29 +631,32 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         if self.live.port.as_ref().is_some_and(|port| !port.is_alive()) {
-            // Panic or a lost output: nothing reconnects or plays by itself.
-            let error = status.as_ref().and_then(|status| status.error.as_ref());
-            if let Some(error) = error {
-                self.live_notice(format!("{}\n{error}", AUDIO_FAILED.text(cx)), cx);
+            // Panic and leaving release the port themselves, so one that died under us lost its
+            // output. Nothing reconnects, falls back or plays by itself.
+            self.live_output_lost(cx);
+            let mut notice = OUTPUT_LOST.text(cx).to_owned();
+            if let Some(error) = status.and_then(|status| status.error) {
+                notice.push('\n');
+                notice.push_str(&error);
             }
+            self.live_notice(notice, cx);
             self.release_live_port(cx);
             return;
         }
         let Some(status) = status.filter(|_| self.live.port.is_some()) else {
             return;
         };
-        let previous = self.live.status.as_ref();
-        let error = status
-            .error
+        // Each engine failure is a new allocation, so a repeated loss is reported again.
+        let previous = self
+            .live
+            .status
             .as_ref()
-            .filter(|_| previous.is_none_or(|previous| previous.error.is_none()))
-            .or_else(|| {
-                status
-                    .input_error
-                    .as_ref()
-                    .filter(|_| previous.is_none_or(|previous| previous.input_error.is_none()))
-            })
-            .map(|error| format!("{}\n{error}", AUDIO_FAILED.text(cx)));
+            .and_then(|status| status.input_error.as_ref());
+        let error = status
+            .input_error
+            .as_ref()
+            .filter(|error| previous.is_none_or(|previous| !Arc::ptr_eq(previous, error)))
+            .map(|error| format!("{}\n{error}", MIC_LOST.text(cx)));
         let mut confirmed = false;
         if let Some(song) = status.song {
             confirmed = self.acknowledge_live_song(song, status.generation);

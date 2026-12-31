@@ -23,6 +23,7 @@ catalog! { "live":
     pub(crate) const ADD_BACKING = "Add backing…", "반주 추가…";
     pub(crate) const CANCEL = "Cancel", "취소";
     pub(crate) const DEVICES = "Devices…", "장치 설정…";
+    pub(crate) const GAPS = "Gaps", "끊김";
 
     pub(crate) const SONGS = "Songs", "곡 목록";
     pub(crate) const BACKING = "Backing", "반주";

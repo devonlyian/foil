@@ -32,6 +32,12 @@ Choose **View → Live Set** or **Live** in the title bar. Create a set, then ad
 - If you turn off Talk while the song’s vocal preset is unavailable, Talk stays on until the preset is usable again. Turn off the mic to silence your voice without stopping the backing.
 - Output is monitor-only. Choose the input and turn the mic on separately. **Ctrl+Shift+.** mutes all output. **Esc** does the same in Live when no editor, input or menu is active. Resuming does not restart playback or the mic. Live does not record or broadcast.
 
+**Before a show**, select a song, connect headphones, turn on the mic and open **Devices → Soundcheck**. Play a loud section, loop it if needed and sing at performance level. Run the 10-second check or the 10-minute check. Neither starts playback or records audio. Changing the setup invalidates the result.
+
+**Performance** shows audio CPU (render time relative to the output block duration), missed deadlines, dropouts and mic-to-output latency. Latency uses the device timestamps, buffering and processing delay, not an analog loopback measurement. Missing timestamps leave the result unconfirmed. Five external effects must fit the same 30 ms processing budget as any other chain.
+
+If the mic disconnects, the backing keeps playing. Turn the mic on again explicitly after reconnecting. If the output disconnects, refresh the device list, select an output again and restart playback or the mic when ready. Foil never switches to another output on its own.
+
 ### Mix
 
 - **EQ:** up to 24 bands, with a live spectrum and another channel’s spectrum over it. Bells and shelves can react to the level. Choose zero latency or linear phase.

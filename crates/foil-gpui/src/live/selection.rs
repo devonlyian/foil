@@ -25,6 +25,10 @@ pub(crate) const NO_OUTPUT: Message = Message::new(
     "Choose an audio output to prepare and play",
     "준비와 재생에 사용할 출력 장치를 선택하세요",
 );
+pub(super) const OUTPUT_LOST: Message = Message::new(
+    "The audio output was lost. Choose an output again, then press Play",
+    "오디오 출력이 끊겼습니다. 출력을 다시 선택한 뒤 시작을 누르세요",
+);
 const STOP_TO_EDIT: Message = Message::new(
     "Stop the backing track before changing this",
     "바꾸려면 먼저 반주를 정지하세요",
@@ -343,7 +347,7 @@ impl FoilApp {
                 backing: Backing::Unloaded,
                 ..next
             });
-            self.live_notice(NO_OUTPUT.text(cx), cx);
+            self.live_notice(self.live_no_output().text(cx), cx);
             return;
         };
 

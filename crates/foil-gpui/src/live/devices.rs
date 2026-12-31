@@ -4,6 +4,8 @@
 //! Choices live in application memory only. Nothing here opens a stream or asks for microphone
 //! access until the user turns the mic on.
 
+mod soundcheck;
+
 use std::time::Duration;
 
 use foil_audio::{
@@ -15,6 +17,7 @@ use gpui_kit::component::{
     slider::{Slider, SliderEvent, SliderState},
 };
 
+use super::selection::OUTPUT_LOST;
 use super::transport::LiveTransportAction;
 use super::*;
 use crate::{
@@ -26,6 +29,7 @@ use crate::{
 };
 
 const TITLE: Message = Message::new("Audio devices", "오디오 장치");
+const STATS: Message = Message::new("Performance", "성능");
 const CLOSE: Message = Message::new("Close", "닫기");
 const REFRESH: Message = Message::new("Refresh devices", "장치 새로고침");
 const NOT_CONNECTED: Message = Message::new("Output not connected", "출력 연결 안 됨");
@@ -95,7 +99,21 @@ const REQUEST_STALE: Message = Message::new(
 const ACTUAL_OUTPUT: Message = Message::new("Connected output", "연결된 출력");
 const ACTUAL_INPUT: Message = Message::new("Connected input", "연결된 입력");
 const PROCESSING: Message = Message::new("Processing latency", "처리 지연");
-const ROUND_TRIP: Message = Message::new("Round-trip latency", "왕복 지연");
+const ROUND_TRIP: Message = Message::new("Mic → output", "마이크 → 출력");
+const DRIVER_TIMES: Message = Message::new("Device I/O (in / out)", "장치 지연 (입력 / 출력)");
+const TIMING_NOTE: Message = Message::new(
+    "Mic → output uses device timestamps, monitor buffering and processing delay. Not an analog loopback test.",
+    "마이크 → 출력은 장치 시각, 모니터 버퍼와 처리 지연을 반영합니다. 아날로그 루프백 측정값은 아닙니다.",
+);
+const AUDIO_LOAD: Message = Message::new("Audio CPU (now / peak)", "오디오 CPU (현재 / 최대)");
+const LOAD_NOTE: Message = Message::new(
+    "Audio CPU is the share of each output block’s time spent rendering. Over 100% means a missed deadline.",
+    "오디오 CPU는 출력 블록 시간 중 처리에 쓴 비율입니다. 100%를 넘으면 마감 시간을 놓친 것입니다.",
+);
+const DEADLINES: Message = Message::new("Missed deadlines", "처리 시간 초과");
+const BLOCK_CHANGES: Message = Message::new("Unexpected output blocks", "출력 블록 크기 불일치");
+const DROPPED_INPUT: Message = Message::new("Input frames skipped", "건너뛴 입력 프레임");
+const MONITOR_GAPS: Message = Message::new("Monitor / plug-in gaps", "끊김 (모니터 / 플러그인)");
 const UNMEASURED: Message = Message::new("Not measured", "미측정");
 const OVER_PROCESSING: Message = Message::new("over the 30 ms budget", "30 ms 예산 초과");
 const OVER_ROUND_TRIP: Message = Message::new("over the 50 ms target", "50 ms 목표 초과");
@@ -108,8 +126,6 @@ const NOT_OPEN: Message = Message::new("Not open", "열리지 않음");
 const OUTPUT_FAULT: Message = Message::new("Output problem", "출력 문제");
 const INPUT_FAULT: Message = Message::new("Microphone problem", "마이크 문제");
 
-const PROCESSING_BUDGET: Duration = Duration::from_millis(30);
-const ROUND_TRIP_TARGET: Duration = Duration::from_millis(50);
 const GAIN_MIN_DB: f32 = -24.;
 const GAIN_MAX_DB: f32 = 12.;
 /// Fixed buffers in the order Live prefers them.
@@ -132,14 +148,25 @@ struct GainSlider {
     _subscription: Subscription,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum DevicePage {
+    #[default]
+    Setup,
+    Check,
+    Performance,
+}
+
 #[derive(Default)]
 pub(crate) struct Devices {
+    page: DevicePage,
     pub(crate) visible: bool,
     /// Advances on every device or channel change.
     pub(crate) generation: u64,
     pub(crate) mic_gain_db: f32,
     /// `None` follows the output selected for the arrangement.
     output: Option<OutputChoice>,
+    /// The output went away while open. No output is used until one is picked again.
+    output_lost: bool,
     input: Option<InputChoice>,
     route: Option<InputRoute>,
     consent: Option<MicScope>,
@@ -213,8 +240,12 @@ fn milliseconds(duration: Duration) -> String {
 
 impl FoilApp {
     /// The output Live opens: the explicit choice, or the arrangement's selected output, with a
-    /// fixed buffer. A missing device is never replaced by the system default.
+    /// fixed buffer. A missing device is never replaced by the system default, and a lost output
+    /// is not used again until the user picks it.
     pub(crate) fn live_output_choice(&self) -> Option<OutputChoice> {
+        if self.live_needs_output() {
+            return None;
+        }
         let status = &self.audio.as_ref()?.status;
         let choice = self
             .live
@@ -237,6 +268,18 @@ impl FoilApp {
             InputRoute::Stereo(_, second) => second,
         };
         (last < choice.channels()).then_some((choice, route))
+    }
+
+    /// Drops a request still waiting on the lost output and requires a new pick, even if the
+    /// same device comes back.
+    pub(crate) fn live_output_lost(&mut self, cx: &mut Context<Self>) {
+        self.live_devices_cancel(cx);
+        self.live.devices.output_lost = true;
+        cx.notify();
+    }
+
+    pub(crate) fn live_needs_output(&self) -> bool {
+        self.live.devices.output_lost
     }
 
     pub(crate) fn live_mic_on(&self) -> bool {
@@ -361,6 +404,7 @@ impl FoilApp {
     }
 
     fn open_live_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.live.devices.page = DevicePage::Setup;
         if self.live.devices.gain_slider.is_none() {
             let value = self.live.devices.mic_gain_db;
             let state = cx.new(|_| {
@@ -513,6 +557,7 @@ impl FoilApp {
             return;
         }
         self.live.devices.output = Some(choice);
+        self.live.devices.output_lost = false;
         self.live_devices_edited(window, cx);
     }
 
@@ -561,15 +606,30 @@ impl FoilApp {
     ) -> AnyElement {
         let p = palette(cx);
         let locked = self.live_devices_locked();
+        let page = self.live.devices.page;
+        let tabs = [
+            ("live-device-setup", DevicePage::Setup, TITLE),
+            ("live-device-check", DevicePage::Check, soundcheck::TITLE),
+            ("live-device-performance", DevicePage::Performance, STATS),
+        ];
         let header = row()
+            .flex_none()
             .gap_2()
             .flex_wrap()
-            .child(
-                div()
-                    .flex_1()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(TITLE.text(cx)),
-            )
+            .children(tabs.map(|(id, target, label)| {
+                live_button(
+                    id,
+                    label.text(cx),
+                    page == target,
+                    self.live.devices.consent.is_none(),
+                    move |app, _, cx| {
+                        app.live.devices.page = target;
+                        cx.notify();
+                    },
+                    cx,
+                )
+            }))
+            .child(div().flex_1())
             .child(
                 button("live-devices-refresh", REFRESH.text(cx))
                     .outline()
@@ -581,22 +641,41 @@ impl FoilApp {
                     .tab_stop(true)
                     .on_click(cx.listener(|app, _, window, cx| app.close_live_devices(window, cx))),
             );
+        let content = match page {
+            DevicePage::Setup => column()
+                .gap_3()
+                .child(self.render_live_consent(window, cx))
+                .when(locked, |panel| {
+                    panel.child(div().text_color(p.secondary).child(LOCKED.text(cx)))
+                })
+                .child(self.render_live_output(locked, cx))
+                .child(self.render_live_microphone(locked, cx)),
+            DevicePage::Check => self.render_soundcheck(cx),
+            DevicePage::Performance => self.render_live_telemetry(cx),
+        };
         column()
             .id("live-devices-panel")
             .size_full()
             .min_h_0()
-            .overflow_y_scroll()
             .gap_3()
             .p_3()
             .text_size(theme::BODY_SIZE)
             .child(header)
-            .child(self.render_live_consent(window, cx))
-            .when(locked, |panel| {
-                panel.child(div().text_color(p.secondary).child(LOCKED.text(cx)))
-            })
-            .child(self.render_live_output(locked, cx))
-            .child(self.render_live_microphone(locked, cx))
-            .child(self.render_live_telemetry(cx))
+            .child(
+                column()
+                    .id(match page {
+                        DevicePage::Setup if self.live.devices.consent.is_some() => {
+                            "live-consent-scroll"
+                        }
+                        DevicePage::Setup => "live-setup-scroll",
+                        DevicePage::Check => "live-check-scroll",
+                        DevicePage::Performance => "live-performance-scroll",
+                    })
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(content.flex_none()),
+            )
             .into_any_element()
     }
 
@@ -689,7 +768,8 @@ impl FoilApp {
             .devices
             .output
             .as_ref()
-            .or(audio.status.selected.as_ref());
+            .or(audio.status.selected.as_ref())
+            .filter(|_| !self.live_needs_output());
         let record =
             shown.and_then(|choice| catalog.devices.iter().find(|record| record.id == choice.id));
         let devices = catalog
@@ -788,6 +868,18 @@ impl FoilApp {
                 Self::set_live_output,
                 cx,
             ))
+            .when(self.live_needs_output(), |group| {
+                group.child(
+                    div()
+                        .id("live-output-lost")
+                        .role(Role::Alert)
+                        .test_support()
+                        .aria_label(OUTPUT_LOST.text(cx))
+                        .whitespace_normal()
+                        .text_color(p.danger)
+                        .child(OUTPUT_LOST.text(cx)),
+                )
+            })
             .when(shown.is_some() && active.is_none(), |group| {
                 group.child(
                     div()
@@ -1016,15 +1108,22 @@ impl FoilApp {
                 )
             },
         );
-        let processing = status
-            .filter(|status| status.rate_hz != 0 && status.output.is_some())
-            .map(|status| {
-                Duration::from_secs_f64(status.latency_frames as f64 / f64::from(status.rate_hz))
-            });
-        // Unknown device latency means no round trip and no fitness judgement.
-        let round_trip = status.zip(processing).and_then(|(status, processing)| {
-            Some(processing + status.input_latency? + status.output_latency?)
-        });
+        let processing = status.and_then(LiveStatus::processing_latency);
+        let round_trip = status.and_then(|s| s.measured_latency);
+        let driver = |time: Option<Duration>| time.map_or_else(|| "—".to_owned(), milliseconds);
+        let driver_times = format!(
+            "{} / {}",
+            driver(status.and_then(|s| s.input_latency)),
+            driver(status.and_then(|s| s.output_latency))
+        );
+        let load = status
+            .and_then(|s| {
+                s.health
+                    .load_percent
+                    .map(|now| format!("{now:.1}% / {:.1}%", s.health.peak_percent))
+            })
+            .unwrap_or_else(|| UNMEASURED.text(cx).to_owned());
+        let gaps = status.map(LiveStatus::interruptions);
         let latency = |value: Option<Duration>, limit: Duration, over: Message| {
             value.map_or_else(
                 || UNMEASURED.text(cx).to_owned(),
@@ -1070,6 +1169,12 @@ impl FoilApp {
                 p,
             ))
             .child(settings_readout(
+                "live-driver-latency",
+                DRIVER_TIMES.text(cx),
+                driver_times,
+                p,
+            ))
+            .child(settings_readout(
                 "live-processing-latency",
                 PROCESSING.text(cx),
                 latency(processing, PROCESSING_BUDGET, OVER_PROCESSING),
@@ -1081,6 +1186,53 @@ impl FoilApp {
                 latency(round_trip, ROUND_TRIP_TARGET, OVER_ROUND_TRIP),
                 p,
             ))
+            .child(
+                div()
+                    .text_color(p.secondary)
+                    .whitespace_normal()
+                    .child(TIMING_NOTE.text(cx)),
+            )
+            .child(settings_readout(
+                "live-audio-load",
+                AUDIO_LOAD.text(cx),
+                load,
+                p,
+            ))
+            .child(
+                div()
+                    .text_color(p.secondary)
+                    .whitespace_normal()
+                    .child(LOAD_NOTE.text(cx)),
+            )
+            .when_some(gaps, |group, gaps| {
+                group
+                    .child(settings_readout(
+                        "live-overruns",
+                        DEADLINES.text(cx),
+                        gaps.overruns.to_string(),
+                        p,
+                    ))
+                    .child(settings_readout(
+                        "live-monitor-gaps",
+                        MONITOR_GAPS.text(cx),
+                        format!("{} / {}", gaps.monitor, gaps.plugins),
+                        p,
+                    ))
+                    .child(settings_readout(
+                        "live-skipped-input",
+                        DROPPED_INPUT.text(cx),
+                        gaps.discarded_frames.to_string(),
+                        p,
+                    ))
+                    .when(gaps.block_mismatches > 0, |group| {
+                        group.child(settings_readout(
+                            "live-block-mismatch",
+                            BLOCK_CHANGES.text(cx),
+                            gaps.block_mismatches.to_string(),
+                            p,
+                        ))
+                    })
+            })
             .child(settings_readout(
                 "live-dropouts",
                 DROPOUTS.text(cx),

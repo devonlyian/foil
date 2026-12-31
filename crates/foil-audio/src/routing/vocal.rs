@@ -1,5 +1,5 @@
-//! The vocal rack of one live preset: serial inserts, the mic fader, then a wet-only reverb and
-//! delay beside it. Only [`VocalRack::prepare`] allocates, and dropping a rack joins the threads
+//! The vocal rack of one live preset: built-in pitch correction, serial inserts, the mic fader,
+//! then a wet-only reverb and delay beside it. Only [`VocalRack::prepare`] allocates, and dropping a rack joins the threads
 //! of its plug-in hosts, so neither belongs on the audio thread.
 
 use std::sync::Arc;
@@ -7,20 +7,25 @@ use std::sync::Arc;
 use foil_dsp::dynamics::Limiter;
 use foil_project::session::{
     DeviceId,
-    live::{RackSlot, Scene, SlotId, SongPreset, VocalPreset},
+    live::{PitchBinding, PitchSettings, RackSlot, Scene, SlotId, SongPreset, VocalPreset},
     routing::{PluginKey, PluginState, SEND_SILENCE_DB},
 };
 
 use super::{
     BuiltIn, ChainCurves, ChainRole, CurveTable, Delay, Fault, Insert, LiveChain, Processing,
-    TransportClock,
+    TransportClock, realtime::PitchBatch,
 };
 use crate::{
     EffectFailureKind,
+    live::{PitchStatus, eligible_pitch_parameters},
     plugin::{Cancellation, ChainConfig, ChainWorker, UnitSpec},
     recording::BeatGrid,
     render::BLOCK_FRAMES,
 };
+
+mod pitch;
+use pitch::PitchStage;
+pub(crate) use pitch::Tuning;
 
 #[cfg(test)]
 mod tests;
@@ -40,13 +45,16 @@ pub enum VocalError {
         kind: EffectFailureKind,
         reason: String,
     },
-    /// The loaded inserts and the limiter delay the voice by more than `limit` frames.
+    /// Pitch correction, the loaded inserts and the limiter delay the voice by more than
+    /// `limit` frames.
     #[error(
-        "The vocal rack delays the voice by {frames} frames; the 30 ms limit is {limit}. Choose a smaller buffer or fewer effects."
+        "The vocal rack delays the voice by {frames} frames, {pitch} of them for built-in pitch correction; the 30 ms limit is {limit}. Choose a smaller buffer or fewer effects."
     )]
     Budget {
         frames: usize,
         limit: usize,
+        /// The delay of built-in pitch correction, 0 without it.
+        pitch: usize,
         /// The delay of each loaded insert.
         slots: Vec<(SlotId, usize)>,
     },
@@ -65,6 +73,7 @@ pub(crate) struct VocalMix {
     pub bypass: u8,
     /// `false` bypasses every insert and silences the reverb and delay.
     pub fx: bool,
+    pub pitch: PitchSettings,
 }
 
 impl VocalMix {
@@ -82,6 +91,7 @@ impl VocalMix {
             delay_db: scene.delay_send_db,
             bypass,
             fx: true,
+            pitch: scene.pitch,
         }
     }
 
@@ -94,6 +104,7 @@ impl VocalMix {
             delay_db: SEND_SILENCE_DB,
             bypass: 0,
             fx: true,
+            pitch: PitchSettings::default(),
         };
         match preset {
             VocalPreset::Talk(talk) => Self {
@@ -158,9 +169,54 @@ struct Slot {
     unit: Unit,
     /// The share of the processed signal in the output.
     wet: Ramp,
+    /// Only the slot that pitch correction sends settings to has one.
+    gate: Option<Box<Gate>>,
+}
+
+/// Holds a mapped plug-in bypassed until it has processed audio with the scene's settings.
+struct Gate {
+    /// The last batch queued for the chain.
+    sent: PitchBatch,
+    /// The scene wants the plug-in heard.
+    on: bool,
+    /// On, but the reply carrying `sent` has not reached the output.
+    waiting: bool,
+    ramp_frames: u32,
+}
+
+impl Gate {
+    fn send(&mut self, chain: &mut LiveChain, mut batch: PitchBatch) {
+        batch.revision = self.sent.revision + 1;
+        self.sent = batch;
+        chain.set_pitch_batch(batch);
+    }
 }
 
 impl Slot {
+    /// Turns the slot on or off. A mapped plug-in is sent `batch` and turns on only once it
+    /// answers with it.
+    fn switch(&mut self, on: bool, batch: Option<&PitchBatch>, frames: u32) {
+        let (Some(gate), Some(batch), Unit::External { chain, .. }) =
+            (&mut self.gate, batch, &mut self.unit)
+        else {
+            self.wet.set(f32::from(u8::from(on)), frames);
+            return;
+        };
+        if !on {
+            gate.on = false;
+            gate.waiting = false;
+            self.wet.set(0., frames);
+            return;
+        }
+        // Turning on sends even unchanged settings, to learn when they are heard.
+        let activates = !gate.on;
+        if activates || gate.sent.len != batch.len || gate.sent.values != batch.values {
+            gate.send(chain, *batch);
+        }
+        gate.on = true;
+        gate.waiting |= activates;
+    }
+
     fn process(&mut self, clock: TransportClock, grid: &BeatGrid, block: &mut [[f32; 2]]) {
         let len = block.len();
         let mut dry = [[0.; 2]; BLOCK_FRAMES];
@@ -168,6 +224,8 @@ impl Slot {
         // Whether the host answered in time for each frame.
         let mut answered = [true; BLOCK_FRAMES];
         let mut failed = false;
+        // The first frame that the plug-in processed with the settings it waits for.
+        let mut ready = None;
         match &mut self.unit {
             Unit::BuiltIn(effect) => {
                 dry.copy_from_slice(block);
@@ -194,9 +252,19 @@ impl Slot {
                     Some(&mut answered[..len]),
                 );
                 failed = fault.is_stopped();
+                if self.gate.as_ref().is_some_and(|gate| gate.waiting) {
+                    ready = chain.pitch_ready();
+                }
             }
         }
-        for ((frame, dry), answered) in block.iter_mut().zip(dry).zip(answered) {
+        for (index, ((frame, dry), answered)) in block.iter_mut().zip(dry).zip(answered).enumerate()
+        {
+            if ready == Some(index)
+                && let Some(gate) = &mut self.gate
+            {
+                gate.waiting = false;
+                self.wet.set(1., gate.ramp_frames);
+            }
             let wet = self.wet.next();
             // A failed plug-in stays silent even when bypassed: its dry signal returns only once
             // the user excludes or retries it.
@@ -215,6 +283,13 @@ impl Slot {
             Unit::External { chain, dry, .. } => {
                 chain.reset();
                 dry.reset();
+                if let Some(gate) = &mut self.gate
+                    && gate.on
+                {
+                    gate.send(chain, gate.sent);
+                    gate.waiting = true;
+                    self.wet.set(0., 0);
+                }
             }
         }
         self.wet.snap();
@@ -228,6 +303,7 @@ struct Spatial {
 
 pub(crate) struct VocalRack {
     grid: BeatGrid,
+    pitch: PitchStage,
     slots: Vec<Slot>,
     /// Reverb and delay. A talk preset has none.
     spatial: Option<[Spatial; 2]>,
@@ -251,6 +327,7 @@ impl VocalRack {
         synced: bool,
         processing: Processing,
         excluded: &[SlotId],
+        tuning: Tuning,
         cancel: &Cancellation,
     ) -> Result<Self, VocalError> {
         let rate_hz = processing.rate_hz;
@@ -258,7 +335,9 @@ impl VocalRack {
         let mut budget = 256 * 1024 * 1024 / size_of::<[f32; 2]>();
         let mut slots = Vec::with_capacity(preset.inserts().len());
         let mut delays = Vec::with_capacity(preset.inserts().len());
-        let mut latency = 0_usize;
+        let pitch = PitchStage::prepare(preset, tuning, rate_hz)?;
+        let ramp_frames = (rate_hz * RAMP_MS / 1000).max(1);
+        let mut latency = pitch.latency_frames();
         for (index, insert) in preset.inserts().iter().enumerate() {
             if cancel.cancelled() {
                 return Err(VocalError::Cancelled);
@@ -266,12 +345,16 @@ impl VocalRack {
             if excluded.contains(&insert.id) {
                 continue;
             }
+            let mapping = pitch.mapping(insert.id);
             let (unit, frames) = if insert.is_external() {
                 external(
                     insert,
                     &grid,
                     &table,
-                    latency,
+                    Placement {
+                        upstream: latency,
+                        mapping,
+                    },
                     processing,
                     cancel,
                     &mut budget,
@@ -297,6 +380,14 @@ impl VocalRack {
                 index,
                 unit,
                 wet: Ramp::default(),
+                gate: (!mapping.is_empty()).then(|| {
+                    Box::new(Gate {
+                        sent: PitchBatch::default(),
+                        on: false,
+                        waiting: false,
+                        ramp_frames,
+                    })
+                }),
             });
         }
         let limit = rate_hz as usize * crate::live::PROCESSING_BUDGET.as_millis() as usize / 1000;
@@ -305,6 +396,7 @@ impl VocalRack {
             return Err(VocalError::Budget {
                 frames,
                 limit,
+                pitch: pitch.latency_frames(),
                 slots: delays,
             });
         }
@@ -324,12 +416,13 @@ impl VocalRack {
         }
         let mut rack = Self {
             grid,
+            pitch,
             slots,
             spatial,
             gain: Ramp::default(),
             returns: Ramp::default(),
             latency,
-            ramp_frames: (rate_hz * RAMP_MS / 1000).max(1),
+            ramp_frames,
             sample: 0,
             fresh: true,
         };
@@ -343,9 +436,14 @@ impl VocalRack {
         let linear = |db: f32| 10_f32.powf(db / 20.);
         let gain = if mix.mic_mute { 0. } else { linear(mix.mic_db) };
         self.gain.set(gain, frames);
+        self.pitch.set(&mix.pitch, mix.fx);
         for slot in &mut self.slots {
-            let on = mix.fx && mix.bypass & (1 << slot.index) == 0;
-            slot.wet.set(f32::from(u8::from(on)), frames);
+            // The pitch switch alone bypasses an external engine's slot.
+            let (on, batch) = match self.pitch.external(slot.id) {
+                Some((on, batch)) => (on, Some(batch)),
+                None => (mix.fx && mix.bypass & (1 << slot.index) == 0, None),
+            };
+            slot.switch(on, batch, frames);
         }
         self.returns.set(f32::from(u8::from(mix.fx)), frames);
         if let Some(spatial) = &mut self.spatial {
@@ -377,6 +475,7 @@ impl VocalRack {
     }
 
     fn render(&mut self, clock: TransportClock, block: &mut [[f32; 2]]) {
+        self.pitch.process(block);
         for slot in &mut self.slots {
             slot.process(clock, &self.grid, block);
         }
@@ -416,6 +515,7 @@ impl VocalRack {
     /// Drops everything still ringing or in flight. Plug-in inserts need [`Self::latency_frames`]
     /// of input again before they are heard.
     pub fn reset(&mut self) {
+        self.pitch.reset();
         for slot in &mut self.slots {
             slot.reset();
         }
@@ -430,7 +530,25 @@ impl VocalRack {
         self.fresh = true;
     }
 
-    /// The delay of the inserts, without the limiter.
+    /// What pitch correction does with the last mix and input.
+    pub fn pitch_status(&self) -> PitchStatus {
+        self.pitch.status(|id| {
+            self.slots
+                .iter()
+                .find(|slot| {
+                    slot.id == id
+                        && !matches!(&slot.unit, Unit::External { fault, .. } if fault.is_stopped())
+                })
+                .map(|slot| slot.gate.as_ref().is_some_and(|gate| gate.waiting))
+        })
+    }
+
+    /// Non-finite samples pitch correction has silenced since the last call.
+    pub fn take_non_finite(&mut self) -> u64 {
+        self.pitch.take_non_finite()
+    }
+
+    /// The delay of built-in pitch correction and the inserts, without the limiter.
     pub fn latency_frames(&self) -> usize {
         self.latency
     }
@@ -511,13 +629,20 @@ fn spatial(
     ])
 }
 
-/// Hosts one plug-in by itself, so that a scene can bypass it without reloading any. `upstream`
-/// is the delay ahead of it.
+/// Where an external insert sits in its rack.
+struct Placement<'a> {
+    /// The delay ahead of it.
+    upstream: usize,
+    /// The parameters pitch correction drives. Empty for any other insert.
+    mapping: &'a [PitchBinding],
+}
+
+/// Hosts one plug-in by itself, so that a scene can bypass it without reloading any.
 fn external(
     insert: &RackSlot,
     grid: &BeatGrid,
     table: &Arc<CurveTable>,
-    upstream: usize,
+    Placement { upstream, mapping }: Placement<'_>,
     processing: Processing,
     cancel: &Cancellation,
     budget: &mut usize,
@@ -539,7 +664,10 @@ fn external(
         crate::plugin::Error::Cancelled => VocalError::Cancelled,
         error => slot_error((&error).into(), error.to_string()),
     };
-    let spec = UnitSpec::from(&insert.plugin);
+    let mut spec = UnitSpec::from(&insert.plugin);
+    if !mapping.is_empty() {
+        spec = spec.driven(mapping.iter().map(PitchBinding::address).collect());
+    }
     let config = ChainConfig::new(rate_hz, quantum, false);
     let mut worker = ChainWorker::prepare_cancellable(std::slice::from_ref(&spec), config, cancel)
         .map_err(host_error)?;
@@ -553,6 +681,19 @@ fn external(
             format!("Version {installed} is installed; the preset was saved with {version}."),
         ));
     }
+    let unmapped = |address: u64| {
+        slot_error(
+            EffectFailureKind::Render,
+            format!(
+                "Pitch correction cannot use parameter {address} as it was connected. Reconnect it or switch to the plug-in's own settings."
+            ),
+        )
+    };
+    if let Some(&address) = info.missing.first()
+        && !mapping.is_empty()
+    {
+        return Err(unmapped(address));
+    }
     let reported = (info.latency_seconds * f64::from(rate_hz)).round();
     if !(0.0..=(32 * 1024 * 1024) as f64).contains(&reported) {
         return Err(slot_error(
@@ -560,7 +701,13 @@ fn external(
             "Invalid plug-in latency.".into(),
         ));
     }
-    let latency = reported as usize + 2 * quantum as usize;
+    let reported = reported as usize;
+    let latency = reported + 2 * quantum as usize;
+    if !mapping.is_empty() {
+        let mut parameters = worker.parameters(0).map_err(host_error)?;
+        eligible_pitch_parameters(&mut parameters);
+        pitch::check_mapping(mapping, &parameters).map_err(unmapped)?;
+    }
     let devices: Arc<[DeviceId]> = Arc::from([DeviceId::Plugin(insert.id.0)]);
     let fault = Arc::new(
         Fault::new(
@@ -573,7 +720,7 @@ fn external(
     );
     let lifetime = Cancellation::default();
     worker.adopt(&lifetime).map_err(host_error)?;
-    let chain = LiveChain::new(
+    let mut chain = LiveChain::new(
         worker,
         ChainCurves {
             grid: grid.clone(),
@@ -588,6 +735,9 @@ fn external(
         manual,
     )
     .map_err(|reason| slot_error(EffectFailureKind::Render, reason))?;
+    if !mapping.is_empty() {
+        chain.enable_pitch(reported);
+    }
     let dry = Delay::new(latency, budget).map_err(VocalError::Invalid)?;
     Ok((
         Unit::External {

@@ -10,7 +10,8 @@ use foil_project::{
         Session,
         effects::BuiltInEffect,
         live::{
-            Analysis, LiveMedia, LiveSong, MediaDigest, MediaKind, Scene, SongPreset, TalkPreset,
+            Analysis, LiveMedia, LiveSong, MediaDigest, MediaKind, PitchRange, PitchScale,
+            PitchSettings, ScaleKind, Scene, SongPreset, TalkPreset, Vibrato, VibratoShape,
             VocalPreset,
         },
     },
@@ -26,6 +27,9 @@ use crate::{
     },
     plugin::Cancellation,
 };
+
+#[path = "tests/pitch.rs"]
+mod pitch;
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 128;
@@ -59,11 +63,10 @@ struct Fixture {
     path: std::path::PathBuf,
 }
 
-/// A song whose start scene has its own microphone level.
-fn fixture(directory: &Path, sign: f32, mic_db: f32) -> Fixture {
-    let path = directory.join(if sign > 0.0 { "a.wav" } else { "b.wav" });
+/// A stereo backing of `SONG_FRAMES` with the same sample on both sides.
+fn write_backing(path: &Path, sample: impl Fn(u64) -> f32) {
     let mut writer = foil_dsp::wav::WavWriter::new(
-        File::create(&path).unwrap(),
+        File::create(path).unwrap(),
         foil_dsp::wav::WavSpec {
             sample_rate_hz: RATE,
             sample_format: foil_dsp::wav::SampleFormat::Float32,
@@ -71,9 +74,15 @@ fn fixture(directory: &Path, sign: f32, mic_db: f32) -> Fixture {
         },
     )
     .unwrap();
-    let frames: Vec<_> = (0..SONG_FRAMES).map(|at| [ramp(sign, at); 2]).collect();
+    let frames: Vec<_> = (0..SONG_FRAMES).map(|at| [sample(at); 2]).collect();
     writer.write_frames(&frames).unwrap();
     writer.finish().unwrap();
+}
+
+/// A song whose start scene has its own microphone level.
+fn fixture(directory: &Path, sign: f32, mic_db: f32) -> Fixture {
+    let path = directory.join(if sign > 0.0 { "a.wav" } else { "b.wav" });
+    write_backing(&path, |at| ramp(sign, at));
 
     // Prepared audio is shared by digest, so files with different content need different ones.
     let digest = MediaDigest([if sign > 0.0 { 0xa1 } else { 0xb2 }; 32]);
@@ -768,8 +777,40 @@ fn live_levels_cross_to_the_control_thread_unchanged() {
         bypass: 0b1010_0001,
         fx: false,
         click: true,
+        // No field at its default, so a dropped or crossed word shows.
+        pitch: PitchSettings {
+            enabled: true,
+            scale: PitchScale::Manual {
+                root: 11,
+                scale: ScaleKind::MelodicMinor,
+            },
+            include: 0b0000_0000_0010,
+            remove: 0b0000_0001_0000,
+            bypass: 0b1000_0000_0000,
+            range: PitchRange::High,
+            tracking: 91,
+            reference_tenths_hz: 4421,
+            retune_ms: 399,
+            amount: 73,
+            flex: 61,
+            humanize: 47,
+            preserve_formants: false,
+            throat_percent: 123,
+            natural_vibrato: -87,
+            ignore_vibrato: false,
+            vibrato: Vibrato {
+                shape: VibratoShape::Square,
+                rate_tenths_hz: 117,
+                delay_ms: 1999,
+                onset_ms: 1234,
+                variation: 99,
+                pitch_cents: 98,
+                amplitude_percent: 49,
+                formant_percent: 19,
+            },
+        },
     };
-    for _ in 0..2 {
+    for _ in 0..3 {
         cell.write(&mix);
         assert_eq!(cell.read(&mut seen), Some(mix));
         assert_eq!(cell.read(&mut seen), None);
@@ -777,6 +818,18 @@ fn live_levels_cross_to_the_control_thread_unchanged() {
         mix.backing_muted = !mix.backing_muted;
         mix.fx = !mix.fx;
         mix.click = !mix.click;
+        mix.pitch = if mix.pitch.enabled {
+            PitchSettings {
+                scale: PitchScale::Chromatic,
+                ..PitchSettings::default()
+            }
+        } else {
+            PitchSettings {
+                enabled: true,
+                natural_vibrato: 100,
+                ..PitchSettings::default()
+            }
+        };
     }
 }
 

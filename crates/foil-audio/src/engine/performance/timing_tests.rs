@@ -9,7 +9,9 @@ use std::{
 use cpal::{InputStreamTimestamp, StreamInstant};
 use foil_project::session::{
     ChannelId,
-    live::{Analysis, LiveMedia, LiveSong, MediaDigest, MediaKind, TalkPreset, VocalPreset},
+    live::{
+        Analysis, LiveMedia, LiveSong, MediaDigest, MediaKind, PitchEngine, TalkPreset, VocalPreset,
+    },
 };
 
 use super::*;
@@ -37,7 +39,7 @@ fn talk(rate: u32, block: usize) -> PreparedTalk {
 }
 
 /// A dry song at unity, without a backing.
-fn song(rate: u32, block: usize) -> Box<PreparedSong> {
+fn song(rate: u32, block: usize, pitch: PitchEngine) -> Box<PreparedSong> {
     let media = LiveMedia::new(
         MediaDigest([0x7a; 32]),
         MediaKind::Wav,
@@ -47,6 +49,8 @@ fn song(rate: u32, block: usize) -> Box<PreparedSong> {
     )
     .unwrap();
     let song = LiveSong::new("Song", media).unwrap();
+    let preset = song.preset().clone().with_pitch(pitch).unwrap();
+    let song = song.with_preset(preset);
     let cancel = Cancellation::default();
     Box::new(PreparedSong::prepare(&song, 1, rate, block, true, &[], &cancel).unwrap())
 }
@@ -54,7 +58,7 @@ fn song(rate: u32, block: usize) -> Box<PreparedSong> {
 /// Plays a quarter second and compares every reading with the age of the input sample that the
 /// PCM shows was played. Input blocks arrive only once complete, as from a converter, and the
 /// output timestamps jitter, so only the block that played a sample can time it.
-fn readings_match_the_pcm(rate: u32, input: usize, output: usize, sung: bool) {
+fn readings_match_the_pcm(rate: u32, input: usize, output: usize, sung: Option<PitchEngine>) {
     let (mut engine, mut device) = AudioEngine::with_manual_output(rate).unwrap();
     let status = engine.poll();
     let choice = OutputChoice {
@@ -68,8 +72,9 @@ fn readings_match_the_pcm(rate: u32, input: usize, output: usize, sung: bool) {
         BufferChoice::Fixed(input as u32),
     );
     let mut live = engine.enter_live(choice, talk(rate, output)).unwrap();
-    if sung {
-        live.submit(LiveCommand::Cue(song(rate, output))).unwrap();
+    if let Some(pitch) = sung.clone() {
+        live.submit(LiveCommand::Cue(song(rate, output, pitch)))
+            .unwrap();
     } else {
         live.set_talk(true);
     }
@@ -111,7 +116,7 @@ fn readings_match_the_pcm(rate: u32, input: usize, output: usize, sung: bool) {
         let expected = (ns(at, rate) + OUTPUT_DELAY_NS + jitter) as f64 - captured_ns;
         assert!(
             (measured.as_nanos() as f64 - expected).abs() < 500.0,
-            "{rate} Hz, {input}/{output}, sung {sung}, frame {start}: {measured:?} != {expected} ns",
+            "{rate} Hz, {input}/{output}, sung {sung:?}, frame {start}: {measured:?} != {expected} ns",
         );
         checked += 1;
     }
@@ -122,11 +127,13 @@ fn readings_match_the_pcm(rate: u32, input: usize, output: usize, sung: bool) {
 fn live_measured_latency_is_the_age_of_the_input_the_output_played() {
     for rate in [44_100, 48_000] {
         for (input, output, sung) in [
-            (32, 32, false),
-            (32, 256, true),
-            (256, 32, false),
-            (64, 128, true),
-            (256, 256, false),
+            (32, 32, None),
+            (32, 256, Some(PitchEngine::None)),
+            (256, 32, None),
+            (64, 128, Some(PitchEngine::None)),
+            (256, 256, None),
+            // The corrector's delay counts, also while its scene leaves it off.
+            (64, 128, Some(PitchEngine::BuiltIn)),
         ] {
             readings_match_the_pcm(rate, input, output, sung);
         }
@@ -354,7 +361,7 @@ fn live_measured_latency_needs_a_microphone_that_is_heard() {
 #[test]
 fn live_status_reports_the_bypass_of_the_song_in_use() {
     let mut callback = Callback::new();
-    let prepared = song(RATE, BLOCK);
+    let prepared = song(RATE, BLOCK, PitchEngine::None);
     let mix = LiveMix {
         bypass: 0b10,
         ..prepared.mix()

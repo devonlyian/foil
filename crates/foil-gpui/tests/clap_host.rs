@@ -45,6 +45,8 @@ use foil_project::{
 #[path = "clap_fixture/bundle.rs"]
 mod bundle;
 use bundle::install;
+#[path = "clap_fixture/live_pitch.rs"]
+mod live_pitch;
 #[path = "clap_fixture/live_rig.rs"]
 mod live_rig;
 

@@ -3,7 +3,7 @@
 use std::{f32::consts::TAU, path::Path, process::Command, sync::Arc};
 
 use foil_audio::CallbackAllocator;
-use foil_audio::live::{Installation, installation};
+use foil_audio::live::{Installation, installation, pitch_parameters};
 use foil_audio::{
     AudioEngine, AuditionCache, AuditionError, AuditionJob, BufferChoice, EffectFailureKind,
     EffectSlotState, EngineStatus, ExportDepth, ExportError, ExportJob, ExportRange,
@@ -571,6 +571,68 @@ fn au_parameters_follow_a_curve_and_return_to_their_own_values() {
     for mut worker in [still, moved] {
         worker.close().unwrap();
     }
+}
+
+#[test]
+fn au_parameters_offered_for_pitch_are_public_and_drivable() {
+    plugin::set_test_host_executable(Path::new(env!("CARGO_BIN_EXE_foil-app")))
+        .expect("configure the real app binary as Audio Unit host");
+    let components = plugin::enumerate().expect("scan installed Audio Units");
+    let distortion = find(&components, &[*b"dist"]);
+    let listed = ChainWorker::prepare(&[unit(distortion, Arc::from([]))], config(false))
+        .and_then(|mut worker| {
+            let parameters = worker.parameters(0)?;
+            worker.close()?;
+            Ok(parameters)
+        })
+        .expect("list the distortion's parameters");
+    let decay = listed
+        .iter()
+        .find(|parameter| parameter.name == "Decay" && parameter.automatable)
+        .unwrap_or_else(|| panic!("no decay among {listed:?}"));
+    let address = decay.address;
+    // A value away from the default, so that reading the saved one is visible.
+    let own = decay.minimum + (decay.maximum - decay.minimum) * 0.75;
+    let saved = au_state(distortion, Arc::from([])).with_own(Arc::from([(address, own)]));
+
+    let offered = pitch_parameters(&saved, config(false), &Cancellation::default())
+        .expect("read what can be mapped");
+    let mut addresses: Vec<_> = offered.iter().map(|p| p.address).collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    assert_eq!(addresses.len(), offered.len(), "{offered:?}");
+    for parameter in &offered {
+        assert!(parameter.writable && parameter.automatable, "{parameter:?}");
+        let value = parameter.value.expect("a current value");
+        assert!(
+            (parameter.minimum..=parameter.maximum).contains(&value),
+            "{parameter:?}"
+        );
+    }
+    let found = offered
+        .iter()
+        .find(|parameter| parameter.address == address)
+        .unwrap_or_else(|| panic!("no decay among {offered:?}"));
+    assert_eq!(
+        (found.minimum, found.maximum),
+        (decay.minimum, decay.maximum)
+    );
+    assert!((found.value.unwrap() - own).abs() < 1e-3);
+
+    let spec = UnitSpec::from(&saved).driven(Arc::from([address]));
+    let mut worker = ChainWorker::prepare(&[spec], config(false)).expect("prepare driven");
+    assert!(worker.units()[0].missing.is_empty());
+    let value = |worker: &mut ChainWorker| {
+        let parameters = worker.parameters(0).expect("read parameters");
+        let found = parameters.iter().find(|p| p.address == address);
+        found.and_then(|parameter| parameter.value).unwrap()
+    };
+    let event = ParameterEvent::new(0, 0, address, found.minimum);
+    scheduled(&mut worker, &[(0, event)]);
+    assert!((value(&mut worker) - found.minimum).abs() < 1e-3);
+    worker.drive(0, &[]).unwrap();
+    assert!((value(&mut worker) - own).abs() < 1e-3);
+    worker.close().unwrap();
 }
 
 #[test]

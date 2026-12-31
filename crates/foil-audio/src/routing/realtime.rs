@@ -14,7 +14,7 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::{
     instrument::{INSTRUMENT_OVERFLOW, InstrumentEvents, MAX_INSTRUMENT_EVENTS, SourceEvent},
-    plugin::{ChainWorker, UnitInfo},
+    plugin::{ChainWorker, ParameterEvent, UnitInfo},
 };
 
 use foil_project::session::DeviceId;
@@ -31,6 +31,28 @@ const RUNNING: u8 = 0;
 const DEADLINE: u8 = 1;
 const OVERFLOW: u8 = 2;
 const WORKER_ERROR: u8 = 3;
+
+const PITCH_VALUES: usize = 33;
+
+/// The complete mapped pitch settings of an external effect, in the order they are sent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PitchBatch {
+    /// Changes with every change of the values and every reactivation.
+    pub revision: u64,
+    pub len: usize,
+    /// Parameter addresses and values; only the first `len` count.
+    pub values: [(u64, f64); PITCH_VALUES],
+}
+
+impl Default for PitchBatch {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            len: 0,
+            values: [(0, 0.); PITCH_VALUES],
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainStatus {
@@ -248,6 +270,46 @@ struct Packet {
     submitted: Option<Instant>,
     /// How long after `submitted` the reply was ready.
     turnaround: Duration,
+    /// The latest pitch settings when the block began. `None` unless the chain maps pitch.
+    pitch: Option<Box<Option<PitchBatch>>>,
+    /// Frames the host had rendered with these settings before this block.
+    pitch_age: u64,
+}
+
+/// What the worker has told its host about pitch in the current generation.
+#[derive(Default)]
+struct PitchSent {
+    /// Frames the host has rendered.
+    frames: u64,
+    /// The revision it has, and the frame it took effect at.
+    sent: Option<(u64, u64)>,
+}
+
+impl PitchSent {
+    /// Records that the host renders `packet` next. Returns the settings it needs first.
+    fn stamp(&mut self, packet: &mut Packet) -> Option<PitchBatch> {
+        let start = self.frames;
+        self.frames += packet.samples.len() as u64;
+        let batch = (**packet.pitch.as_ref()?)?;
+        let (due, since) = match self.sent {
+            Some((revision, since)) if revision == batch.revision => (None, since),
+            _ => (Some(batch), start),
+        };
+        self.sent = Some((batch.revision, since));
+        packet.pitch_age = start - since;
+        due
+    }
+}
+
+/// The callback's side of a mapped pitch effect.
+struct Pitch {
+    /// The delay the plug-in itself reports, in frames.
+    reported: usize,
+    batch: Option<PitchBatch>,
+    /// Whether the output has carried the latest revision.
+    ready: bool,
+    /// Where it first did in the most recent `process` block.
+    at: Option<usize>,
 }
 
 /// The longest host reply in the current and the previous second of audio.
@@ -289,6 +351,7 @@ struct Worker {
     curves: BlockCurves,
     generation: Option<u64>,
     clock: HostClock,
+    pitch: PitchSent,
     /// Counts the blocks sent to the host, which may be several for each packet.
     sequence: u64,
     status: Arc<Fault>,
@@ -313,16 +376,27 @@ impl Worker {
                 }
                 self.curves.reset();
                 self.clock.last = None;
+                self.pitch = PitchSent::default();
             }
             self.generation = Some(packet.generation);
             let clock = packet.clock.expect("a submitted packet has a clock");
             let len = packet.samples.len();
+            let mut pitch = self.pitch.stamp(&mut packet);
             let mut events = packet.events.as_mut_slice();
             let mut at = 0;
             while at < len {
                 let (_, end) =
                     self.clock
                         .slice(&mut self.host, &mut self.curves, clock, at, len)?;
+                // Only a Live effect maps pitch, and its curve table is empty, so this
+                // replaces no automation.
+                if let Some(batch) = pitch.take() {
+                    self.host.schedule(
+                        batch.values[..batch.len]
+                            .iter()
+                            .map(|&(address, value)| ParameterEvent::new(0, 0, address, value)),
+                    );
+                }
                 let first = packet.first + at as u64;
                 if let Some(instrument) = &mut self.instrument {
                     let Ok(events) = instrument.translate(take_events(&mut events, at, end)) else {
@@ -388,6 +462,8 @@ pub(super) struct LiveChain {
     missed: u8,
     /// Only a Live vocal chain measures its host.
     replies: Option<Replies>,
+    /// Only a chain with mapped pitch parameters has one.
+    pitch: Option<Pitch>,
     fault: Arc<Fault>,
     shutdown: Arc<AtomicBool>,
     cancel: crate::plugin::Cancellation,
@@ -472,6 +548,7 @@ impl LiveChain {
             curves,
             generation: None,
             clock: HostClock::new(grid),
+            pitch: PitchSent::default(),
             sequence: 0,
             status: Arc::clone(fault),
         };
@@ -535,6 +612,8 @@ impl LiveChain {
                 clock: None,
                 submitted: None,
                 turnaround: Duration::ZERO,
+                pitch: None,
+                pitch_age: 0,
             })
         });
         (
@@ -551,6 +630,7 @@ impl LiveChain {
                 origin: 0,
                 missed: 0,
                 replies: None,
+                pitch: None,
                 fault,
                 shutdown: Arc::new(AtomicBool::new(false)),
                 cancel,
@@ -576,6 +656,41 @@ impl LiveChain {
             current: Duration::ZERO,
             previous: Duration::ZERO,
         });
+    }
+
+    /// Makes a freshly created chain carry pitch settings to a plug-in that reports
+    /// `reported` frames of delay.
+    pub(super) fn enable_pitch(&mut self, reported: usize) {
+        for packet in self.free.iter_mut().flatten() {
+            packet.pitch = Some(Box::new(None));
+        }
+        self.pitch = Some(Pitch {
+            reported,
+            batch: None,
+            ready: false,
+            at: None,
+        });
+    }
+
+    /// Sends `batch` from the next quantum on.
+    pub(super) fn set_pitch_batch(&mut self, batch: PitchBatch) {
+        let Some(pitch) = &mut self.pitch else {
+            return;
+        };
+        if pitch
+            .batch
+            .is_none_or(|current| current.revision != batch.revision)
+        {
+            pitch.ready = false;
+            pitch.at = None;
+        }
+        pitch.batch = Some(batch);
+    }
+
+    /// The first frame of the most recent `process` block whose output has the latest revision
+    /// behind the plug-in's own delay. 0 if an earlier block already had it.
+    pub(super) fn pitch_ready(&self) -> Option<usize> {
+        self.pitch.as_ref()?.at
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -645,6 +760,10 @@ impl LiveChain {
         self.position = 0;
         self.sequence = 0;
         self.missed = 0;
+        if let Some(pitch) = &mut self.pitch {
+            pitch.ready = false;
+            pitch.at = None;
+        }
     }
 
     fn begin_quantum(&mut self, clock: TransportClock) {
@@ -701,6 +820,9 @@ impl LiveChain {
             packet.first = first;
             packet.clock = Some(clock);
             packet.events.clear();
+            if let (Some(pitch), Some(slot)) = (&self.pitch, &mut packet.pitch) {
+                **slot = pitch.batch;
+            }
         } else if self.fault.role == ChainRole::Instrument {
             // Dropping any request could lose an Off even when this chunk is empty.
             self.fault.instrument_overflow();
@@ -733,9 +855,23 @@ impl LiveChain {
         mut wet: Option<&mut [bool]>,
     ) {
         let silent = self.fault.role.silent_on_failure();
+        if let Some(pitch) = &mut self.pitch {
+            pitch.at = pitch.ready.then_some(0);
+        }
         for (index, sample) in samples.iter_mut().enumerate() {
             if self.position == 0 {
                 self.begin_quantum(clock.advance(index as u64));
+            }
+            if let (Some(pitch), Some(packet)) = (&mut self.pitch, &self.reading)
+                && !pitch.ready
+                && let Some(batch) = packet.pitch.as_deref().and_then(Option::as_ref)
+                && pitch
+                    .batch
+                    .is_some_and(|latest| latest.revision == batch.revision)
+                && packet.pitch_age + self.position as u64 >= pitch.reported as u64
+            {
+                pitch.ready = true;
+                pitch.at = Some(index);
             }
             if let Some(packet) = &mut self.writing {
                 packet.samples[self.position] = *sample;
@@ -938,6 +1074,62 @@ mod tests {
         chain.process_instrument(clock(0), &[], &mut [[0.; 2]; QUANTUM]);
         assert!(input.pop().unwrap().submitted.is_none());
         assert_eq!(chain.fault.slot(device).unwrap().turnaround, None);
+    }
+
+    #[test]
+    fn mapped_pitch_is_ready_where_the_reported_delay_of_the_latest_values_ends() {
+        let device = DeviceId::Plugin("00000000-0000-4000-8000-000000000001".parse().unwrap());
+        let fault = Arc::new(Fault::new(
+            "Pitch effect".into(),
+            Arc::from([device]),
+            ChainRole::LiveVocal,
+            None,
+        ));
+        let (mut chain, mut input, mut output) =
+            LiveChain::packets(QUANTUM, false, fault, Default::default());
+        chain.enable_pitch(QUANTUM + 2);
+        let batch = |revision| PitchBatch {
+            revision,
+            ..PitchBatch::default()
+        };
+        chain.set_pitch_batch(batch(1));
+        let mut host = PitchSent::default();
+        let mut sample = 0;
+        // Runs one callback and lets the host answer it. Returns where the values became
+        // audible and which revisions the host was told.
+        let mut run = |chain: &mut LiveChain, frames: usize| {
+            let mut samples = [[0.; 2]; 3 * QUANTUM];
+            chain.process(
+                clock(sample),
+                &mut samples[..frames],
+                None,
+                &mut Delay::default(),
+                None,
+            );
+            sample += frames as u64;
+            let mut told = Vec::new();
+            while let Ok(mut packet) = input.pop() {
+                told.extend(host.stamp(&mut packet).map(|batch| batch.revision));
+                assert!(output.push(packet).is_ok());
+            }
+            (chain.pitch_ready(), told)
+        };
+
+        assert_eq!(run(&mut chain, QUANTUM), (None, vec![1]));
+        assert_eq!(run(&mut chain, QUANTUM), (None, vec![]));
+        // Its first reply is read in the third quantum, the delay ends 2 frames into the fourth.
+        assert_eq!(run(&mut chain, QUANTUM), (None, vec![]));
+        assert_eq!(run(&mut chain, 3 * QUANTUM).0, Some(2));
+        assert_eq!(run(&mut chain, 1).0, Some(0));
+
+        // A change inside a quantum goes with the next one.
+        chain.set_pitch_batch(batch(2));
+        assert_eq!(chain.pitch_ready(), None);
+        assert_eq!(run(&mut chain, 3), (None, vec![]));
+        assert_eq!(run(&mut chain, QUANTUM), (None, vec![2]));
+        assert_eq!(run(&mut chain, QUANTUM), (None, vec![]));
+        assert_eq!(run(&mut chain, QUANTUM), (None, vec![]));
+        assert_eq!(run(&mut chain, QUANTUM).0, Some(2));
     }
 
     #[test]

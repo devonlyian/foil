@@ -23,6 +23,8 @@ use rtrb::RingBuffer;
 use super::*;
 #[path = "performance/load.rs"]
 mod load;
+#[path = "performance/pitch_words.rs"]
+mod pitch_words;
 use crate::live::{CheckLength, LiveHealth, Observation};
 use crate::recording::CaptureSignals;
 use crate::{
@@ -115,6 +117,8 @@ struct MixCell {
     /// Odd while being written; zero before the first write.
     version: AtomicU64,
     words: [AtomicU64; 4],
+    /// Published under the same version, so a scene never arrives in halves.
+    pitch: [AtomicU64; pitch_words::PITCH_WORDS],
 }
 
 impl MixCell {
@@ -132,10 +136,14 @@ impl MixCell {
             pair(mix.reverb_send_db, mix.delay_send_db),
             switches,
         ];
+        let pitch = pitch_words::encode(&mix.pitch);
         let version = self.version.load(Relaxed);
         self.version.store(version + 1, Relaxed);
         fence(Release);
         for (slot, word) in self.words.iter().zip(words) {
+            slot.store(word, Relaxed);
+        }
+        for (slot, word) in self.pitch.iter().zip(pitch) {
             slot.store(word, Relaxed);
         }
         self.version.store(version + 2, Release);
@@ -149,6 +157,7 @@ impl MixCell {
         }
         let [generation, gains, sends, switches] =
             std::array::from_fn(|index| self.words[index].load(Relaxed));
+        let pitch = std::array::from_fn(|index| self.pitch[index].load(Relaxed));
         fence(Acquire);
         if self.version.load(Relaxed) != version {
             return None;
@@ -168,6 +177,7 @@ impl MixCell {
             bypass: (switches >> 8) as u8,
             fx: on(2),
             click: on(3),
+            pitch: pitch_words::decode(pitch)?,
         })
     }
 }
@@ -269,7 +279,11 @@ impl LiveHandle {
 fn valid_mix(mix: &LiveMix) -> bool {
     let gain = |db: f32| (MIN_GAIN_DB..=MAX_GAIN_DB).contains(&db);
     let send = |db: f32| db == SEND_SILENCE_DB || (MIN_GAIN_DB..=MAX_SEND_DB).contains(&db);
-    gain(mix.mic_db) && gain(mix.backing_db) && send(mix.reverb_send_db) && send(mix.delay_send_db)
+    gain(mix.mic_db)
+        && gain(mix.backing_db)
+        && send(mix.reverb_send_db)
+        && send(mix.delay_send_db)
+        && mix.pitch.validate().is_ok()
 }
 
 /// The callback's half. It lives inside the output stream's [`Renderer`].
@@ -349,6 +363,9 @@ impl LiveControl {
         let mut status = self.link.poll();
         status.input_route = self.mic;
         status.mic_on = self.mic.is_some();
+        if !status.mic_on {
+            status.pitch = status.pitch.without_input();
+        }
         if self.mic.is_none() {
             status.measured_latency = None;
             status.max_measured_latency = None;

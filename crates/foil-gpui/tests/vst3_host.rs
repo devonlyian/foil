@@ -9,7 +9,10 @@ use std::{
 
 use foil_audio::{
     EffectFailureKind, MidiMessage,
-    live::{EditorEvent, LiveCommand, LiveEditor, LiveMix, LivePlayback},
+    live::{
+        EditorEvent, LiveAudioError, LiveCommand, LiveEditor, LiveMix, LivePlayback,
+        pitch_parameters,
+    },
     plugin::{
         self, Cancellation, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent,
         PluginKind, ScanMode, Transport, UnitSpec,
@@ -39,6 +42,7 @@ const TRIM: u64 = 3;
 const MODE: u64 = 4;
 const THEME: u64 = 5;
 const PEAK: u64 = 6;
+const SELECT: u64 = 8;
 const CLOCK: &str = "464F494C464958545552450000000007";
 /// The mode in which the fixture gain adds a tenth of full scale to its input.
 const BIAS: f64 = 9.;
@@ -224,7 +228,7 @@ fn parameters_are_listed_and_refuse_values_outside_their_range() {
     setup();
     let mut worker = worker(&[fresh(GAIN)]);
     let parameters = worker.parameters(0).unwrap();
-    let [gain, latency, trim, _, _, peak, linked] = parameters.as_slice() else {
+    let [gain, latency, trim, _, _, peak, linked, select] = parameters.as_slice() else {
         panic!("{parameters:?}")
     };
     assert_eq!((gain.address, gain.name.as_str()), (VALUE, "gain"));
@@ -238,6 +242,10 @@ fn parameters_are_listed_and_refuse_values_outside_their_range() {
     assert_eq!((gain.automatable, latency.automatable), (true, false));
     assert_eq!((peak.writable, peak.automatable), (false, false));
     assert_eq!(linked.value, Some(1.), "the two halves can talk");
+    assert_eq!(
+        (select.minimum, select.maximum, select.step, select.value),
+        (0., 4., Some(1.), Some(0.))
+    );
 
     assert_eq!(worker.set_parameter(0, VALUE, 0.75).unwrap(), 0.75);
     for (address, value) in [(VALUE, 1.5), (MODE, 0.5), (PEAK, 0.5), (99, 1.)] {
@@ -477,6 +485,68 @@ fn a_driven_value_changes_on_its_frame_and_gives_the_parameter_back() {
     assert_eq!(driven(&mut worker, 2, &[])[0], 1.5);
     assert_eq!(value(&mut worker, 0, VALUE), Some(0.75));
     worker.close().unwrap();
+}
+
+#[test]
+fn driven_values_reach_stepped_and_continuous_vst3_parameters() {
+    setup();
+    let own = Arc::from([(VALUE, 0.25), (SELECT, 1.)]);
+    let saved = PluginState::new(key(GAIN, false), "Gain", Arc::from([])).with_own(own);
+    let spec = UnitSpec::from(&saved).driven(Arc::from([VALUE, SELECT]));
+    let mut worker = worker(&[spec]);
+    assert!(worker.units()[0].missing.is_empty());
+
+    // Every step has its own value, the ends included.
+    for (sequence, step) in (0..).zip([3., 0., 4., 2.]) {
+        let pcm = driven(
+            &mut worker,
+            sequence,
+            &[(0, VALUE, 0.75), (0, SELECT, step)],
+        );
+        assert_eq!(pcm[0], 1.5);
+        assert_eq!(value(&mut worker, 0, SELECT), Some(step));
+        assert_eq!(value(&mut worker, 0, VALUE), Some(0.75));
+    }
+    worker.drive(0, &[]).unwrap();
+    assert_eq!(driven(&mut worker, 4, &[])[0], 0.5);
+    assert_eq!(value(&mut worker, 0, SELECT), Some(1.));
+    worker.close().unwrap();
+}
+
+#[test]
+fn live_pitch_parameters_are_the_automatable_ones_with_their_saved_values() {
+    setup();
+    let own = Arc::from([(VALUE, 0.25), (SELECT, 3.)]);
+    let saved = PluginState::new(key(GAIN, false), "Gain", Arc::from([])).with_own(own);
+    let cancel = Cancellation::default();
+    let parameters = pitch_parameters(&saved, config(false), &cancel).unwrap();
+    // Latency, mode, theme, peak and linked cannot be automated or written.
+    let offered: Vec<_> = parameters
+        .iter()
+        .map(|parameter| {
+            (
+                parameter.address,
+                parameter.minimum,
+                parameter.maximum,
+                parameter.step,
+                parameter.value,
+            )
+        })
+        .collect();
+    assert_eq!(
+        offered,
+        [
+            (VALUE, 0., 1., None, Some(0.25)),
+            (TRIM, 0., 1., None, Some(0.5)),
+            (SELECT, 0., 4., Some(1.), Some(3.)),
+        ]
+    );
+
+    cancel.cancel();
+    assert!(matches!(
+        pitch_parameters(&saved, config(false), &cancel),
+        Err(LiveAudioError::Cancelled)
+    ));
 }
 
 #[test]
@@ -796,7 +866,7 @@ fn tempo_map_transport_reaches_a_vst3_plugin_in_its_process() {
 
 #[test]
 fn live_search_and_preparation_agree_on_missing_versions() {
-    use foil_audio::live::{Installation, LiveAudioError, PreparedSong, VocalError, installation};
+    use foil_audio::live::{Installation, PreparedSong, VocalError, installation};
 
     setup();
     let cancel = Cancellation::default();
@@ -966,6 +1036,7 @@ fn live_five_inserts_are_refused_in_blocks_of_256_at_48_khz() {
     let Err(LiveAudioError::Vocal(VocalError::Budget {
         frames: 2_667,
         limit: 1_440,
+        pitch: 0,
         slots,
     })) = prepared
     else {

@@ -6,10 +6,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use foil_audio::plugin::Cancellation;
+use foil_audio::{
+    live::{LiveAudioError, VocalError},
+    plugin::Cancellation,
+};
 
 use super::*;
-use crate::messages::Message;
+use crate::messages::{self, Locale, Message};
 
 const PREPARE_FAILED: Message =
     Message::new("Could not prepare the song", "곡을 준비하지 못했습니다");
@@ -48,6 +51,10 @@ const WAIT_FOR_CHANGE: Message = Message::new(
 const CHANGE_NOT_SAVED: Message = Message::new(
     "The change was not saved",
     "변경 내용을 저장하지 않았습니다",
+);
+const SAVE_PITCH_FIRST: Message = Message::new(
+    "Save the scene, or recall it to discard the changes, before replacing the pitch corrector",
+    "보정기를 바꾸기 전에 씬을 저장하거나, 씬을 다시 불러와 바꾼 값을 버리세요",
 );
 
 /// Stops the workers of one cue request. Never cancel `host` once its rack has arrived: that
@@ -105,6 +112,83 @@ fn needs_prepare(old: &LiveSong, new: &LiveSong) -> bool {
         || old.preset().inserts() != new.preset().inserts()
         || old.preset().reverb() != new.preset().reverb()
         || old.preset().delay() != new.preset().delay()
+        || old.preset().pitch() != new.preset().pitch()
+}
+
+/// Whether `new` runs another pitch corrector than `old`, not just another mapping.
+pub(super) fn replaces_pitch(old: &SongPreset, new: &SongPreset) -> bool {
+    let (old, new) = (old.pitch(), new.pitch());
+    std::mem::discriminant(old) != std::mem::discriminant(new) || old.slot() != new.slot()
+}
+
+/// Gives a temporary scene the pitch state saved for a new corrector, keeping its levels and
+/// the bypass of every other insert.
+pub(super) fn rebase_pitch(scene: &mut Scene, old: &SongPreset, new: &SongPreset) {
+    if !replaces_pitch(old, new) {
+        return;
+    }
+    let Some(stored) = new.scene(scene.id) else {
+        return;
+    };
+    scene.pitch = stored.pitch;
+    for slot in [old.pitch().slot(), new.pitch().slot()]
+        .into_iter()
+        .flatten()
+    {
+        if stored.bypassed.contains(&slot) {
+            scene.bypassed.insert(slot);
+        } else {
+            scene.bypassed.remove(&slot);
+        }
+    }
+}
+
+/// Why a rack was not prepared; an exceeded delay budget lists where the delay comes from.
+fn preparation_failure(error: LiveAudioError, inserts: &[RackSlot], cx: &App) -> String {
+    let LiveAudioError::Vocal(VocalError::Budget {
+        frames,
+        limit,
+        pitch,
+        slots,
+    }) = error
+    else {
+        return error.to_string();
+    };
+    let locale = Locale::get(cx);
+    let mut text = messages::sentence!(
+        locale,
+        "The vocal rack delays the voice by {frames} frames, but the 30 ms limit is {limit}. Choose a smaller buffer or fewer effects.",
+        "보컬 랙의 지연이 {frames}프레임으로 30 ms 한도인 {limit}프레임을 넘습니다. 버퍼를 줄이거나 효과를 줄이세요.",
+    );
+    let mut rest = frames.saturating_sub(pitch);
+    if pitch > 0 {
+        text.push('\n');
+        text.push_str(&messages::sentence!(
+            locale,
+            "Built-in pitch correction: {pitch} frames",
+            "내장 피치 보정: {pitch}프레임",
+        ));
+    }
+    for (id, delay) in slots {
+        rest = rest.saturating_sub(delay);
+        let name = inserts
+            .iter()
+            .find(|slot| slot.id == id)
+            .map_or("?", |slot| slot.plugin.name());
+        text.push('\n');
+        text.push_str(&messages::sentence!(
+            locale,
+            "{name}: {delay} frames",
+            "{name}: {delay}프레임",
+        ));
+    }
+    text.push('\n');
+    text.push_str(&messages::sentence!(
+        locale,
+        "Limiter: {rest} frames",
+        "리미터: {rest}프레임",
+    ));
+    text
 }
 
 impl LiveState {
@@ -324,9 +408,14 @@ impl FoilApp {
                 return;
             }
         };
+        let mut scene = scene_for(&preset, scene);
+        // A removed or left-out slot is not in the rack that is prepared.
+        scene
+            .bypassed
+            .retain(|id| preset.inserts().iter().any(|slot| slot.id == *id));
         let next = ActiveSong {
             id,
-            scene: scene_for(&preset, scene),
+            scene,
             preset: preset.clone(),
             backing: Backing::Loading,
             generation,
@@ -347,6 +436,7 @@ impl FoilApp {
                 backing: Backing::Unloaded,
                 ..next
             });
+            self.prepare_pitch_fields(window, cx);
             self.live_notice(self.live_no_output().text(cx), cx);
             return;
         };
@@ -392,7 +482,8 @@ impl FoilApp {
                 let prepared = match rack {
                     Ok(prepared) => prepared,
                     Err(error) => {
-                        app.fail_live_preparation(id, error.to_string(), cx);
+                        let reason = preparation_failure(error, next.preset.inserts(), cx);
+                        app.fail_live_preparation(id, reason, cx);
                         return false;
                     }
                 };
@@ -420,6 +511,7 @@ impl FoilApp {
                     app.fail_live_preparation(id, reason, cx);
                     return false;
                 }
+                app.prepare_pitch_fields(window, cx);
                 let change = app
                     .live
                     .pending
@@ -607,7 +699,7 @@ impl FoilApp {
     pub(crate) fn live_set_scene(
         &mut self,
         scene: Scene,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(active) = &mut self.live.active else {
@@ -615,6 +707,7 @@ impl FoilApp {
         };
         active.scene = scene;
         self.send_live_mix(cx);
+        self.prepare_pitch_fields(window, cx);
         cx.notify();
     }
 
@@ -636,7 +729,10 @@ impl FoilApp {
         if next.revision() == set.revision() {
             return;
         }
-        if let Some(reason) = self.live_change_wait(&change, set, &next) {
+        if let Some(reason) = self
+            .live_change_wait(&change, set, &next)
+            .or_else(|| self.live_pitch_refusal(&change, set))
+        {
             self.live_notice(reason.text(cx), cx);
             return;
         }
@@ -677,14 +773,22 @@ impl FoilApp {
                         self.live_notice(STOP_TO_EDIT.text(cx), cx);
                         return;
                     }
-                    let scene = self.live.active.as_ref().map(|active| active.scene.clone());
+                    let mut scene = self.live.active.as_ref().map(|active| active.scene.clone());
+                    if let Some(scene) = &mut scene
+                        && let Some(old) = set.song(song.id())
+                    {
+                        rebase_pitch(scene, old.preset(), song.preset());
+                    }
                     self.prepare_live_song(song, scene, Some(change), window, cx);
                     return;
                 }
                 if let LiveChange::ReplaceSong(song) = &change {
+                    let old = set.song(song.id()).map(|old| old.preset().clone());
                     self.live.playback.problems.remove(&song.id());
                     if active == Some(song.id()) {
                         self.refresh_live_active(song, cx);
+                    } else if let Some(old) = old {
+                        self.rebase_live_draft(&old, song.preset());
                     }
                 }
             }
@@ -740,6 +844,37 @@ impl FoilApp {
             .then_some(WAIT_FOR_SONG)
     }
 
+    /// Why the pitch corrector of a song can't be changed by `change` as things are.
+    fn live_pitch_refusal(&self, change: &LiveChange, set: &LiveSet) -> Option<Message> {
+        let LiveChange::ReplaceSong(song) = change else {
+            return None;
+        };
+        let old = set.song(song.id())?.preset();
+        if old.pitch() == song.preset().pitch() {
+            return None;
+        }
+        if replaces_pitch(old, song.preset())
+            && self.live_pitch_unsaved(song.id(), old, song.preset())
+        {
+            return Some(SAVE_PITCH_FIRST);
+        }
+        // The song in use keeps its corrector until the new one is proven to fit a rack.
+        if self
+            .live
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == song.id())
+        {
+            if self.live_output_format().is_none() {
+                return Some(self.live_no_output());
+            }
+            if self.live.rack.preset_to_load(song.preset()).is_err() {
+                return Some(NEEDS_APPROVAL);
+            }
+        }
+        None
+    }
+
     fn replace_live_talk(
         &mut self,
         talk: VocalPreset,
@@ -764,8 +899,12 @@ impl FoilApp {
                 app.live.playback.talk_task = None;
                 // With the engine gone there is no rack to replace: the next one is built
                 // from the document.
+                let inserts = match &change {
+                    LiveChange::SetTalk(VocalPreset::Talk(talk)) => talk.inserts(),
+                    _ => &[],
+                };
                 let replaced = prepared
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| preparation_failure(error, inserts, cx))
                     .and_then(|prepared| {
                         let alive = app.live.port.as_ref().is_some_and(LiveHandle::is_alive);
                         let command = LiveCommand::ReplaceTalk(Box::new(prepared));
@@ -795,7 +934,10 @@ impl FoilApp {
             return;
         };
         match document.set.execute(change) {
-            Ok(()) => self.live_changed(window, cx),
+            Ok(()) => {
+                self.live_changed(window, cx);
+                self.pitch_committed(window, cx);
+            }
             Err(error) => self.live_notice(error, cx),
         }
     }

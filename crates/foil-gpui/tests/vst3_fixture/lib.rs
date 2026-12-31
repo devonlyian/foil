@@ -142,7 +142,7 @@ const fn control(name: &'static str, steps: i32, flags: i32, default: f64) -> Co
 }
 
 /// The ID of a parameter is its place in the list plus one.
-const GAIN_LIST: [Control; 7] = [
+const GAIN_LIST: [Control; 8] = [
     control("gain", 0, kCanAutomate, 0.5),
     control("latency", MAX_LATENCY, 0, 0.),
     Control {
@@ -156,6 +156,8 @@ const GAIN_LIST: [Control; 7] = [
     control("peak", 0, kIsReadOnly, 0.),
     // Turns to 1 when the controls hear from the effect.
     control("linked", 1, kIsReadOnly, 0.),
+    // Changes nothing that is heard; a stepped parameter that may be automated.
+    control("select", 4, kCanAutomate, 0.),
 ];
 const VALUE: u32 = 1;
 const LATENCY: u32 = 2;
@@ -164,8 +166,9 @@ const MODE: u32 = 4;
 const THEME: u32 = 5;
 const PEAK: u32 = 6;
 const LINKED: u32 = 7;
+const SELECT: u32 = 8;
 /// What the effect saves. The controls save the theme.
-const SAVED: [u32; 4] = [VALUE, LATENCY, TRIM, MODE];
+const SAVED: [u32; 5] = [VALUE, LATENCY, TRIM, MODE, SELECT];
 
 const TONE_LIST: [Control; 2] = [
     control("volume", 0, kCanAutomate, 1.),

@@ -3,6 +3,7 @@
 use gpui_kit::component::input::{InputEvent, InputState};
 
 use super::*;
+use crate::live::selection::rebase_pitch;
 use foil_project::session::routing::SEND_SILENCE_DB;
 
 /// The name field of a new scene, or of the one being renamed.
@@ -304,10 +305,57 @@ impl FoilApp {
         self.set_live_rack_scene(scene, window, cx);
     }
 
-    /// `scene` as it would be saved over `stored`: a left-out slot keeps its saved bypass.
+    /// The temporary scene of `song`: the one playing, or the draft of a song not loaded.
+    fn live_temporary_scene(&self, song: SongId) -> Option<&Scene> {
+        match &self.live.active {
+            Some(active) if active.id == song => Some(&active.scene),
+            _ => self.live.rack.draft_scene.as_ref(),
+        }
+    }
+
+    /// Whether replacing the corrector of `old` with that of `new` would drop unsaved pitch
+    /// settings of the temporary scene.
+    pub(in crate::live) fn live_pitch_unsaved(
+        &self,
+        song: SongId,
+        old: &SongPreset,
+        new: &SongPreset,
+    ) -> bool {
+        let Some(scene) = self.live_temporary_scene(song) else {
+            return false;
+        };
+        let Some(stored) = old.scene(scene.id) else {
+            return false;
+        };
+        scene.pitch != stored.pitch
+            || [old.pitch().slot(), new.pitch().slot()]
+                .into_iter()
+                .flatten()
+                .filter(|slot| !self.live.rack.excluded.contains(slot))
+                .any(|slot| scene.bypassed.contains(&slot) != stored.bypassed.contains(&slot))
+    }
+
+    /// Carries a replaced corrector into the draft scene of a song that is not loaded.
+    pub(in crate::live) fn rebase_live_draft(&mut self, old: &SongPreset, new: &SongPreset) {
+        if let Some(draft) = &mut self.live.rack.draft_scene
+            && old.scene(draft.id).is_some()
+        {
+            rebase_pitch(draft, old, new);
+        }
+    }
+
+    /// `scene` as it would be saved over `stored`: a left-out slot keeps its saved bypass, and a
+    /// left-out pitch corrector its saved settings.
     fn keeping_excluded(&self, scene: &Scene, stored: &Scene) -> Scene {
         let mut saved = scene.clone();
         saved.name = stored.name.clone();
+        if self
+            .live_rack_song()
+            .and_then(|song| song.preset().pitch().slot())
+            .is_some_and(|slot| self.live.rack.excluded.contains(&slot))
+        {
+            saved.pitch = stored.pitch;
+        }
         for id in &self.live.rack.excluded {
             if stored.bypassed.contains(id) {
                 saved.bypassed.insert(*id);
@@ -318,7 +366,7 @@ impl FoilApp {
         saved
     }
 
-    fn save_live_scene(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn save_live_scene(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(scene), Some(song)) = (self.live_rack_scene(), self.live_rack_song()) else {
             return;
         };

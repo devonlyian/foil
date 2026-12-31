@@ -95,6 +95,12 @@ impl LiveStatus {
             && self.fx
             && self.bypass == 0
             && !self.vocal_failed
+            && !matches!(
+                self.pitch,
+                super::PitchStatus::NoKey
+                    | super::PitchStatus::Unavailable
+                    | super::PitchStatus::Bypassed
+            )
             && self.error.is_none()
             && self.input_error.is_none()
             && self.backing_error.is_none()

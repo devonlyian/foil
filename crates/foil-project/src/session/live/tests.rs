@@ -36,6 +36,140 @@ fn assert_untouched(set: &mut LiveSet, change: LiveChange, expected: Result<(), 
 }
 
 #[test]
+fn pitch_follows_shared_analysis_but_keeps_scene_overrides() {
+    let mut set = LiveSet::new("Live").unwrap();
+    let mut verse = Scene::new("Verse").unwrap();
+    verse.pitch.enabled = true;
+    verse.pitch.bypass = 1;
+    verse.pitch.remove = 4;
+    let mut chorus = Scene::new("Chorus").unwrap();
+    chorus.pitch = PitchSettings {
+        scale: PitchScale::Manual {
+            root: 2,
+            scale: ScaleKind::Major,
+        },
+        ..verse.pitch
+    };
+    let make = |scene| {
+        song("A", 1).with_semitones(2).unwrap().with_preset(
+            preset(vec![], vec![scene])
+                .unwrap()
+                .with_pitch(PitchEngine::BuiltIn)
+                .unwrap(),
+        )
+    };
+    set.execute(LiveChange::Add(vec![make(verse), make(chorus)]))
+        .unwrap();
+    let resolve = |s: &LiveSong| {
+        s.preset().scenes()[0]
+            .pitch
+            .resolve(s.media().analysis().key, s.semitones())
+    };
+    assert_eq!(resolve(&set.songs()[0]), None);
+    let manual = resolve(&set.songs()[1]).unwrap();
+    assert_eq!(
+        (
+            manual.root,
+            manual.estimated,
+            manual.bypass,
+            manual.targets & 64
+        ),
+        (4, false, 16, 0)
+    );
+    let key = SongKey {
+        root: 0,
+        mode: KeyMode::Major,
+        estimated: true,
+    };
+    set.execute(LiveChange::SetAnalysis {
+        media: MediaDigest([1; 32]),
+        analysis: Analysis {
+            key: Some(key),
+            beats: None,
+        },
+    })
+    .unwrap();
+    let auto = resolve(&set.songs()[0]).unwrap();
+    assert_eq!(
+        (auto.root, auto.estimated, auto.bypass, auto.targets & 16),
+        (2, true, 4, 0)
+    );
+    assert_eq!(resolve(&set.songs()[1]), Some(manual));
+    let p = PitchSettings::default();
+    assert_eq!(p.resolve(Some(key), -1).unwrap().root, 11);
+    assert_eq!(
+        p.resolve(Some(SongKey { root: 11, ..key }), 1)
+            .unwrap()
+            .root,
+        0
+    );
+    assert_eq!(
+        PitchSettings {
+            scale: PitchScale::Chromatic,
+            ..p
+        }
+        .resolve(None, 0)
+        .unwrap()
+        .targets,
+        4095
+    );
+    for (include, remove, bypass) in [
+        (0, 0x5ad, 0),
+        (0, 0xab5, 0),
+        (1, 1, 0),
+        (0, 2, 2),
+        (4096, 0, 0),
+    ] {
+        assert_eq!(
+            PitchSettings {
+                include,
+                remove,
+                bypass,
+                ..p
+            }
+            .validate(),
+            Err(LiveError::InvalidScene)
+        );
+    }
+    let changed = set.songs()[0].clone().with_preset(SongPreset::default());
+    set.set_read_only(true);
+    assert_untouched(
+        &mut set,
+        LiveChange::ReplaceSong(changed),
+        Err(LiveError::ReadOnly),
+    );
+}
+
+#[test]
+fn pitch_slot_has_one_wet_switch_per_scene() {
+    let slot = external();
+    let id = slot.id;
+    let mut off = Scene::new("off").unwrap();
+    off.bypassed.insert(id);
+    let initial = preset(vec![slot], vec![Scene::new("on").unwrap(), off]).unwrap();
+    let engine = PitchEngine::External {
+        slot: id,
+        bindings: Arc::from([]),
+    };
+    assert!(initial.clone().with_pitch(engine.clone()).is_err());
+    let assigned = initial.switch_pitch(engine).unwrap();
+    assert!(assigned.scenes()[0].pitch.enabled);
+    assert!(!assigned.scenes()[1].pitch.enabled);
+    assert!(assigned.scenes().iter().all(|s| !s.bypassed.contains(&id)));
+    assert_eq!(
+        assigned.without_slot(id).unwrap().pitch(),
+        &PitchEngine::None
+    );
+    let builtin = assigned.switch_pitch(PitchEngine::BuiltIn).unwrap();
+    assert!(
+        builtin
+            .scenes()
+            .iter()
+            .all(|s| s.bypassed.contains(&id) && !s.pitch.enabled)
+    );
+}
+
+#[test]
 fn a_set_holds_at_most_256_songs() {
     let mut set = LiveSet::new("Friday").unwrap();
     assert!(set.songs().is_empty());

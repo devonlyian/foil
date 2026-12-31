@@ -1,6 +1,7 @@
 //! Numeric controls that take a drag or typed value, and the settings of a built-in effect.
 
 use foil_project::session::effects::{BuiltInEffect, EffectParameter, Scale};
+use foil_project::session::live::{PitchControl, PitchEngine, PitchSettings};
 use gpui_kit::component::{
     input::{InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState, SliderValue},
@@ -18,6 +19,8 @@ pub(super) enum Field {
     Talk,
     /// An effect's id and a parameter's address.
     Param(&'static str, u64),
+    /// A continuous pitch correction setting of the scene, see [`pitch_number`].
+    Pitch(PitchControl),
 }
 
 /// What a control edits. A control made for another scope is replaced, with what was typed in it.
@@ -26,6 +29,8 @@ pub(super) enum Scope {
     Talk,
     Scene(SongId, SceneId),
     Param(Owner, ParamTarget),
+    /// A scene's pitch setting, with the insert when an external engine takes it.
+    Pitch(SongId, SceneId, Option<SlotId>),
 }
 
 fn value_id(field: Field) -> ElementId {
@@ -36,6 +41,103 @@ fn value_id(field: Field) -> ElementId {
         Field::Delay => "live-value-delay".into(),
         Field::Talk => "live-value-talk".into(),
         Field::Param(_, address) => ("live-value-param", address).into(),
+        Field::Pitch(control) => SharedString::from(format!(
+            "live-value-pitch-{}",
+            pitch_number(control).map_or("", |(key, _)| key)
+        ))
+        .into(),
+    }
+}
+
+/// The stored name and the range of a continuous pitch setting, in the unit its control shows.
+/// Frequencies stored in tenths are shown in hertz. `None` for a choice.
+pub(super) fn pitch_number(control: PitchControl) -> Option<(&'static str, Bounds)> {
+    use PitchControl as C;
+    let (key, min, max, step) = match control {
+        C::Tracking => ("tracking", 0., 100., 1.),
+        C::ReferenceTenthsHz => ("reference_tenths_hz", 400., 480., 0.1),
+        C::RetuneMs => ("retune_ms", 0., 400., 1.),
+        C::Amount => ("amount", 0., 100., 1.),
+        C::Flex => ("flex", 0., 100., 1.),
+        C::Humanize => ("humanize", 0., 100., 1.),
+        C::ThroatPercent => ("throat_percent", 80., 125., 1.),
+        C::NaturalVibrato => ("natural_vibrato", -100., 100., 1.),
+        C::VibratoRateTenthsHz => ("vibrato_rate_tenths_hz", 1., 12., 0.1),
+        C::VibratoDelayMs => ("vibrato_delay_ms", 0., 2000., 1.),
+        C::VibratoOnsetMs => ("vibrato_onset_ms", 0., 2000., 1.),
+        C::VibratoVariation => ("vibrato_variation", 0., 100., 1.),
+        C::VibratoPitchCents => ("vibrato_pitch_cents", 0., 100., 1.),
+        C::VibratoAmplitudePercent => ("vibrato_amplitude_percent", 0., 50., 1.),
+        C::VibratoFormantPercent => ("vibrato_formant_percent", 0., 20., 1.),
+        _ => return None,
+    };
+    Some((
+        key,
+        Bounds {
+            min,
+            max,
+            step,
+            logarithmic: false,
+        },
+    ))
+}
+
+/// The shown value of a continuous pitch setting.
+pub(super) fn pitch_value(settings: &PitchSettings, control: PitchControl) -> f32 {
+    use PitchControl as C;
+    let vibrato = &settings.vibrato;
+    match control {
+        C::Tracking => settings.tracking.into(),
+        C::ReferenceTenthsHz => f32::from(settings.reference_tenths_hz) / 10.,
+        C::RetuneMs => settings.retune_ms.into(),
+        C::Amount => settings.amount.into(),
+        C::Flex => settings.flex.into(),
+        C::Humanize => settings.humanize.into(),
+        C::ThroatPercent => settings.throat_percent.into(),
+        C::NaturalVibrato => settings.natural_vibrato.into(),
+        C::VibratoRateTenthsHz => f32::from(vibrato.rate_tenths_hz) / 10.,
+        C::VibratoDelayMs => vibrato.delay_ms.into(),
+        C::VibratoOnsetMs => vibrato.onset_ms.into(),
+        C::VibratoVariation => vibrato.variation.into(),
+        C::VibratoPitchCents => vibrato.pitch_cents.into(),
+        C::VibratoAmplitudePercent => vibrato.amplitude_percent.into(),
+        C::VibratoFormantPercent => vibrato.formant_percent.into(),
+        _ => 0.,
+    }
+}
+
+/// Rounds a finite value inside the bounds of [`pitch_number`] to the stored unit.
+fn set_pitch_value(settings: &mut PitchSettings, control: PitchControl, value: f32) {
+    use PitchControl as C;
+    let whole = value.round();
+    let tenths = (value * 10.).round() as u16;
+    let vibrato = &mut settings.vibrato;
+    match control {
+        C::Tracking => settings.tracking = whole as u8,
+        C::ReferenceTenthsHz => settings.reference_tenths_hz = tenths,
+        C::RetuneMs => settings.retune_ms = whole as u16,
+        C::Amount => settings.amount = whole as u8,
+        C::Flex => settings.flex = whole as u8,
+        C::Humanize => settings.humanize = whole as u8,
+        C::ThroatPercent => settings.throat_percent = whole as u8,
+        C::NaturalVibrato => settings.natural_vibrato = whole as i8,
+        C::VibratoRateTenthsHz => vibrato.rate_tenths_hz = tenths,
+        C::VibratoDelayMs => vibrato.delay_ms = whole as u16,
+        C::VibratoOnsetMs => vibrato.onset_ms = whole as u16,
+        C::VibratoVariation => vibrato.variation = whole as u8,
+        C::VibratoPitchCents => vibrato.pitch_cents = whole as u8,
+        C::VibratoAmplitudePercent => vibrato.amplitude_percent = whole as u8,
+        C::VibratoFormantPercent => vibrato.formant_percent = whole as u8,
+        _ => {}
+    }
+}
+
+/// Whether the engine takes this setting.
+pub(super) fn pitch_takes(engine: &PitchEngine, control: PitchControl) -> bool {
+    match engine {
+        PitchEngine::None => false,
+        PitchEngine::BuiltIn => true,
+        PitchEngine::External { bindings, .. } => bindings.iter().any(|b| b.control() == control),
     }
 }
 
@@ -93,7 +195,7 @@ impl Numeric {
             };
             state.default_value(value)
         });
-        let text = SharedString::from(number(value));
+        let text = SharedString::from(field_text(field, value));
         let input = cx.new(|cx| InputState::new(window, cx).default_value(text.clone()));
         let subscriptions = [
             cx.subscribe_in(&slider, window, move |app, _, event, window, cx| {
@@ -128,6 +230,12 @@ impl Numeric {
                 if let Ok(value) = typed.trim().parse::<f32>()
                     && value.is_finite()
                 {
+                    if matches!(field, Field::Pitch(_))
+                        && !(bounds.min..=bounds.max).contains(&value)
+                    {
+                        app.live_notice(format!("{} – {}", bounds.min, bounds.max), cx);
+                        return;
+                    }
                     let value = value.clamp(bounds.min, bounds.max);
                     app.live_rack_value(field, value, true, window, cx);
                 }
@@ -143,6 +251,17 @@ impl Numeric {
             bounds,
             _subscriptions: subscriptions,
         }
+    }
+}
+
+/// The text of a value in its field, without losing a pitch setting's stored precision.
+fn field_text(field: Field, value: f32) -> String {
+    match field {
+        Field::Pitch(PitchControl::ReferenceTenthsHz | PitchControl::VibratoRateTenthsHz) => {
+            format!("{value:.1}")
+        }
+        Field::Pitch(_) => format!("{value:.0}"),
+        _ => number(value),
     }
 }
 
@@ -202,6 +321,15 @@ impl FoilApp {
     pub(super) fn live_field_scope(&self, field: Field) -> Option<Scope> {
         match field {
             Field::Talk => Some(Scope::Talk),
+            Field::Pitch(control) => {
+                if !self.live.rack.pitch.open || self.live.rack.target == Target::Talk {
+                    return None;
+                }
+                let song = self.live_rack_song()?;
+                let scene = self.live_rack_scene_ref()?.id;
+                let engine = song.preset().pitch();
+                pitch_takes(engine, control).then(|| Scope::Pitch(song.id(), scene, engine.slot()))
+            }
             Field::Param(..) => {
                 let draft = self.live.rack.params.as_ref()?;
                 (Some(draft.owner) == self.live_rack_owner())
@@ -212,6 +340,21 @@ impl FoilApp {
                 self.live_rack_scene_ref()?.id,
             )),
         }
+    }
+
+    /// Makes a control before the frame that first shows it.
+    pub(super) fn prepare_live_numeric(
+        &mut self,
+        (field, scope): (Field, Scope),
+        (bounds, value): (Bounds, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.live
+            .rack
+            .numeric
+            .entry(field)
+            .or_insert_with(|| Numeric::new(field, scope, bounds, value, window, cx));
     }
 
     /// A labelled slider with a field for typing the value.
@@ -242,7 +385,7 @@ impl FoilApp {
             if !control.input.focus_handle(cx).is_focused(window)
                 || control.input.read(cx).value() == control.text
             {
-                control.text = number(value).into();
+                control.text = field_text(field, value).into();
                 let text = control.text.clone();
                 control
                     .input
@@ -289,7 +432,7 @@ impl FoilApp {
                     Field::Backing => scene.backing_db = value.clamp(MIN_GAIN_DB, MAX_GAIN_DB),
                     Field::Reverb => scene.reverb_send_db = value.clamp(MIN_GAIN_DB, MAX_SEND_DB),
                     Field::Delay => scene.delay_send_db = value.clamp(MIN_GAIN_DB, MAX_SEND_DB),
-                    Field::Talk | Field::Param(..) => {}
+                    Field::Talk | Field::Param(..) | Field::Pitch(_) => {}
                 }
                 self.set_live_rack_scene(scene, window, cx);
             }
@@ -301,6 +444,11 @@ impl FoilApp {
                         cx,
                     );
                 }
+            }
+            Field::Pitch(control) => {
+                self.change_pitch(window, cx, |settings| {
+                    set_pitch_value(settings, control, value)
+                });
             }
             Field::Param(effect, address) => {
                 let Some(parameter) =

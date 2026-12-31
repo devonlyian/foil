@@ -5,6 +5,7 @@ mod copy;
 mod editor;
 mod inserts;
 mod params;
+mod pitch;
 mod scenes;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +55,7 @@ enum Confirm {
 
 #[derive(Default)]
 pub(crate) struct RackState {
+    pitch: pitch::Panel,
     target: Target,
     /// The scene being edited of a song that is not loaded.
     draft_scene: Option<Scene>,
@@ -75,7 +77,7 @@ pub(crate) struct RackState {
 impl RackState {
     /// Play, the mic and document work wait for an open plug-in window.
     pub(crate) fn busy(&self) -> bool {
-        self.editor.is_some()
+        self.editor.is_some() || self.pitch.mapping.busy()
     }
 
     pub(crate) fn editor_open(&self) -> bool {
@@ -89,6 +91,7 @@ impl RackState {
     /// Drops an open plug-in window and what it has not reported; the slot keeps its saved
     /// settings. Settings a closed window left still wait to be applied.
     pub(crate) fn cancel_editor(&mut self) {
+        self.pitch.mapping.cancel();
         self.editor = None;
     }
 
@@ -112,6 +115,7 @@ impl RackState {
     }
 
     fn close_layers(&mut self) {
+        self.pitch = pitch::Panel::default();
         self.params = None;
         self.confirm = None;
         self.name_edit = None;
@@ -128,6 +132,7 @@ impl RackState {
 
 /// The parts of a song preset, to change some of them and build it again.
 struct Parts {
+    pitch: PitchEngine,
     inserts: Vec<RackSlot>,
     reverb: PluginState,
     delay: PluginState,
@@ -231,6 +236,10 @@ impl FoilApp {
             return true;
         }
         if rack.params.take().is_none() && rack.picker.take().is_none() {
+            if rack.pitch.open {
+                self.dismiss_pitch(window, cx);
+                return true;
+            }
             if rack.target == Target::Current {
                 return false;
             }
@@ -311,6 +320,10 @@ impl FoilApp {
         let song = self.live_rack_song().map(LiveSong::id);
         let rack = &mut self.live.rack;
         let mut refocus = false;
+        rack.pitch.mapping.retire(song);
+        if rack.pitch.open && rack.pitch.song != song {
+            rack.pitch = pitch::Panel::default();
+        }
         for field in stale {
             if let Some(control) = rack.numeric.remove(&field) {
                 refocus |= control.input.focus_handle(cx).is_focused(window);
@@ -346,6 +359,7 @@ impl FoilApp {
             self.live_set_scene(scene, window, cx);
         } else {
             self.live.rack.draft_scene = Some(scene);
+            self.prepare_pitch_fields(window, cx);
         }
         cx.notify();
     }
@@ -372,6 +386,7 @@ impl FoilApp {
     ) {
         let preset = song.preset();
         let mut parts = Parts {
+            pitch: preset.pitch().clone(),
             inserts: preset.inserts().to_vec(),
             reverb: preset.reverb().clone(),
             delay: preset.delay().clone(),
@@ -379,6 +394,28 @@ impl FoilApp {
             scenes: preset.scenes().to_vec(),
         };
         change(&mut parts);
+        if let Some(id) = parts.pitch.slot()
+            && preset
+                .inserts()
+                .iter()
+                .find(|slot| slot.id == id)
+                .map(|slot| slot.plugin.key())
+                != parts
+                    .inserts
+                    .iter()
+                    .find(|slot| slot.id == id)
+                    .map(|slot| slot.plugin.key())
+        {
+            if self.pitch_unsaved(&song) {
+                self.live_notice(copy::SAVE_PITCH_FIRST.text(cx), cx);
+                return;
+            }
+            parts.pitch = PitchEngine::None;
+            for scene in &mut parts.scenes {
+                scene.bypassed.insert(id);
+                scene.pitch.enabled = false;
+            }
+        }
         // A removed slot leaves every bypass list.
         let slots: BTreeSet<SlotId> = parts.inserts.iter().map(|slot| slot.id).collect();
         for scene in &mut parts.scenes {
@@ -390,7 +427,9 @@ impl FoilApp {
             parts.delay,
             parts.initial_scene,
             parts.scenes,
-        ) {
+        )
+        .and_then(|preset| preset.with_pitch(parts.pitch))
+        {
             Ok(preset) => {
                 self.live_change(
                     LiveChange::ReplaceSong(song.with_preset(preset)),
@@ -481,10 +520,7 @@ impl FoilApp {
                 true,
                 cx,
                 |app, window, cx| {
-                    app.live.rack.params = None;
-                    app.live.rack.picker = None;
-                    app.live.rack.confirm = None;
-                    app.live.rack.name_edit = None;
+                    app.live.rack.close_layers();
                     app.close_live_rack_layer(window, cx);
                 },
             )
@@ -509,6 +545,7 @@ impl FoilApp {
                 Some(approval) => panel.child(approval),
                 None => panel.children(self.render_live_approval(&song, window, cx)),
             })
+            .child(self.render_live_pitch(&song, window, cx))
             .child(self.render_live_inserts(&song, window, cx))
             .children(self.render_live_picker(window, cx))
             .children(self.render_live_params(window, cx))

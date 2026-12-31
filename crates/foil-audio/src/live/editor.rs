@@ -17,7 +17,9 @@ use std::{
 use foil_project::session::routing::{MAX_PLUGIN_STATE_BYTES, PluginKey, PluginState};
 
 use super::LiveAudioError;
-use crate::plugin::{self, ChainConfig, ChainWorker, PluginInfo, StateEvent, UnitSpec};
+use crate::plugin::{
+    self, Cancellation, ChainConfig, ChainWorker, ParameterInfo, PluginInfo, StateEvent, UnitSpec,
+};
 
 /// How long a window may take to appear.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(11);
@@ -158,6 +160,64 @@ fn failure(error: plugin::Error, cancel: &plugin::Cancellation) -> LiveAudioErro
     }
 }
 
+/// Query an approved slot on a temporary host, never the performing rack.
+pub fn pitch_parameters(
+    plugin: &PluginState,
+    config: ChainConfig,
+    cancel: &Cancellation,
+) -> Result<Vec<ParameterInfo>, LiveAudioError> {
+    if plugin.key().built_in().is_some() {
+        return Err(LiveAudioError::Invalid);
+    }
+    let host_error = |error| failure(error, cancel);
+    let mut worker = ChainWorker::prepare_cancellable(&[UnitSpec::from(plugin)], config, cancel)
+        .map_err(host_error)?;
+    worker.adopt(cancel).map_err(host_error)?;
+    let result = worker.parameters(0);
+    worker.close().map_err(host_error)?;
+    if cancel.cancelled() {
+        return Err(LiveAudioError::Cancelled);
+    }
+    let mut parameters = result.map_err(host_error)?;
+    if let PluginKey::Clap { version, .. } | PluginKey::Vst3 { version, .. } = plugin.key()
+        && let Some(installed) = worker.units()[0].version.as_deref()
+        && installed != &**version
+    {
+        return Err(LiveAudioError::Message(format!(
+            "Version {installed} is installed; the preset was saved with {version}."
+        )));
+    }
+    eligible_pitch_parameters(&mut parameters);
+    Ok(parameters)
+}
+
+/// Reject every occurrence of an ambiguous address, including a writable/read-only pair.
+pub(crate) fn eligible_pitch_parameters(parameters: &mut Vec<ParameterInfo>) {
+    let mut unique = std::collections::HashMap::with_capacity(parameters.len());
+    for parameter in parameters.iter() {
+        unique
+            .entry(parameter.address)
+            .and_modify(|once| *once = false)
+            .or_insert(true);
+    }
+    parameters.retain(|p| {
+        let Some(value) = p.value else { return false };
+        p.writable
+            && p.automatable
+            && unique[&p.address]
+            && p.minimum < p.maximum
+            && (p.maximum - p.minimum).is_finite()
+            && (p.minimum..=p.maximum).contains(&value)
+            && p.step.is_none_or(|step| {
+                let steps = (value - p.minimum) / step;
+                step.is_finite()
+                    && step > 0.
+                    && step <= p.maximum - p.minimum
+                    && (steps - steps.round()).abs() <= 1e-6
+            })
+    });
+}
+
 /// Runs on the worker thread, which owns the host from preparation to reaping.
 fn edit(
     original: PluginState,
@@ -289,6 +349,41 @@ mod tests {
             Installation::VersionMismatch(clap("a", "2.0"))
         );
         assert_eq!(found(clap("b", "2.0")), Installation::Missing);
+    }
+
+    #[test]
+    fn pitch_query_rejects_ambiguous_and_invalid_host_values() {
+        let parameter = |address, value| ParameterInfo {
+            address,
+            name: "Gain".into(),
+            group: String::new(),
+            unit: String::new(),
+            unit_id: 0,
+            minimum: -2.,
+            maximum: 4.,
+            step: Some(0.5),
+            writable: true,
+            automatable: true,
+            value,
+        };
+        let mut values = vec![
+            parameter(1, Some(1.)),
+            ParameterInfo {
+                writable: false,
+                ..parameter(1, Some(1.))
+            },
+            parameter(2, None),
+            parameter(3, Some(f64::NAN)),
+            parameter(4, Some(-0.25)),
+            parameter(5, Some(4.5)),
+            parameter(6, Some(-1.5)),
+            ParameterInfo {
+                automatable: false,
+                ..parameter(7, Some(1.))
+            },
+        ];
+        eligible_pitch_parameters(&mut values);
+        assert_eq!(values.iter().map(|p| p.address).collect::<Vec<_>>(), [6]);
     }
 
     #[test]

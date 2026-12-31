@@ -109,6 +109,8 @@ pub struct Rig {
     pub voice: f32,
     /// How far the microphone swings around `voice`; 0 holds it still.
     pub swing: f32,
+    /// Keeps every plug-in host from taking its turn.
+    pub stalled: bool,
 }
 
 impl Rig {
@@ -134,6 +136,7 @@ impl Rig {
             frame: 0,
             voice: VOICE,
             swing: 0.,
+            stalled: false,
         };
         rig.cue(song, 1, manual);
         let input = InputChoice::new(input, 1, BufferChoice::Default);
@@ -188,7 +191,9 @@ impl Rig {
     /// they took together.
     pub fn callback_timed(&mut self) -> ([f32; QUANTUM * 2], Instant, Duration) {
         let mut output = [0.; QUANTUM * 2];
-        self.device.pump();
+        if !self.stalled {
+            self.device.pump();
+        }
         let capture: [f32; QUANTUM] = std::array::from_fn(|index| {
             voice_at(self.voice, self.swing, self.frame + index as u64)
         });
@@ -198,8 +203,10 @@ impl Rig {
         self.device
             .render_at(&mut output, 2, capture_ns + 3_000_000);
         let took = started.elapsed();
-        self.device.pump_effects();
-        self.device.pump();
+        if !self.stalled {
+            self.device.pump_effects();
+            self.device.pump();
+        }
         self.frame += QUANTUM as u64;
         assert!(output.iter().all(|sample| sample.is_finite()), "{output:?}");
         (output, started, took)

@@ -15,19 +15,19 @@ const SELECT_ALL: &str = if cfg!(target_os = "macos") {
 };
 
 /// Tall enough that no control of the panel is scrolled out of reach.
-fn tall(cx: &mut TestAppContext, rig: &Rig) {
+pub(super) fn tall(cx: &mut TestAppContext, rig: &Rig) {
     cx.simulate_window_resize(rig.h, size(px(1280.), px(2000.)));
     cx.run_until_parked();
 }
 
-fn preset_of(rig: &Rig, cx: &mut TestAppContext, song: SongId) -> SongPreset {
+pub(super) fn preset_of(rig: &Rig, cx: &mut TestAppContext, song: SongId) -> SongPreset {
     rig.read(cx, |app, _| {
         app.live.set().unwrap().song(song).unwrap().preset().clone()
     })
 }
 
 /// Replaces the text of one of the panel's numeric fields and leaves it focused.
-fn type_value(rig: &Rig, cx: &mut TestAppContext, id: impl Into<ElementId>, text: &str) {
+pub(super) fn type_value(rig: &Rig, cx: &mut TestAppContext, id: impl Into<ElementId>, text: &str) {
     let id = id.into();
     act(cx, rig.h, |w, cx| {
         w.click(id, cx);
@@ -37,7 +37,7 @@ fn type_value(rig: &Rig, cx: &mut TestAppContext, id: impl Into<ElementId>, text
 }
 
 /// Selects `song` without moving focus, as when a preparation lands under a focused field.
-fn cue_under_focus(rig: &mut Rig, cx: &mut TestAppContext, song: SongId) {
+pub(super) fn cue_under_focus(rig: &mut Rig, cx: &mut TestAppContext, song: SongId) {
     let view = rig.view.clone();
     act(cx, rig.h, |window, cx| {
         view.update(cx, |app, cx| app.cue_live_song(song, window, cx));
@@ -58,7 +58,7 @@ fn external(state: &[u8]) -> PluginState {
     )
 }
 
-fn add_external(rig: &mut Rig, cx: &mut TestAppContext, song: SongId) -> SlotId {
+pub(super) fn add_external(rig: &mut Rig, cx: &mut TestAppContext, song: SongId) -> SlotId {
     let song = rig.read(cx, |app, _| {
         app.live.set().unwrap().song(song).unwrap().clone()
     });

@@ -58,7 +58,7 @@ const INVALID_TIME: Message = Message::new(
     "시간을 분:초.밀리초 또는 초 단위로 입력하세요.",
 );
 
-const ROOTS: [&str; 12] = [
+pub(super) const ROOTS: [&str; 12] = [
     "C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B",
 ];
 /// How far the arrow keys move the position, and with Shift.
@@ -83,7 +83,7 @@ struct Fields {
     _seek_entered: Subscription,
 }
 
-fn key_name(key: Option<SongKey>, cx: &App) -> String {
+pub(super) fn key_name(key: Option<SongKey>, cx: &App) -> String {
     let Some(key) = key else {
         return NO_KEY.text(cx).to_string();
     };

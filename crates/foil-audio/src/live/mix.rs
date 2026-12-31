@@ -25,7 +25,7 @@ use foil_dsp::dynamics::Limiter;
 use foil_project::{
     session::{
         DeviceId,
-        live::{LiveSong, Scene, SlotId, SongId, SongPreset, VocalPreset},
+        live::{LiveSong, PitchSettings, Scene, SlotId, SongId, SongPreset, VocalPreset},
     },
     time::TempoMap,
 };
@@ -34,7 +34,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 #[cfg(any(test, feature = "test-support"))]
 use super::deck::DeckReader;
 use super::{
-    LiveAudioError, PreparedBacking,
+    LiveAudioError, PitchStatus, PreparedBacking,
     deck::{DeckFault, DeckRender, DeckState, deck},
     grid::LiveGrid,
 };
@@ -45,7 +45,7 @@ use crate::{
     render::BLOCK_FRAMES,
     routing::{
         Fault, Processing, TransportClock,
-        vocal::{VocalMix, VocalRack},
+        vocal::{Tuning, VocalMix, VocalRack},
     },
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -102,6 +102,7 @@ impl LiveSwitches {
 /// The performance values of one cued song. Scene recall and knob moves are transient.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LiveMix {
+    pub pitch: PitchSettings,
     /// The cue these values belong to; values for another cue are dropped.
     pub generation: u64,
     pub mic_db: f32,
@@ -128,6 +129,7 @@ impl LiveMix {
             .fold(0, |bits, (index, _)| bits | 1 << index);
         Self {
             generation,
+            pitch: scene.pitch,
             mic_db: scene.mic_db,
             mic_muted: scene.mic_muted,
             backing_db: scene.backing_db,
@@ -142,6 +144,7 @@ impl LiveMix {
 
     fn vocal(&self) -> VocalMix {
         VocalMix {
+            pitch: self.pitch,
             mic_db: self.mic_db,
             mic_mute: self.mic_muted,
             reverb_db: self.reverb_send_db,
@@ -199,6 +202,7 @@ impl PreparedSong {
             grid.is_synced(),
             processing(rate_hz, quantum, manual)?,
             excluded,
+            Tuning::from(song),
             cancel,
         )?;
         Ok(Self(Some(Box::new(Song {
@@ -294,6 +298,7 @@ impl PreparedTalk {
             false,
             processing(rate_hz, quantum, manual)?,
             &[],
+            Tuning::default(),
             cancel,
         )?;
         Ok(Self(Some(Box::new(Talk {
@@ -480,6 +485,7 @@ pub enum LiveDeckFault {
 /// The last state the callback confirmed. The device fields are filled in by the engine.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveStatus {
+    pub pitch: PitchStatus,
     /// The song whose rack is in use.
     pub song: Option<SongId>,
     pub generation: u64,
@@ -550,6 +556,7 @@ struct Peaks {
 
 #[derive(Clone, Copy)]
 struct Snapshot {
+    pitch: PitchStatus,
     song: Option<SongId>,
     generation: u64,
     state: LivePlayback,
@@ -909,6 +916,7 @@ impl RenderPort {
             })
             .unwrap_or_default();
         self.status = LiveStatus {
+            pitch: latest.pitch,
             song: latest.song,
             generation: latest.generation,
             state: latest.state,
@@ -1225,6 +1233,8 @@ impl LiveRender {
                 RenderCommand::Mic(monitor) => {
                     if let Some(old) = std::mem::replace(&mut self.monitor, monitor) {
                         self.retire(Retired::Monitor(old));
+                        // Off and on may both be dequeued before the next input block.
+                        self.reset_input();
                     }
                 }
                 RenderCommand::Talk(talk) => {
@@ -1350,6 +1360,22 @@ impl LiveRender {
         }
     }
 
+    fn reset_input(&mut self) {
+        self.mic_live = false;
+        self.mic_open = Ramp::at(0.);
+        self.heard = None;
+        self.discard_timing();
+        self.return_delay = 0;
+        self.flushed = true;
+        self.talk.talk_mut().rack.reset();
+        if let Some(song) = &mut self.song {
+            let rack = &mut song.song_mut().rack;
+            rack.reset();
+            self.warm = rack.latency_frames();
+            self.song_in = Ramp::at(0.);
+        }
+    }
+
     /// Reads the microphone into `buffers.mic`, silent while it is off. Returns when the input
     /// in the first frame was captured, if the device timed it.
     fn hear(&mut self, frames: usize, callback_frames: usize, first: bool) -> Option<i64> {
@@ -1384,20 +1410,10 @@ impl LiveRender {
         if self.monitor.is_some() || live {
             self.mic_live = true;
             self.mic_open.to(1.0, self.ramp);
-        } else {
-            self.mic_open = Ramp::at(0.0);
-            if std::mem::take(&mut self.mic_live) {
-                // Nothing the microphone said may ring on.
-                self.talk.talk_mut().rack.reset();
-                if let Some(song) = &mut self.song {
-                    let rack = &mut song.song_mut().rack;
-                    rack.reset();
-                    self.warm = rack.latency_frames();
-                    self.song_in = Ramp::at(0.0);
-                }
-            }
+        } else if self.mic_live {
+            self.reset_input();
         }
-        for frame in mic {
+        for frame in &mut self.buffers.mic[..frames] {
             let gain = self.pre_gain.next() * self.mic_open.next();
             *frame = clean(*frame, &mut self.non_finite).map(|sample| sample * gain);
             self.peaks.mic = self.peaks.mic.max(frame[0].abs()).max(frame[1].abs());
@@ -1550,6 +1566,7 @@ impl LiveRender {
             voice.copy_from_slice(mic);
             self.song_in.apply(voice);
             song.song_mut().rack.process(clock, voice);
+            self.non_finite += song.song_mut().rack.take_non_finite();
             self.warm = self.warm.saturating_sub(frames);
             self.return_delay = self.return_delay.saturating_sub(frames);
             for (out, &frame) in out.iter_mut().zip(voice.iter()) {
@@ -1604,6 +1621,22 @@ impl LiveRender {
         // Checked above, and this is the only producer.
         self.snapshots
             .push(Snapshot {
+                pitch: song.map_or(PitchStatus::Off, |song| {
+                    let status = song.rack.pitch_status();
+                    if song.rack.failed() {
+                        PitchStatus::Unavailable
+                    } else if talk
+                        || !self.mic_live
+                        || self.incoming.is_some()
+                        || self.warm != 0
+                        || song.mix.mic_muted
+                        || !song.mix.fx
+                    {
+                        status.without_input()
+                    } else {
+                        status
+                    }
+                }),
                 song: song.map(|song| song.id),
                 generation: song.map_or(0, |song| song.generation),
                 state,

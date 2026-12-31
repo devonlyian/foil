@@ -2,7 +2,8 @@
 //! second input and a clock that plays back the transport it is told. A file named `crash-on-load` or `hang-on-load` misbehaves before listing them.
 //!
 //! The gain has a view that turns the gain to 0.5 by itself. If the gain is 0.25 it changes the
-//! delay instead, and if it is 0.75, the trim. The gain also echoes every value it is sent.
+//! delay instead, and if it is 0.75, the trim. The gain also echoes every value it is sent, and
+//! its process dies if the trim is set to 1.625 while it plays.
 //! The instrument opens a window of its own, which goes away by itself.
 
 use std::{
@@ -48,6 +49,7 @@ const GAIN: ClapId = ClapId::new(1);
 const LATENCY: ClapId = ClapId::new(2);
 const TRIM: ClapId = ClapId::new(3);
 const MAX_LATENCY: f64 = 4096.;
+const CRASH_TRIM: f64 = 1.625;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -482,6 +484,9 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Processor<'a> {
             {
                 self.shared.receive(event);
                 events.output.try_push(event)?;
+            }
+            if self.shared.trim() == CRASH_TRIM {
+                std::process::abort();
             }
             let gain = (self.shared.gain() * self.shared.trim()) as f32;
             self.delay.push_back([*in_left, *in_right]);

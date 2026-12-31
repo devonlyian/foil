@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use foil_audio::plugin::ChainConfig;
+use foil_project::session::live::PitchEngine;
 
 use super::*;
 
@@ -34,7 +35,7 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.live.rack.editor.is_some() || !self.live_can_edit_plugin() {
+        if self.live.rack.busy() || !self.live_can_edit_plugin() {
             self.live_notice(copy::STOP_TO_EDIT_PLUGIN.text(cx), cx);
             return;
         }
@@ -213,6 +214,20 @@ impl FoilApp {
         cx.notify();
     }
 
+    /// Whether `slot` of `song` corrects its pitch through connected parameters.
+    fn live_pitch_mapped(&self, song: SongId, slot: SlotId) -> bool {
+        self.live
+            .set()
+            .and_then(|set| set.song(song))
+            .is_some_and(|song| {
+                matches!(
+                    song.preset().pitch(),
+                    PitchEngine::External { slot: assigned, bindings }
+                        if *assigned == slot && !bindings.is_empty()
+                )
+            })
+    }
+
     pub(super) fn render_live_editor_state(&mut self, cx: &mut Context<Self>) -> Option<Div> {
         if let Some(session) = &self.live.rack.editor {
             let text = if session.opened {
@@ -221,33 +236,39 @@ impl FoilApp {
                 copy::OPENING
             };
             let opened = session.opened;
+            let mapped = self.live_pitch_mapped(session.song, session.slot);
             return Some(
-                column().child(caption(text.text(cx), cx)).child(
-                    row()
-                        .child(element(
-                            "live-plugin-finish",
-                            copy::FINISH.text(cx),
-                            false,
-                            opened,
-                            cx,
-                            |app, _, _| {
-                                if let Some(session) = &app.live.rack.editor {
-                                    session.editor.finish();
-                                }
-                            },
-                        ))
-                        .child(element(
-                            "live-plugin-cancel",
-                            copy::CANCEL.text(cx),
-                            false,
-                            true,
-                            cx,
-                            |app, _, cx| {
-                                app.live.rack.cancel_editor();
-                                cx.notify();
-                            },
-                        )),
-                ),
+                column()
+                    .child(caption(text.text(cx), cx))
+                    .when(mapped, |panel| {
+                        panel.child(caption(copy::PITCH_MAPPED.text(cx), cx))
+                    })
+                    .child(
+                        row()
+                            .child(element(
+                                "live-plugin-finish",
+                                copy::FINISH.text(cx),
+                                false,
+                                opened,
+                                cx,
+                                |app, _, _| {
+                                    if let Some(session) = &app.live.rack.editor {
+                                        session.editor.finish();
+                                    }
+                                },
+                            ))
+                            .child(element(
+                                "live-plugin-cancel",
+                                copy::CANCEL.text(cx),
+                                false,
+                                true,
+                                cx,
+                                |app, _, cx| {
+                                    app.live.rack.cancel_editor();
+                                    cx.notify();
+                                },
+                            )),
+                    ),
             );
         }
         let staged = self.live.rack.staged.as_ref()?;
@@ -266,6 +287,20 @@ impl FoilApp {
         let unchanged = self.live_staged_slot() == Some(&staged.original);
         let can_apply = unchanged && self.live_can_edit();
         let mut panel = column().child(caption(summary, cx));
+        if self.live_pitch_mapped(staged.song, staged.slot) {
+            panel = panel.child(caption(copy::PITCH_MAPPED.text(cx), cx));
+        }
+        // Another installed version does not take over the connections.
+        if unchanged
+            && staged.unit.key() != staged.original.key()
+            && self
+                .live
+                .set()
+                .and_then(|set| set.song(staged.song))
+                .is_some_and(|song| song.preset().pitch().slot() == Some(staged.slot))
+        {
+            panel = panel.child(caption(copy::PITCH_REPLACE_NOTICE.text(cx), cx));
+        }
         if !unchanged {
             panel = panel.child(caption(copy::SLOT_CHANGED.text(cx), cx));
         }

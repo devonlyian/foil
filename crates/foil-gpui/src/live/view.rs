@@ -681,6 +681,7 @@ impl FoilApp {
                             .child(
                                 div()
                                     .id("live-rack-region")
+                                    .test_support()
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_y_scroll()
@@ -774,6 +775,7 @@ impl FoilApp {
                         let vocal = self.live_vocal(p, window, cx);
                         div()
                             .id("live-vocal-region")
+                            .test_support()
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()

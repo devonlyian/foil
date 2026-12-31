@@ -635,6 +635,8 @@ impl FoilApp {
             .child(
                 self.project_history(p, cx)
                     .id("history-edits")
+                    // As wide as the scrollbar, so that it covers nothing.
+                    .pr_4()
                     .max_h_24()
                     .overflow_y_scrollbar(),
             )
@@ -999,7 +1001,9 @@ fn version_row(
         .aria_selected(selected)
         .w_full()
         .h_12()
-        .px_2()
+        .pl_2()
+        // As wide as the scrollbar, so that it covers nothing.
+        .pr_4()
         .justify_start()
         .accessibility_label(summary.clone())
         .tooltip(summary)

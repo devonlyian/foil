@@ -612,7 +612,8 @@ impl FoilApp {
                                 .min_h_0()
                                 .rounded_sm()
                                 .bg(p.settings_page)
-                                .child(body.p_3())
+                                // As wide on the right as the scrollbar, so that it covers nothing.
+                                .child(body.pl_3().pr_4().py_3())
                                 .overflow_y_scrollbar(),
                         ),
                 )

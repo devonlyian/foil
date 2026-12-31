@@ -4,6 +4,7 @@
 //! Everything shown is derived from the latest status; a report only counts for the song
 //! and devices in use now.
 
+use foil_audio::live::PitchStatus;
 use gpui_kit::component::progress::Progress;
 
 use super::*;
@@ -281,6 +282,27 @@ impl FoilApp {
         if status.vocal_failed {
             return Some(VOCAL_FAILED);
         }
+        match status.pitch {
+            PitchStatus::NoKey => {
+                return Some(Message::new(
+                    "Key unknown. Choose a key or use chromatic correction.",
+                    "키 미확정 · 직접 지정하거나 반음계를 선택하세요.",
+                ));
+            }
+            PitchStatus::Unavailable => {
+                return Some(Message::new(
+                    "Pitch correction unavailable. Reconnect the parameters or use the plug-in settings.",
+                    "피치 보정 불가 · 다시 연결하거나 원본 설정으로 전환하세요.",
+                ));
+            }
+            PitchStatus::Bypassed => {
+                return Some(Message::new(
+                    "Pitch correction is bypassed. Wait for the processor or enable correction.",
+                    "피치 보정 우회 중 · 준비를 기다리거나 보정을 켜세요.",
+                ));
+            }
+            _ => {}
+        }
         if status.error.is_some() || status.input_error.is_some() || status.backing_error.is_some()
         {
             return Some(AUDIO_FAULT);
@@ -362,6 +384,22 @@ impl FoilApp {
                     .child(quick)
                     .child(endurance)
                     .children(cancel),
+            )
+            .when(
+                self.soundcheck_status()
+                    .is_some_and(|s| s.pitch == PitchStatus::ExternalManual),
+                |group| {
+                    group.child(line(
+                        "live-soundcheck-plugin-pitch",
+                        Message::new(
+                            "Check pitch in the plug-in.",
+                            "음정은 플러그인에서 확인하세요.",
+                        )
+                        .text(cx)
+                        .to_owned(),
+                        p.secondary,
+                    ))
+                },
             )
             .when_some(blocked.filter(|_| !running), |group, reason| {
                 group.child(line(

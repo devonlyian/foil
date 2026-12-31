@@ -103,6 +103,7 @@ impl FoilApp {
         let inserts = song.preset().inserts();
         let can_edit = self.live_can_edit();
         let scene = self.live_rack_scene();
+        let pitch_slot = song.preset().pitch().slot();
         let mut panel = column().child(heading(copy::INSERTS.text(cx)));
         if !can_edit {
             panel = panel.child(caption(copy::STOP_TO_EDIT.text(cx), cx));
@@ -124,9 +125,15 @@ impl FoilApp {
             } else {
                 None
             };
-            let bypassed = scene
-                .as_ref()
-                .is_some_and(|scene| scene.bypassed.contains(&id));
+            // The assigned slot has one switch: the scene's pitch correction.
+            let pitch = pitch_slot == Some(id);
+            let bypassed = scene.as_ref().is_some_and(|scene| {
+                if pitch {
+                    !scene.pitch.enabled
+                } else {
+                    scene.bypassed.contains(&id)
+                }
+            });
             let slot_id = |part: &str| SharedString::from(format!("live-slot-{part}{}", id.0));
             panel = panel.child(
                 crate::arrange::column()
@@ -143,9 +150,15 @@ impl FoilApp {
                                 slot_id("bypass-"),
                                 copy::BYPASS.text(cx),
                                 bypassed,
-                                !excluded,
+                                !excluded && (!pitch || self.pitch_editable()),
                                 cx,
                                 move |app, window, cx| {
+                                    if pitch {
+                                        app.change_pitch(window, cx, |settings| {
+                                            settings.enabled = !settings.enabled;
+                                        });
+                                        return;
+                                    }
                                     let Some(mut scene) = app.live_rack_scene() else {
                                         return;
                                     };
@@ -198,7 +211,7 @@ impl FoilApp {
                     false,
                     can_edit && room && external_room,
                     cx,
-                    |app, window, cx| app.open_live_picker(None, window, cx),
+                    |app, window, cx| app.add_pitch_plugin(window, cx),
                 ))
                 .when(inserts.iter().any(RackSlot::is_external), |actions| {
                     let id = song.id();
@@ -323,6 +336,17 @@ impl FoilApp {
         cx.notify();
     }
 
+    /// The insert the panel's song corrects pitch with.
+    fn live_pitch_slot(&self) -> Option<SlotId> {
+        self.live_rack_song()?.preset().pitch().slot()
+    }
+
+    /// Removing or replacing the pitch slot changes the pitch engine too.
+    fn live_may_change_slot(&self, id: SlotId) -> bool {
+        self.live_can_edit()
+            && (self.live_pitch_slot() != Some(id) || self.pitch_structure_editable())
+    }
+
     fn live_slot_menu(
         &mut self,
         slot: &RackSlot,
@@ -332,6 +356,7 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = slot.id;
+        let may_change = self.live_may_change_slot(id);
         let mut choices = vec![
             (
                 copy::MOVE_UP.text(cx).to_owned(),
@@ -346,7 +371,7 @@ impl FoilApp {
             (
                 copy::REMOVE.text(cx).to_owned(),
                 false,
-                can_edit.then_some(RowChoice::Remove(id)),
+                may_change.then_some(RowChoice::Remove(id)),
             ),
         ];
         if slot.is_external()
@@ -356,7 +381,7 @@ impl FoilApp {
             choices.push((
                 copy::REPLACE.text(cx).to_owned(),
                 false,
-                can_edit.then_some(RowChoice::Replace(id)),
+                may_change.then_some(RowChoice::Replace(id)),
             ));
             let without = if excluded {
                 copy::INCLUDE
@@ -467,13 +492,21 @@ impl FoilApp {
         row()
             .flex_wrap()
             .child(caption(copy::REMOVE_QUESTION.text(cx), cx))
+            .when(self.live_pitch_slot() == Some(id), |confirm| {
+                confirm.child(caption(copy::PITCH_REMOVE_NOTICE.text(cx), cx))
+            })
             .child(element(
                 "live-slot-remove",
                 copy::REMOVE_CONFIRM.text(cx),
                 false,
-                self.live_can_edit(),
+                self.live_may_change_slot(id),
                 cx,
                 move |app, window, cx| {
+                    // Playback or the mic may have started since the control was drawn.
+                    if !app.live_may_change_slot(id) {
+                        app.live_notice(copy::PITCH_CHANGE.text(cx), cx);
+                        return;
+                    }
                     app.live.rack.confirm = None;
                     if app.live.rack.target == Target::Talk {
                         app.change_live_talk(
@@ -545,6 +578,22 @@ impl FoilApp {
         cx.notify();
     }
 
+    /// Adds an external effect to the panel's song, as the insert list's button does.
+    pub(super) fn add_pitch_plugin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inserts) = self.live_rack_song().map(|song| song.preset().inserts()) else {
+            return;
+        };
+        let full = inserts.len() >= MAX_INSERTS
+            || inserts.iter().filter(|slot| slot.is_external()).count() >= MAX_EXTERNAL_INSERTS;
+        if full {
+            self.live_notice(copy::LIMIT.text(cx), cx);
+        } else if !self.live_can_edit() {
+            self.live_notice(copy::STOP_TO_EDIT.text(cx), cx);
+        } else {
+            self.open_live_picker(None, window, cx);
+        }
+    }
+
     fn open_live_picker(
         &mut self,
         replace: Option<SlotId>,
@@ -578,6 +627,16 @@ impl FoilApp {
 
     fn pick_live_plugin(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.retire_live_drafts(window, cx);
+        let replace = self
+            .live
+            .rack
+            .picker
+            .as_ref()
+            .and_then(|picker| picker.replace);
+        if replace.is_some_and(|id| !self.live_may_change_slot(id)) {
+            self.live_notice(copy::PITCH_CHANGE.text(cx), cx);
+            return;
+        }
         let Some(info) = self
             .live
             .rack
@@ -667,6 +726,7 @@ impl FoilApp {
     ) -> Option<Div> {
         let picker = self.live.rack.picker.as_ref()?;
         let filter = picker.filter.clone();
+        let replaces_pitch = picker.replace.is_some() && picker.replace == self.live_pitch_slot();
         let wanted = filter.read(cx).value().trim().to_lowercase();
         let rows: Vec<(usize, SharedString, bool)> = self
             .live
@@ -709,6 +769,9 @@ impl FoilApp {
         }
         Some(
             column()
+                .when(replaces_pitch, |panel| {
+                    panel.child(caption(copy::PITCH_REPLACE_NOTICE.text(cx), cx))
+                })
                 .child(
                     crate::arrange::text_input(&filter, cx)
                         .aria_label(copy::SEARCH_FILTER.text(cx)),

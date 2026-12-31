@@ -16,6 +16,7 @@ use super::*;
 
 mod consent;
 mod grid;
+mod pitch;
 mod playback;
 mod rack;
 mod reconnect;

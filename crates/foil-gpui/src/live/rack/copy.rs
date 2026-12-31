@@ -9,6 +9,40 @@ macro_rules! copy {
 }
 
 copy! {
+    PITCH = "Pitch correction", "피치 보정";
+    CHOOSE_PITCH = "Choose processor…", "보정기 선택…";
+    PITCH_NONE = "None", "없음";
+    PITCH_BUILT_IN = "Foil built-in", "Foil 내장";
+    PITCH_EXTERNAL = "External", "외부";
+    PITCH_ENABLE = "Enable", "켜기";
+    PITCH_BYPASS = "Bypass", "우회";
+    PITCH_WAIT = "Waiting for pitch", "음정 대기";
+    PITCH_UNKNOWN = "Key unknown · Choose a key or use chromatic correction.", "키 미확정 · 직접 지정하거나 반음계를 선택하세요.";
+    PITCH_ERROR = "Pitch correction unavailable. Check the slot and its connections.", "보정 불가 · 슬롯과 연결 상태를 확인하세요.";
+    PITCH_TALK = "Talk · Return scene", "토크 중 · 복귀할 씬";
+    PITCH_FX = "FX off", "FX 꺼짐";
+    PITCH_ORIGINAL = "Set the key in the plug-in", "원본 창에서 키 설정";
+    PITCH_MAPPED = "Mapped controls override plug-in settings.", "연결된 설정이 원본보다 우선합니다.";
+    PITCH_LINKS = "Connections", "연결 항목";
+    PITCH_WINDOW = "Plug-in window…", "원본 창…";
+    PITCH_MAIN = "Main", "기본";
+    PITCH_NOTES = "Scale", "음계";
+    PITCH_TONE = "Tone", "음색";
+    PITCH_VIBRATO = "Vibrato", "비브라토";
+    PITCH_ESTIMATED = "Estimated", "추정";
+    PITCH_INPUT = "Input", "입력";
+    PITCH_TARGET = "Target", "목표";
+    PITCH_AMOUNT_APPLIED = "Correction", "보정";
+    PITCH_CHANGE = "Stop playback and turn off the mic to change the processor.", "보정기를 바꾸려면 재생을 정지하고 마이크를 끄세요.";
+    PITCH_RELEASE = "Disconnect and bypass in every scene", "모든 씬에서 연결 해제 및 우회";
+    PITCH_BUDGET = "Latency will be checked when you select this song.", "선곡할 때 처리 지연을 검사합니다.";
+    SAVE_PITCH_FIRST = "Save or discard the pitch changes first.", "피치 변경을 먼저 씬에 저장하거나 버리세요.";
+    PITCH_INVALID = "Keep at least one target in every scale.", "각 음계에 목표음을 하나 이상 남겨 두세요.";
+    PITCH_INCOMPATIBLE = "Check the scale values and all twelve note connections.", "음계 대응값과 12개 음 연결을 확인하세요.";
+    PITCH_REMOVE_NOTICE = "This slot corrects pitch. Removing it turns pitch correction off and disconnects its controls.",
+        "이 슬롯은 보정기입니다. 제거하면 피치 보정이 꺼지고 연결이 해제됩니다.";
+    PITCH_REPLACE_NOTICE = "This slot corrects pitch. Another plug-in or version turns pitch correction off and disconnects its controls.",
+        "이 슬롯은 보정기입니다. 다른 플러그인이나 버전으로 바꾸면 피치 보정이 꺼지고 연결이 해제됩니다.";
     PRESET = "Vocal preset", "보컬 프리셋";
     TALK_PRESET = "Talk preset", "토크 프리셋";
     TALK_PRESET_OPEN = "Talk preset…", "토크 프리셋…";
@@ -23,7 +57,7 @@ copy! {
     STOP_TO_EDIT_PLUGIN = "Stop the backing track and turn the mic off to open a plug-in window.",
         "플러그인 창을 열려면 반주를 정지하고 마이크를 끄세요.";
     INSERTS = "Inserts", "인서트";
-    NO_INSERTS = "No inserts. The mic goes straight to the fader.", "인서트가 없습니다. 마이크가 바로 페이더로 갑니다.";
+    NO_INSERTS = "No inserts.", "인서트가 없습니다.";
     ADD_BUILT_IN = "Add effect", "이펙트 추가";
     ADD_PLUGIN = "Add plug-in…", "플러그인 추가…";
     SPATIAL = "Send effects", "센드 이펙트";

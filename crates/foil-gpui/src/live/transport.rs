@@ -694,6 +694,9 @@ impl FoilApp {
         if let Some(error) = error {
             self.live_notice(error, cx);
         }
+        if confirmed {
+            self.prepare_pitch_fields(window, cx);
+        }
         // Play pressed before the engine confirmed the song.
         if confirmed && self.live.playback.want_play.is_some() {
             self.live_connect(window, cx);

@@ -10,7 +10,7 @@ This file holds rules that the code cannot state. Colors, sizes and breakpoints 
 | Bar and panel sizes, breakpoints, track heights | [`layout.rs`](../crates/foil-gpui/src/layout.rs) |
 | Mixer density thresholds and the fader scale | [`mixer.rs`](../crates/foil-gpui/src/mixer.rs) |
 
-Change the value there and do not copy it here. Planned Live screens are described in the [PRD](prd.md) §6.
+Change the value there and do not copy it here. The [PRD](prd.md) §6 separates the monitor-only Live Set from future broadcast routing.
 
 ## 1. Principles
 
@@ -104,6 +104,12 @@ Theme packs can change only the surface colors listed in [Languages and themes](
 - Text fields and Korean composition come before every other shortcut, including Space. The first Escape during composition ends the composition.
 - Song edits share one Undo history across the toolbar, History and keyboard. Selection, playback, panels and A/B are not song edits.
 - Panels switch immediately, without animation.
+
+### Live Set
+
+Keep the setlist, backing and vocal rack in one window. The middle layout moves the rack below the waveform; the narrow layout uses Songs, Backing and Vocal tabs. Keep the current song and transport visible across tabs. Separate list focus, the song being prepared and the preset actually in use. Keep Stop, Talk, mic off and Panic reachable during inline edits.
+
+Up and Down move list focus. Enter, a row click and Previous or Next select without playing. Space plays or pauses; T toggles the shared Talk preset. Text input, composition and menus take precedence. Escape cancels composition, then dismisses one editing layer at a time; only the unoccupied Live surface uses it for Panic. Ctrl+Shift+. always takes priority.
 
 ## 10. States
 

@@ -23,6 +23,14 @@ You can write and record a song, branch it into alternative versions, ask an AI 
 - Take lanes and comping, with non-destructive fades and equal-power crossfades.
 - Import WAV and Standard MIDI Files. Export the mix or the stems of chosen channels to WAV, with the tail of reverbs and delays if you want it, and the arrangement to MIDI.
 
+### Perform with a Live Set
+
+Choose **View → Live Set** or **Live** in the title bar. Create a set, then add WAV, MP3 or FLAC backing tracks (up to 20 minutes each). Move the whole folder, including the `.foil-live` file and `media`, when taking the set to another computer. To perform an Arrange song, export a mix without the lead vocal first.
+
+- Select a song to load its vocal preset. **Play** starts the backing. At the end it returns to the beginning of the same song. Nothing queues the next song.
+- Adjust the key by up to six semitones, correct the beat grid, set an A–B loop or save a mix as a scene. **T** switches to the set’s Talk preset without interrupting the backing.
+- Output is monitor-only. Choose the input and turn the mic on separately. **Ctrl+Shift+.** mutes all output; resuming does not restart playback or the mic. Live does not record or broadcast.
+
 ### Mix
 
 - **EQ:** up to 24 bands, with a live spectrum and another channel’s spectrum over it. Bells and shelves can react to the level. Choose zero latency or linear phase.

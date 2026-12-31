@@ -25,7 +25,7 @@ jobs:
           - platform: Windows x64 MSVC
             runner: windows-2025
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install workspace Rust toolchain
@@ -41,7 +41,7 @@ jobs:
     name: Formatting, workspace policy, and links
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install workspace Rust toolchain
@@ -55,7 +55,7 @@ jobs:
       - name: Validate verification scenarios without provider calls
         run: python3 script/check_regressions.py --check-suite
       - name: Check local Markdown links
-        uses: lycheeverse/lychee-action@82202e5e9c2f4ef1a55a3d02563e1cb6041e5332
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
         with:
           args: --offline --no-progress README.md AGENTS.md 'docs/*.md' '.agents/rules/*.md' '.omp/commands/*.md' '.agents/evals/verify/*.md' .agents/skills/verify/SKILL.md
           fail: true

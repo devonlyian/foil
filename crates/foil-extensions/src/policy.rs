@@ -3,6 +3,7 @@
 //! A rule never widens what a package declares; callers ask only about declared capabilities.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -118,6 +119,18 @@ pub struct Decision {
     pub origin: Origin,
 }
 
+/// A change that only forbids, so it can be applied to any version of the rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Restriction {
+    /// The rule written at exactly `Scope`, unless it would permit more than what is there.
+    Rule(Scope, Capability, Option<Rule>),
+    /// Everything `scope` permits, at it and below it, asks again or denies `denied`.
+    Revoke {
+        scope: Scope,
+        denied: BTreeSet<Capability>,
+    },
+}
+
 type Rules = BTreeMap<Capability, Rule>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -230,6 +243,79 @@ impl Policy {
             Scope::Command(key) => set_entry(&mut self.commands, key, capability, rule),
         }
     }
+
+    /// The rules of `next` that forbid more than these, at every scope either one mentions.
+    pub fn restrictions(&self, next: &Self) -> Vec<Restriction> {
+        let extensions: BTreeSet<_> = self
+            .extensions
+            .keys()
+            .chain(next.extensions.keys())
+            .collect();
+        let commands: BTreeSet<_> = self.commands.keys().chain(next.commands.keys()).collect();
+        let scopes = std::iter::once(Scope::All)
+            .chain(extensions.into_iter().cloned().map(Scope::Extension))
+            .chain(commands.into_iter().cloned().map(Scope::Command));
+        let mut changes = Vec::new();
+        for scope in scopes {
+            for capability in [Capability::ReadNotes, Capability::ProposeEdits] {
+                let old = self.rule(&scope, capability);
+                let new = next.rule(&scope, capability);
+                let stricter = old != new
+                    && old != Some(Rule::Deny)
+                    && (matches!(new, Some(Rule::Ask | Rule::Deny)) || old == Some(Rule::Allow));
+                if stricter {
+                    changes.push(Restriction::Rule(scope.clone(), capability, new));
+                }
+            }
+        }
+        changes
+    }
+
+    /// Narrows these rules by `restriction`. Never permits more than they did.
+    pub fn restrict(&mut self, restriction: &Restriction) {
+        match restriction {
+            Restriction::Rule(scope, capability, rule) => {
+                let loosens = match self.rule(scope, *capability) {
+                    Some(Rule::Deny) => true,
+                    current => rule.is_none() && current != Some(Rule::Allow),
+                };
+                if !loosens {
+                    self.set(scope, *capability, *rule);
+                }
+            }
+            Restriction::Revoke { scope, denied } => {
+                for capability in [Capability::ReadNotes, Capability::ProposeEdits] {
+                    if self.rule(scope, capability) != Some(Rule::Deny) {
+                        let rule = if denied.contains(&capability) {
+                            Rule::Deny
+                        } else {
+                            Rule::Ask
+                        };
+                        self.set(scope, capability, Some(rule));
+                    }
+                }
+                // A narrower allow would keep permitting what was just withdrawn. The file may
+                // hold rules for tools that are not added, so its own entries are followed.
+                let extensions = self
+                    .extensions
+                    .values_mut()
+                    .filter(|_| *scope == Scope::All);
+                let commands = self
+                    .commands
+                    .iter_mut()
+                    .filter(|(key, _)| !matches!(scope, Scope::Command(_)) && scope.covers(key))
+                    .map(|(_, rules)| rules);
+                for rule in extensions
+                    .chain(commands)
+                    .flat_map(|rules| rules.values_mut())
+                {
+                    if *rule == Rule::Allow {
+                        *rule = Rule::Ask;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn flatten<K: Ord>(map: UniqueMap<K, UniqueMap<Capability, Rule>>) -> BTreeMap<K, Rules> {
@@ -291,9 +377,43 @@ impl PolicyStore {
     }
 
     /// Replaces the file if its revision is still `expected`, `None` meaning that there is none.
-    /// A file that cannot be read or understood is never overwritten.
+    /// A file that cannot be read or understood is never overwritten. Writers of this type take
+    /// turns; an editor that ignores the lock can still lose a write made while replacing.
     pub fn save(&self, expected: Option<Revision>, next: &Policy) -> Result<Revision, PolicyError> {
         let bytes = next.to_bytes()?;
+        let _lock = self.lock()?;
+        self.replace(expected, &bytes)
+    }
+
+    /// Narrows whatever the file holds now, and returns what it holds afterwards.
+    pub fn restrict(
+        &self,
+        restrictions: &[Restriction],
+    ) -> Result<(Policy, Revision), PolicyError> {
+        let _lock = self.lock()?;
+        let (mut policy, current) = self.load()?;
+        for restriction in restrictions {
+            policy.restrict(restriction);
+        }
+        let revision = self.replace(current, &policy.to_bytes()?)?;
+        Ok((policy, revision))
+    }
+
+    /// Held until the returned file is closed.
+    fn lock(&self) -> io::Result<File> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_added_extension("lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn replace(&self, expected: Option<Revision>, bytes: &[u8]) -> Result<Revision, PolicyError> {
         if self
             .path
             .metadata()
@@ -301,7 +421,7 @@ impl PolicyStore {
         {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
         }
-        let staged = crate::stage(&self.path, &bytes)?;
+        let staged = crate::stage(&self.path, bytes)?;
         // Compared after staging, to leave an outside editor the smallest window.
         if self.load()?.1 != expected {
             return Err(PolicyError::Conflict);
@@ -314,7 +434,7 @@ impl PolicyStore {
             io::ErrorKind::AlreadyExists => PolicyError::Conflict,
             _ => error.error.into(),
         })?;
-        Ok(Revision::of(&bytes))
+        Ok(Revision::of(bytes))
     }
 }
 
@@ -550,6 +670,68 @@ mod tests {
             Err(PolicyError::Conflict)
         ));
         assert_eq!(store.load().unwrap(), (Policy::default(), None));
+    }
+
+    #[test]
+    fn writers_from_the_same_revision_do_not_both_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(POLICY_FILE);
+        let first = PolicyStore::new(path.clone())
+            .save(None, &Policy::default())
+            .unwrap();
+        for _ in 0..20 {
+            let store = PolicyStore::new(path.clone());
+            let revision = store.load().unwrap().1;
+            let start = std::sync::Barrier::new(2);
+            let results = std::thread::scope(|threads| {
+                [Rule::Allow, Rule::Deny]
+                    .map(|rule| {
+                        let (path, start) = (path.clone(), &start);
+                        threads.spawn(move || {
+                            let next = policy([Some(rule), None, None]);
+                            start.wait();
+                            PolicyStore::new(path).save(revision, &next)
+                        })
+                    })
+                    .map(|thread| thread.join().unwrap())
+            });
+            assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+            assert!(
+                results
+                    .iter()
+                    .any(|result| matches!(result, Err(PolicyError::Conflict)))
+            );
+            store
+                .save(store.load().unwrap().1, &Policy::default())
+                .unwrap();
+        }
+        assert_eq!(PolicyStore::new(path).load().unwrap().1, Some(first));
+    }
+
+    #[test]
+    fn revoking_narrows_rules_of_tools_that_are_not_added() {
+        let gone: CommandKey = "studio.gone/run".parse().unwrap();
+        let gone_tool = Scope::Extension("studio.gone".parse().unwrap());
+        let mut rules = policy([Some(Rule::Allow), Some(Rule::Allow), Some(Rule::Allow)]);
+        rules.set(&gone_tool, READ, Some(Rule::Allow));
+        rules.set(&Scope::Command(gone.clone()), PROPOSE, Some(Rule::Allow));
+        let dir = tempfile::tempdir().unwrap();
+        let store = PolicyStore::new(dir.path().join(POLICY_FILE));
+        store.save(None, &rules).unwrap();
+
+        let revoke = |scope| Restriction::Revoke {
+            scope,
+            denied: BTreeSet::new(),
+        };
+        let (one, _) = store.restrict(&[revoke(scopes()[1].clone())]).unwrap();
+        assert_eq!(one.resolve(&command(), READ).rule, Rule::Ask);
+        assert_eq!(one.resolve(&gone, PROPOSE).rule, Rule::Allow);
+
+        let (all, revision) = store.restrict(&[revoke(Scope::All)]).unwrap();
+        assert_eq!(all.resolve(&gone, READ).rule, Rule::Ask);
+        assert_eq!(all.resolve(&gone, PROPOSE).rule, Rule::Ask);
+        assert_eq!(all.rule(&gone_tool, READ), Some(Rule::Ask));
+        assert_eq!(store.load().unwrap(), (all, Some(revision)));
     }
 
     #[test]

@@ -175,27 +175,132 @@ fn an_id_used_by_a_resource_pack_is_refused() {
     assert!(!store.contains(ID).unwrap());
 }
 
+/// A new store that has taken the writer lock, as the application does at startup.
+fn restart(fixture: &Fixture) -> ToolStore {
+    let store = fixture.store();
+    store.lock().unwrap();
+    store
+}
+
 #[test]
-fn a_crash_between_the_two_writes_confirms_only_a_digest_the_user_saw() {
+fn a_crash_between_the_two_writes_keeps_only_the_digest_of_the_record_on_disk() {
+    let fixture = Fixture::new();
+    let (old, new) = (record("1.0.0"), record("2.0.0"));
+    fixture.store().publish(&old, None).unwrap();
+    let old_file = fs::read(fixture.record_path()).unwrap();
+    let new_file = new.encode().unwrap();
+
+    // Before the record was swapped, and after.
+    for (survivor, other) in [(&old_file, &new_file), (&new_file, &old_file)] {
+        fixture.write_trust(&[old.digest(), new.digest()]);
+        fs::write(fixture.record_path(), survivor).unwrap();
+        assert_eq!(only(&restart(&fixture)).trust, Trust::Confirmed);
+        fs::write(fixture.record_path(), other).unwrap();
+        assert_eq!(only(&restart(&fixture)).trust, Trust::Unconfirmed);
+    }
+
+    // Neither: both are retired.
+    fixture.write_trust(&[old.digest(), new.digest()]);
+    fs::write(fixture.record_path(), record("3.0.0").encode().unwrap()).unwrap();
+    assert_eq!(only(&restart(&fixture)).trust, Trust::Unconfirmed);
+    fs::write(fixture.record_path(), &old_file).unwrap();
+    assert_eq!(only(&restart(&fixture)).trust, Trust::Unconfirmed);
+}
+
+#[test]
+fn an_unsettled_entry_blocks_use_until_the_old_digest_can_be_struck() {
+    let fixture = Fixture::new();
+    let (old, new) = (record("1.0.0"), record("2.0.0"));
+    fixture.store().publish(&new, None).unwrap();
+    fixture.write_trust(&[old.digest(), new.digest()]);
+
+    // Another store only looks: it may be watching a publish in progress.
+    let writer = restart(&fixture);
+    let reader = fixture.store();
+    assert_eq!(only(&reader).trust, Trust::Unavailable);
+
+    set_readonly(&fixture.trust_path(), true);
+    let blocked = only(&writer).trust;
+    set_readonly(&fixture.trust_path(), false);
+    assert_eq!(blocked, Trust::Unavailable);
+
+    assert_eq!(only(&writer).trust, Trust::Confirmed);
+    fs::write(fixture.record_path(), old.encode().unwrap()).unwrap();
+    assert_eq!(only(&writer).trust, Trust::Unconfirmed);
+}
+
+#[test]
+fn listing_during_replacement_never_retires_the_digest_being_published() {
     let fixture = Fixture::new();
     let store = fixture.store();
-    let (old, new) = (record("1.0.0"), record("2.0.0"));
-    store.publish(&old, None).unwrap();
-    let old_file = fs::read(fixture.record_path()).unwrap();
-    fixture.write_trust(&[old.digest(), new.digest()]);
+    let records = [record("1.0.0"), record("2.0.0")];
+    let mut revision = store.publish(&records[0], None).unwrap();
+    std::thread::scope(|scope| {
+        let writes = scope.spawn(|| {
+            for next in records.iter().cycle().skip(1).take(20) {
+                revision = store.publish(next, Some(revision)).unwrap();
+            }
+        });
+        while !writes.is_finished() {
+            assert_eq!(only(&store).trust, Trust::Confirmed);
+        }
+    });
     assert_eq!(only(&store).trust, Trust::Confirmed);
-    fs::write(fixture.record_path(), new.encode().unwrap()).unwrap();
-    assert_eq!(only(&store).trust, Trust::Confirmed);
+}
 
-    fs::write(fixture.record_path(), record("3.0.0").encode().unwrap()).unwrap();
-    assert_eq!(only(&store).trust, Trust::Unconfirmed);
+#[cfg(unix)]
+#[test]
+fn links_and_special_files_are_damaged_records_that_can_be_removed() {
+    use std::os::unix::fs::symlink;
 
-    // After a finished replacement the older package is no longer trusted.
-    fs::write(fixture.record_path(), &old_file).unwrap();
-    let revision = only(&store).revision;
-    store.publish(&new, Some(revision)).unwrap();
-    fs::write(fixture.record_path(), &old_file).unwrap();
-    assert_eq!(only(&store).trust, Trust::Unconfirmed);
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    store.publish(&record("1.0.0"), None).unwrap();
+    let path = fixture.record_path();
+    let target = fixture.root.path().join("elsewhere.json");
+    fs::rename(&path, &target).unwrap();
+    let id: ToolId = ID.parse().unwrap();
+
+    let link = |path: &Path| symlink(&target, path).unwrap();
+    let dangling = |path: &Path| symlink("missing", path).unwrap();
+    let pipe = |path: &Path| {
+        let made = std::process::Command::new("mkfifo").arg(path).status();
+        assert!(made.unwrap().success());
+    };
+    for make in [&link as &dyn Fn(&Path), &dangling, &pipe] {
+        make(&path);
+        let tool = only(&store);
+        assert_eq!(tool.revision, Revision::of(b""));
+        assert!(tool.record.is_err());
+        store.remove(&id, tool.revision).unwrap();
+        assert!(!exists(&path).unwrap());
+    }
+    assert!(target.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_record_swapped_for_a_link_while_being_read_is_not_followed() {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join("record.json");
+    let target = fixture.root.path().join("target");
+    fs::write(&target, b"target").unwrap();
+    fs::write(&path, b"record").unwrap();
+    std::thread::scope(|scope| {
+        let swaps = scope.spawn(|| {
+            let staged = fixture.root.path().join("staged");
+            for _ in 0..500 {
+                std::os::unix::fs::symlink(&target, &staged).unwrap();
+                fs::rename(&staged, &path).unwrap();
+                fs::write(&staged, b"record").unwrap();
+                fs::rename(&staged, &path).unwrap();
+            }
+        });
+        while !swaps.is_finished() {
+            let read = read_record(&path).unwrap();
+            assert!(read.is_empty() || read == b"record", "{read:?}");
+        }
+    });
 }
 
 #[test]
@@ -248,6 +353,30 @@ fn removal_forgets_trust() {
     ));
     store.remove(&id, revision).unwrap();
     fs::write(fixture.record_path(), file).unwrap();
+    assert_eq!(only(&store).trust, Trust::Unconfirmed);
+}
+
+#[test]
+fn a_digest_left_behind_by_a_removal_is_not_trusted_again() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let revision = store.publish(&record("1.0.0"), None).unwrap();
+    let file = fs::read(fixture.record_path()).unwrap();
+    let trust = fs::read(fixture.trust_path()).unwrap();
+    fs::write(fixture.trust_path(), b"{").unwrap();
+    store.remove(&ID.parse().unwrap(), revision).unwrap();
+    // The trust file becomes readable again, still listing the removed tool.
+    fs::write(fixture.trust_path(), &trust).unwrap();
+
+    fs::write(fixture.record_path(), &file).unwrap();
+    assert_eq!(only(&store).trust, Trust::Unconfirmed);
+
+    // After a restart the entry is dropped while there is no record.
+    drop(store);
+    fs::remove_file(fixture.record_path()).unwrap();
+    let store = restart(&fixture);
+    assert!(store.list().unwrap().is_empty());
+    fs::write(fixture.record_path(), &file).unwrap();
     assert_eq!(only(&store).trust, Trust::Unconfirmed);
 }
 

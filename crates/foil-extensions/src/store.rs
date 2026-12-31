@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, TryLockError};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -52,7 +52,8 @@ pub enum Trust {
     Confirmed,
     /// The package differs from the confirmed one. Do not run it before the user confirms it.
     Unconfirmed,
-    /// The trust file is damaged or not configured. Nothing may run unattended.
+    /// The trust file is damaged or not configured, or still lists a replaced digest that could
+    /// not be struck from it. Nothing may run unattended.
     Unavailable,
 }
 
@@ -82,7 +83,7 @@ pub struct ToolStore {
     dir: PathBuf,
     trust: Option<PathBuf>,
     writer: Mutex<Option<File>>,
-    /// Replaced digests that could not be struck from the trust file.
+    /// Replaced or removed digests that could not be struck from the trust file.
     superseded: Mutex<Vec<(ToolId, Revision)>>,
 }
 
@@ -118,10 +119,24 @@ impl ToolStore {
     }
 
     /// Reads and validates every record, sorted by ID.
+    ///
+    /// The writer also finishes what an interrupted change left in the trust file: it keeps only
+    /// the digest that matches the record on disk and forgets tools that have no record. A tool
+    /// whose entry is left unsettled is [`Trust::Unavailable`].
     pub fn list(&self) -> Result<Vec<StoredTool>, StoreError> {
-        let trust = self.read_trust().ok();
-        Ok(self
-            .ids()?
+        // Held throughout, so a publish by this store is never seen, or settled, halfway.
+        let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let ids = self.ids()?;
+        let mut trust = self.trust.as_deref().and_then(TrustFile::read);
+        if writer.is_some()
+            && let Some(settled) = &mut trust
+            && self.settle(&ids, settled)
+            && self.write_trust(settled).is_err()
+        {
+            trust = self.trust.as_deref().and_then(TrustFile::read);
+        }
+        let superseded = self.superseded();
+        Ok(ids
             .into_iter()
             .enumerate()
             .filter_map(|(index, id)| {
@@ -131,12 +146,18 @@ impl ToolStore {
                 } else {
                     Err(RecordError::TooMany)
                 };
-                let trust = match (&trust, &record) {
-                    (None, _) => Trust::Unavailable,
-                    (Some(trust), Ok(record)) if trust.confirms(&id, record.digest()) => {
-                        Trust::Confirmed
-                    }
-                    _ => Trust::Unconfirmed,
+                let trust = match trust.as_ref().map(|trust| trust.tools.get(&id)) {
+                    None => Trust::Unavailable,
+                    Some(Some(digests)) if digests.len() > 1 => Trust::Unavailable,
+                    Some(digests) => match (digests.map(Vec::as_slice), &record) {
+                        (Some(&[digest]), Ok(record))
+                            if digest == record.digest()
+                                && !superseded.contains(&(id.clone(), digest)) =>
+                        {
+                            Trust::Confirmed
+                        }
+                        _ => Trust::Unconfirmed,
+                    },
                 };
                 Some(StoredTool {
                     revision: Revision::of(&bytes),
@@ -146,6 +167,29 @@ impl ToolStore {
                 })
             })
             .collect())
+    }
+
+    /// Drops what no record on disk backs up. Returns whether anything changed.
+    fn settle(&self, ids: &BTreeSet<ToolId>, trust: &mut TrustFile) -> bool {
+        let superseded = self.superseded();
+        let mut changed = false;
+        trust.tools.retain(|id, digests| {
+            let before = digests.len();
+            if !ids.contains(id) {
+                digests.clear();
+            } else if before > 1 {
+                // Left by a publish that did not finish.
+                let current = read_record(&self.path(id))
+                    .and_then(|bytes| RecordFile::parse(id, &bytes).ok())
+                    .map(|file| file.digest);
+                digests.retain(|digest| {
+                    Some(*digest) == current && !superseded.contains(&(id.clone(), *digest))
+                });
+            }
+            changed |= digests.len() != before;
+            !digests.is_empty()
+        });
+        changed
     }
 
     /// Lists records for removal or disabling without reading any package.
@@ -195,11 +239,12 @@ impl ToolStore {
         // Trust both digests while the record is swapped, so a crash on either side of the
         // swap leaves the record that is on disk confirmed.
         let mut trust = self.read_trust()?;
-        let previous = trust.tools.get(id).cloned();
-        let old = current
+        // Only the digest of the record on disk is carried over, or restored on failure.
+        let prior = current
             .and_then(|bytes| RecordFile::parse(id, &bytes).ok())
             .map(|file| file.digest)
-            .filter(|old| *old != record.digest() && trust.confirms(id, *old));
+            .filter(|digest| trust.confirms(id, *digest));
+        let old = prior.filter(|old| *old != record.digest());
         trust.tools.insert(
             id.clone(),
             old.into_iter().chain([record.digest()]).collect(),
@@ -207,8 +252,8 @@ impl ToolStore {
         self.write_trust(&trust)?;
 
         if let Err(error) = persist(staged, &path) {
-            match previous {
-                Some(digests) => trust.tools.insert(id.clone(), digests),
+            match prior {
+                Some(digest) => trust.tools.insert(id.clone(), vec![digest]),
                 None => trust.tools.remove(id),
             };
             // The old record stays among the trusted digests even if this fails.
@@ -220,7 +265,7 @@ impl ToolStore {
         if let Some(old) = old {
             trust.tools.insert(id.clone(), vec![record.digest()]);
             // The publish is already committed, so a failure here only leaves the old digest on
-            // disk. Distrust it until a later write of the trust file drops it.
+            // disk. It is distrusted from here on, and [`ToolStore::list`] retires it.
             if self.write_trust(&trust).is_err() {
                 self.superseded().push((id.clone(), old));
             }
@@ -246,16 +291,24 @@ impl ToolStore {
     pub fn remove(&self, id: &ToolId, expected: Revision) -> Result<(), StoreError> {
         let _writer = self.writer()?;
         let path = self.path(id);
-        if read_record(&path).map(|bytes| Revision::of(&bytes)) != Some(expected) {
-            return Err(StoreError::Changed);
-        }
+        let current = read_record(&path)
+            .filter(|bytes| Revision::of(bytes) == expected)
+            .ok_or(StoreError::Changed)?;
         // A damaged trust file is left alone and must not keep a tool installed. Publishing a
         // new record never carries over digests trusted before the removal. A readable one is
-        // updated first, so a tool is never gone while its trust remains.
-        if let Ok(mut trust) = self.read_trust()
-            && trust.tools.remove(id).is_some()
-        {
-            self.write_trust(&trust)?;
+        // updated first, so a tool is never gone while its trust remains; an entry that stays
+        // behind in an unreadable one is forgotten by the next [`ToolStore::list`].
+        match self.read_trust() {
+            Ok(mut trust) => {
+                if trust.tools.remove(id).is_some() {
+                    self.write_trust(&trust)?;
+                }
+            }
+            Err(_) => {
+                if let Ok(file) = RecordFile::parse(id, &current) {
+                    self.superseded().push((id.clone(), file.digest));
+                }
+            }
         }
         fs::remove_file(path)?;
         Ok(())
@@ -339,24 +392,15 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// `None` if there is no record. A link or unreadable file reads as empty, and an oversized one
-/// stops just past the limit: all are damaged, yet keep a revision so they can be removed.
+/// `None` if there is no record. A link, special or unreadable file reads as empty, and an
+/// oversized one stops just past the limit: all are damaged, yet keep a revision so they can be
+/// removed.
 fn read_record(path: &Path) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    match path.symlink_metadata() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-        Ok(meta) if meta.is_file() => {
-            let read = File::open(path).and_then(|file| {
-                file.take(MAX_RECORD_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)
-            });
-            if read.is_err() {
-                bytes.clear();
-            }
-        }
-        _ => {}
+    match crate::read_prefix(path, MAX_RECORD_BYTES) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some(Vec::new()),
     }
-    Some(bytes)
 }
 
 /// Atomically replaces `path`, leaving a read-only file as it is.

@@ -103,6 +103,15 @@ impl<T> Watch<T> {
     pub fn generation(&self) -> u64 {
         self.updates.shared.generation.load(Ordering::Acquire)
     }
+
+    /// Route an explicit reload through the same debounce and generation as file events.
+    pub fn request_scan(&self) {
+        self.updates
+            .shared
+            .generation
+            .fetch_add(1, Ordering::AcqRel);
+        rouse(&self.wake);
+    }
 }
 
 impl<T> Drop for Watch<T> {
@@ -517,7 +526,7 @@ mod tests {
         );
     }
 
-    async fn until(watch: &Watch<Rules>, wanted: impl Fn(&Rules) -> bool) -> u64 {
+    async fn until<T>(watch: &Watch<T>, wanted: impl Fn(&T) -> bool) -> u64 {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let update = watch.next().await.unwrap();
@@ -636,6 +645,31 @@ mod tests {
         write_tool(&root);
         let ended = next_reading(&watch, |_| false).await;
         assert!(matches!(ended, Err(WatchError::RootChanged)));
+    }
+
+    #[tokio::test]
+    async fn a_manual_scan_replaces_an_older_queued_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tool(dir.path());
+        let root = Arc::new(Development::open(dir.path()).unwrap());
+        let watch = development(root.clone()).unwrap();
+        let initial = until(&watch, |value| value.is_ok()).await;
+        watch.request_scan();
+        assert!(watch.generation() > initial);
+        fs::write(
+            dir.path().join("main.js"),
+            "export function activate() { return 0; }",
+        )
+        .unwrap();
+        watch.request_scan();
+        let latest = root.snapshot().unwrap().digest;
+        let requested = watch.generation();
+        let generation = until(
+            &watch,
+            |value| matches!(value, Ok(snapshot) if snapshot.digest == latest),
+        )
+        .await;
+        assert!(generation >= requested);
     }
 
     #[tokio::test]

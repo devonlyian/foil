@@ -62,7 +62,8 @@ pub enum Source {
 /// What started a development reload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trigger {
-    /// The folder watcher. A change within the confirmed scope needs no confirmation.
+    /// The folder watcher. A change within the confirmed scope needs no confirmation, unless
+    /// these contents were already put to the user and never came into use.
     Auto,
     /// The user's reload or retry. A changed package is confirmed again.
     Manual,
@@ -183,7 +184,8 @@ pub enum Offer {
 /// What a successful [`Catalog::activate`] requires the owner to forget.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Activation {
-    /// A replaced installation's source: drop all of its grants.
+    /// The source of a replaced installation, or of a folder whose new contents the user
+    /// confirmed: drop all of its grants.
     pub discard_source: Option<Uuid>,
     /// What a reloaded folder no longer declares: drop those grants, so that declaring it
     /// again asks again.
@@ -210,6 +212,8 @@ enum Candidate {
         generation: u64,
         request_id: Uuid,
         cancel: CancellationToken,
+        /// The user accepted this candidate, so earlier grants do not carry over.
+        confirmed: bool,
     },
     Waiting {
         snapshot: Snapshot,
@@ -253,6 +257,9 @@ pub struct Entry {
     /// Created by the first lease after a change.
     epoch: Option<Epoch>,
     candidate: Option<Candidate>,
+    /// Folder contents that needed confirmation and never came into use, so that the watcher
+    /// cannot activate them on its own. `true` once the user declined them.
+    held: BTreeMap<Revision, bool>,
 }
 
 impl Entry {
@@ -329,6 +336,7 @@ impl Catalog {
                 active: Some(snapshot),
                 epoch: None,
                 candidate: None,
+                held: BTreeMap::new(),
             },
         );
         Ok(())
@@ -341,7 +349,7 @@ impl Catalog {
         let id = snapshot.package.id().clone();
         match self.entries.get(&id) {
             Some(entry) if matches!(entry.source, Source::Folder(_)) => Err(CatalogError::IdInUse),
-            Some(_) => self.check(&id, snapshot),
+            Some(_) => self.check(&id, snapshot, true),
             None => {
                 let source = Source::Installed {
                     digest: snapshot.digest,
@@ -400,7 +408,12 @@ impl Catalog {
             return Ok(Offer::Unchanged);
         }
         match &entry.candidate {
-            Some(Candidate::Checking { snapshot: old, .. }) if old.digest == snapshot.digest => {
+            // A manual reload still asks about contents the watcher is checking unasked.
+            Some(Candidate::Checking {
+                snapshot: old,
+                confirmed,
+                ..
+            }) if old.digest == snapshot.digest && (*confirmed || trigger == Trigger::Auto) => {
                 return Ok(Offer::Unchanged);
             }
             Some(Candidate::Waiting {
@@ -418,17 +431,58 @@ impl Catalog {
             }
             _ => {}
         }
-        if trigger == Trigger::Auto
-            && !ScopeChange::between(Some(&active.package), &snapshot.package).expands()
-        {
-            return self.check(id, snapshot).map(Offer::Probe);
+        if trigger == Trigger::Auto {
+            match entry.held.get(&snapshot.digest) {
+                // Declined: the folder no longer holds any earlier candidate either.
+                Some(true) => {
+                    entry.candidate = None;
+                    return Ok(Offer::Unchanged);
+                }
+                None if !ScopeChange::between(Some(&active.package), &snapshot.package)
+                    .expands() =>
+                {
+                    return self.check(id, snapshot, false).map(Offer::Probe);
+                }
+                _ => {}
+            }
         }
-        let generation = tick(&mut self.counter)?;
-        entry.candidate = Some(Candidate::Waiting {
-            snapshot,
+        self.wait(id, snapshot)
+    }
+
+    /// Takes a fresh reading of a disabled folder that the user is turning on again. Unchanged
+    /// contents are checked again; changed ones wait for confirmation. The tool stays disabled:
+    /// after [`Self::activate`] succeeds, call [`Self::set_enabled`].
+    pub fn resume(
+        &mut self,
+        id: &ToolId,
+        source: Uuid,
+        snapshot: Snapshot,
+    ) -> Result<Offer, CatalogError> {
+        let Some(entry) = self.entries.get_mut(id).filter(|entry| {
+            entry.source_id == source
+                && !entry.enabled
+                && matches!(entry.source, Source::Folder(_))
+                && snapshot.package.id() == id
+        }) else {
+            return Ok(Offer::Ignored);
+        };
+        let Some(active) = &entry.active else {
+            return Ok(Offer::Ignored);
+        };
+        if snapshot.digest == active.digest {
+            return self.check(id, snapshot, false).map(Offer::Probe);
+        }
+        if let Some(Candidate::Waiting {
+            snapshot: old,
             generation,
-        });
-        Ok(Offer::NeedsConfirmation { generation })
+        }) = &entry.candidate
+            && old.digest == snapshot.digest
+        {
+            return Ok(Offer::NeedsConfirmation {
+                generation: *generation,
+            });
+        }
+        self.wait(id, snapshot)
     }
 
     /// The user accepted the candidate they were shown.
@@ -441,14 +495,19 @@ impl Catalog {
             }) if *waiting == generation => snapshot.clone(),
             _ => return Err(CatalogError::Stale),
         };
-        self.check(id, snapshot)
+        self.check(id, snapshot, true)
     }
 
     /// The user declined the candidate they were shown.
     pub fn reject(&mut self, id: &ToolId, generation: u64) {
         if let Some(entry) = self.entries.get_mut(id)
-            && matches!(&entry.candidate, Some(Candidate::Waiting { generation: waiting, .. }) if *waiting == generation)
+            && let Some(Candidate::Waiting {
+                snapshot,
+                generation: waiting,
+            }) = &entry.candidate
+            && *waiting == generation
         {
+            entry.held.insert(snapshot.digest, true);
             entry.candidate = None;
         }
     }
@@ -476,25 +535,36 @@ impl Catalog {
             .entries
             .get_mut(&ticket.tool)
             .ok_or(CatalogError::Stale)?;
-        let Some(Candidate::Checking { snapshot, .. }) = &entry.candidate else {
+        let Some(Candidate::Checking {
+            snapshot,
+            confirmed,
+            ..
+        }) = &entry.candidate
+        else {
             return Err(CatalogError::Stale);
         };
-        let snapshot = snapshot.clone();
+        let (snapshot, confirmed) = (snapshot.clone(), *confirmed);
         let mut activation = Activation::default();
-        if let Some(old) = &entry.active {
-            match &mut entry.source {
-                Source::Installed { digest } => {
-                    *digest = snapshot.digest;
+        match &mut entry.source {
+            Source::Installed { digest } => {
+                // Also for a new tool, whose first candidate may have been replaced.
+                *digest = snapshot.digest;
+                if entry.active.is_some() {
                     activation.discard_source = Some(entry.source_id);
                     entry.source_id = Uuid::new_v4();
                 }
-                Source::Folder(_) => {
+            }
+            Source::Folder(_) => {
+                if let Some(old) = &entry.active {
                     let change = ScopeChange::between(Some(&old.package), &snapshot.package);
                     activation.removed_commands = change.removed_commands;
                     activation.removed_permissions = change.removed_permissions;
+                    // The source stays: later readings of the folder are offered under it.
+                    activation.discard_source = confirmed.then_some(entry.source_id);
                 }
             }
         }
+        entry.held.remove(&snapshot.digest);
         entry.active = Some(snapshot);
         entry.epoch = None;
         entry.candidate = None;
@@ -627,14 +697,32 @@ impl Catalog {
                 active: None,
                 epoch: None,
                 candidate: None,
+                held: BTreeMap::new(),
             },
         );
-        self.check(&id, snapshot)
+        self.check(&id, snapshot, false)
             .inspect_err(|_| drop(self.entries.remove(&id)))
     }
 
+    /// Holds a folder's contents until the user accepts or declines them.
+    fn wait(&mut self, id: &ToolId, snapshot: Snapshot) -> Result<Offer, CatalogError> {
+        let entry = self.entries.get_mut(id).ok_or(CatalogError::NotFound)?;
+        let generation = tick(&mut self.counter)?;
+        entry.held.insert(snapshot.digest, false);
+        entry.candidate = Some(Candidate::Waiting {
+            snapshot,
+            generation,
+        });
+        Ok(Offer::NeedsConfirmation { generation })
+    }
+
     /// Ends the leases, so that no run overlaps the check, and supersedes any candidate.
-    fn check(&mut self, id: &ToolId, snapshot: Snapshot) -> Result<ProbeTicket, CatalogError> {
+    fn check(
+        &mut self,
+        id: &ToolId,
+        snapshot: Snapshot,
+        confirmed: bool,
+    ) -> Result<ProbeTicket, CatalogError> {
         let entry = self.entries.get_mut(id).ok_or(CatalogError::NotFound)?;
         let generation = tick(&mut self.counter)?;
         let ticket = ProbeTicket {
@@ -652,6 +740,7 @@ impl Catalog {
             generation,
             request_id: ticket.request_id,
             cancel: ticket.cancel.clone(),
+            confirmed,
         });
         Ok(ticket)
     }
@@ -752,7 +841,7 @@ mod tests {
         assert!(!catalog.is_current(&old));
         assert!(old.cancel_token().is_cancelled());
         assert_eq!(catalog.lease(&id()).unwrap_err(), CatalogError::Checking);
-        catalog.activate(&ticket).unwrap();
+        assert_eq!(catalog.activate(&ticket).unwrap().discard_source, None);
         let new = catalog.lease(&id()).unwrap();
         assert_eq!((new.source(), new.digest()), (source, next.digest));
         assert!(catalog.is_current(&new) && !catalog.is_current(&old));
@@ -796,7 +885,11 @@ mod tests {
         let again = snapshot(&["up"], BOTH, "two");
         let generation = waiting(offer(&mut catalog, source, again, Trigger::Auto));
         let ticket = catalog.confirm(&id(), generation).unwrap();
-        catalog.activate(&ticket).unwrap();
+        let activation = catalog.activate(&ticket).unwrap();
+        assert_eq!(activation.discard_source, Some(source));
+        // The folder keeps reloading under the same source afterwards.
+        let next = snapshot(&["up"], BOTH, "three");
+        probe(offer(&mut catalog, source, next, Trigger::Auto));
     }
 
     #[test]
@@ -860,6 +953,75 @@ mod tests {
         let entry = catalog.get(&id()).unwrap();
         assert!(!entry.enabled());
         assert_ne!(entry.source_id(), lease.source());
+    }
+
+    #[test]
+    fn the_watcher_cannot_activate_contents_that_were_put_to_the_user() {
+        let (_dir, mut catalog, source) = connected();
+        let good = snapshot(&["up"], BOTH, "one");
+        let held = snapshot(&["up"], BOTH, "two");
+        waiting(offer(&mut catalog, source, held.clone(), Trigger::Manual));
+        offer(&mut catalog, source, good.clone(), Trigger::Auto);
+        let generation = waiting(offer(&mut catalog, source, held.clone(), Trigger::Auto));
+        catalog.reject(&id(), generation);
+        for next in [held.clone(), good, held.clone()] {
+            assert!(matches!(
+                offer(&mut catalog, source, next, Trigger::Auto),
+                Offer::Unchanged
+            ));
+            assert!(catalog.get(&id()).unwrap().candidate().is_none());
+        }
+        let generation = waiting(offer(&mut catalog, source, held.clone(), Trigger::Manual));
+        let ticket = catalog.confirm(&id(), generation).unwrap();
+        // A confirmed check that fails does not turn into an unattended one.
+        assert!(catalog.fail(&ticket, Failure::Probe(HostError::Timeout)));
+        let broken = Err(Arc::new(DevelopmentError::Unsafe { file: "main.js" }));
+        catalog.offer(&id(), source, broken, Trigger::Auto).unwrap();
+        waiting(offer(&mut catalog, source, held, Trigger::Auto));
+    }
+
+    #[test]
+    fn a_manual_reload_asks_about_contents_already_being_checked_unasked() {
+        let (_dir, mut catalog, source) = connected();
+        let next = snapshot(&["up"], BOTH, "two");
+        let ticket = probe(offer(&mut catalog, source, next.clone(), Trigger::Auto));
+        waiting(offer(&mut catalog, source, next, Trigger::Manual));
+        assert!(ticket.cancel.is_cancelled());
+        assert_eq!(catalog.activate(&ticket), Err(CatalogError::Stale));
+    }
+
+    #[test]
+    fn a_new_install_replaced_during_its_check_records_the_version_in_use() {
+        let mut catalog = Catalog::default();
+        let first = catalog.install(snapshot(&["up"], BOTH, "one")).unwrap();
+        let next = snapshot(&["up"], BOTH, "two");
+        let second = catalog.install(next.clone()).unwrap();
+        assert_eq!(catalog.activate(&first), Err(CatalogError::Stale));
+        assert_eq!(catalog.activate(&second), Ok(Activation::default()));
+        assert!(matches!(
+            catalog.get(&id()).unwrap().source(),
+            Source::Installed { digest } if *digest == next.digest
+        ));
+    }
+
+    #[test]
+    fn a_resumed_folder_stays_disabled_until_its_check_and_keeps_no_grants() {
+        let (_dir, mut catalog, source) = connected();
+        catalog.set_enabled(&id(), false).unwrap();
+        let same = snapshot(&["up"], BOTH, "one");
+        let ticket = probe(catalog.resume(&id(), source, same).unwrap());
+        assert_eq!(catalog.lease(&id()).unwrap_err(), CatalogError::Disabled);
+        assert_eq!(catalog.activate(&ticket), Ok(Activation::default()));
+        assert!(!catalog.get(&id()).unwrap().enabled());
+
+        let next = snapshot(&["up"], BOTH, "two");
+        let generation = waiting(catalog.resume(&id(), source, next.clone()).unwrap());
+        assert!(!catalog.get(&id()).unwrap().enabled());
+        let ticket = catalog.confirm(&id(), generation).unwrap();
+        let activation = catalog.activate(&ticket).unwrap();
+        assert_eq!(activation.discard_source, Some(source));
+        catalog.set_enabled(&id(), true).unwrap();
+        assert_eq!(catalog.lease(&id()).unwrap().digest(), next.digest);
     }
 
     #[test]

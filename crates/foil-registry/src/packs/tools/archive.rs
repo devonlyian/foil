@@ -1,6 +1,7 @@
 use super::{PackageError, ToolPackage};
 use crate::packs::{
     MANIFEST, MAX_ARCHIVE_BYTES, MAX_RESOURCE_BYTES, Pack, PackError, open_archive, read_entry,
+    valid_path,
 };
 use std::collections::BTreeMap;
 
@@ -21,11 +22,9 @@ impl Package {
         for index in 0..zip.len() {
             let entry = zip.by_index(index).map_err(|_| PackError::Archive)?;
             let name = std::str::from_utf8(entry.name_raw()).map_err(|_| PackError::Archive)?;
-            let directory = name == "l10n/";
-            if !matches!(
-                name,
-                MANIFEST | "l10n/" | "main.js" | "l10n/en.json" | "l10n/ko.json"
-            ) || entry.name().map_err(|_| PackError::Archive)? != name
+            let directory = name.ends_with('/');
+            if !valid_path(name.strip_suffix('/').unwrap_or(name))
+                || entry.name().map_err(|_| PackError::Archive)? != name
                 || entry.encrypted()
                 || entry.unix_mode().is_some_and(|mode| {
                     let kind = mode & 0o170000;
@@ -33,6 +32,12 @@ impl Package {
                 })
             {
                 return Err(PackError::Archive.into());
+            }
+            if !matches!(
+                name,
+                MANIFEST | "l10n/" | "main.js" | "l10n/en.json" | "l10n/ko.json"
+            ) {
+                return Err(PackageError::Content);
             }
             if name == MANIFEST {
                 continue;

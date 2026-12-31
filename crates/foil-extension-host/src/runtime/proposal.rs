@@ -1,17 +1,21 @@
 //! Strict, bounded conversion of a JavaScript argument into the wire proposal.
 
 use foil_extensions::protocol::{Operation, ProposalInput};
-use rquickjs::{Atom, Filter, Object, Value};
+use rquickjs::{Atom, Filter, Function, IntoJs, Object, Value};
 
 const LIMIT: usize = 256;
 
 /// Returns `None` for any missing, extra or mistyped part; nothing is dropped.
-pub(super) fn parse(value: &Value<'_>) -> Option<ProposalInput> {
-    let input = record(value, &["baseRevision", "operations"])?;
-    let base_revision = decimal(&input.get("baseRevision").ok()?)?;
-    let operations = list(&input.get("operations").ok()?)?
+///
+/// `describe` is the engine's `Reflect.getOwnPropertyDescriptor`. Everything is
+/// read through it, so holes, inherited slots and accessors are refused without
+/// running extension code.
+pub(super) fn parse<'js>(describe: &Function<'js>, value: &Value<'js>) -> Option<ProposalInput> {
+    let [base_revision, operations] = record(describe, value, ["baseRevision", "operations"])?;
+    let base_revision = decimal(&base_revision)?;
+    let operations = list(describe, &operations)?
         .iter()
-        .map(operation)
+        .map(|value| operation(describe, value))
         .collect::<Option<_>>()?;
     Some(ProposalInput {
         base_revision,
@@ -19,17 +23,15 @@ pub(super) fn parse(value: &Value<'_>) -> Option<ProposalInput> {
     })
 }
 
-fn operation(value: &Value<'_>) -> Option<Operation> {
-    let operation = record(value, &["kind", "noteIds", "semitones"])?;
-    let kind: Value = operation.get("kind").ok()?;
+fn operation<'js>(describe: &Function<'js>, value: &Value<'js>) -> Option<Operation> {
+    let [kind, note_ids, semitones] = record(describe, value, ["kind", "noteIds", "semitones"])?;
     if kind.as_string()?.to_string().ok()? != "transpose" {
         return None;
     }
-    let note_ids = list(&operation.get("noteIds").ok()?)?
+    let note_ids = list(describe, &note_ids)?
         .iter()
         .map(decimal)
         .collect::<Option<_>>()?;
-    let semitones: Value = operation.get("semitones").ok()?;
     let semitones = semitones.as_number()?;
     if semitones.fract() != 0.0 || !(-127.0..=127.0).contains(&semitones) {
         return None;
@@ -40,40 +42,61 @@ fn operation(value: &Value<'_>) -> Option<Operation> {
     })
 }
 
-/// A plain object whose own properties are exactly `keys`.
-fn record<'js>(value: &Value<'js>, keys: &[&str]) -> Option<Object<'js>> {
+/// The values of an object whose own properties are exactly `keys`, as data.
+fn record<'js, const N: usize>(
+    describe: &Function<'js>,
+    value: &Value<'js>,
+    keys: [&str; N],
+) -> Option<[Value<'js>; N]> {
     if value.is_proxy() || value.is_array() || value.is_function() {
         return None;
     }
     let object = value.as_object()?;
-    if has_symbols(object) {
+    if has_symbols(object) || string_keys(object) != N {
         return None;
     }
-    let mut found = 0;
-    for key in object.own_keys::<String>(Filter::new().string()) {
-        if !keys.contains(&key.ok()?.as_str()) {
-            return None;
-        }
-        found += 1;
-    }
-    (found == keys.len()).then(|| object.clone())
+    keys.iter()
+        .map(|key| own_data(describe, object, *key))
+        .collect::<Option<Vec<_>>>()?
+        .try_into()
+        .ok()
 }
 
 /// The elements of a dense array of at most `LIMIT` items and no other properties.
-fn list<'js>(value: &Value<'js>) -> Option<Vec<Value<'js>>> {
+fn list<'js>(describe: &Function<'js>, value: &Value<'js>) -> Option<Vec<Value<'js>>> {
     if value.is_proxy() {
         return None;
     }
     let array = value.as_array()?;
     let length = array.len();
-    if !(1..=LIMIT).contains(&length)
-        || has_symbols(array.as_object())
-        // The only string key besides the indices is `length`.
-        || array.as_object().own_keys::<Atom>(Filter::new().string()).count() != length + 1
-    {
+    let object = array.as_object();
+    // The only string key besides the indices is `length`.
+    if !(1..=LIMIT).contains(&length) || has_symbols(object) || string_keys(object) != length + 1 {
         return None;
     }
-    (0..length).map(|index| array.get(index).ok()).collect()
+    (0_u32..)
+        .take(length)
+        .map(|index| own_data(describe, object, index))
+        .collect()
+}
+
+/// The value of an own data property; `None` for holes and accessors.
+fn own_data<'js>(
+    describe: &Function<'js>,
+    object: &Object<'js>,
+    key: impl IntoJs<'js>,
+) -> Option<Value<'js>> {
+    let descriptor: Value = describe.call((object.clone(), key)).ok()?;
+    let descriptor = descriptor.as_object()?;
+    // An accessor's descriptor has no own `value`; reading it would reach the prototype.
+    let is_data = descriptor
+        .own_keys::<String>(Filter::new().string())
+        .any(|name| name.is_ok_and(|name| name == "value"));
+    is_data.then(|| descriptor.get("value").ok()).flatten()
+}
+
+fn string_keys(object: &Object<'_>) -> usize {
+    object.own_keys::<Atom>(Filter::new().string()).count()
 }
 
 fn has_symbols(object: &Object<'_>) -> bool {

@@ -8,6 +8,12 @@ use rquickjs::{
 use super::{Phase, Shared, State, proposal};
 
 pub(super) fn build<'js>(ctx: &Ctx<'js>, state: &Shared) -> rquickjs::Result<Object<'js>> {
+    let describe: Function = ctx
+        .globals()
+        .get::<_, Object>("Reflect")?
+        .get("getOwnPropertyDescriptor")?;
+    state.borrow_mut().describe = Some(Persistent::save(ctx, describe));
+
     let shared = state.clone();
     let register = Function::new(
         ctx.clone(),
@@ -145,11 +151,18 @@ fn propose<'js>(
     let [input] = args else {
         return Err(FailureCode::InvalidProposal);
     };
-    // Reading the argument may run extension getters, so no borrow is held here.
-    let input = proposal::parse(input).ok_or(FailureCode::InvalidProposal)?;
+    let describe = state
+        .borrow()
+        .describe
+        .clone()
+        .and_then(|describe| describe.restore(ctx).ok())
+        .ok_or(FailureCode::ResourceLimit)?;
+    // An engine error raised while reading can run `Error.prepareStackTrace`,
+    // so no borrow is held here.
+    let input = proposal::parse(&describe, input).ok_or(FailureCode::InvalidProposal)?;
     {
         let mut state = state.borrow_mut();
-        // A getter may have made another call while the argument was read.
+        // Such a hook may have made another call while the argument was read.
         available(&state)?;
         let valid = !state.proposed
             && state

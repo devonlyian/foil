@@ -4,7 +4,7 @@ use std::io::{self, Cursor, Write};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use super::tools::Package;
+use super::tools::{Package, PackageError};
 use super::*;
 
 // The documented example: `docs/extensions.md` and `docs/customization.md`.
@@ -329,6 +329,23 @@ fn damaged_tool_still_reserves_its_id() {
 }
 
 #[test]
+fn install_during_another_change_would_block_and_can_be_retried() {
+    let root = tempfile::tempdir().unwrap();
+    let store = PackStore::new(root.path().to_owned());
+    let bytes = colors();
+    let pack = Pack::read(&bytes).unwrap();
+    let guard = lock_package_dir(root.path()).unwrap();
+    assert_eq!(
+        store.install(&pack, &bytes).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(store.list().unwrap().is_empty());
+    drop(guard);
+    store.install(&pack, &bytes).unwrap();
+    assert_eq!(store.list().unwrap().len(), 1);
+}
+
+#[test]
 fn packs_install_replace_and_remove() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("extensions");
@@ -640,15 +657,22 @@ fn tool_archives_hold_only_the_known_regular_files() {
     for name in [
         "README.md",
         "l10n/fr.json",
-        "../main.js",
-        "/main.js",
-        "C:/main.js",
-        "l10n\\ko.json",
         "Main.js",
         "L10N/en.json",
         "lib/helper.js",
     ] {
-        assert!(refused(&tool_plus(name)), "{name}");
+        assert_eq!(
+            Package::read(&tool_plus(name)).err(),
+            Some(PackageError::Content),
+            "{name}"
+        );
+    }
+    for name in ["../main.js", "/main.js", "C:/main.js", "l10n\\ko.json"] {
+        assert_eq!(
+            Package::read(&tool_plus(name)).err(),
+            Some(PackError::Archive.into()),
+            "{name}"
+        );
     }
 
     let mut twice = tool_plus("l10n/xx.json");

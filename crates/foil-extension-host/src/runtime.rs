@@ -13,7 +13,7 @@ use std::{
 };
 
 use foil_extensions::protocol::{FailureCode, FromHost, Mode, Start};
-use rquickjs::{Context, Ctx, Error, Function, Module, Persistent, Runtime, Value};
+use rquickjs::{Context, Ctx, Error, Function, Module, Object, Persistent, Runtime, Value};
 
 use crate::{HostError, channel::Channel};
 
@@ -43,6 +43,9 @@ struct State {
     phase: Phase,
     /// Must be emptied before the runtime is dropped.
     handlers: Vec<(String, Persistent<Function<'static>>)>,
+    /// The engine's own-property reader, captured before extension code runs.
+    /// Must be emptied before the runtime is dropped.
+    describe: Option<Persistent<Function<'static>>>,
     selection: Option<(u64, Vec<u64>)>,
     proposed: bool,
     /// The first violation. Catching the thrown error in JavaScript does not clear it.
@@ -67,6 +70,7 @@ pub(crate) fn serve(input: Box<dyn Read>, output: Box<dyn Write>) -> Result<(), 
         commands,
         phase: Phase::Loading,
         handlers: Vec::new(),
+        describe: None,
         selection: None,
         proposed: false,
         failure: None,
@@ -114,29 +118,59 @@ fn execute(state: &Shared, source: String, command: Option<&str>) -> Result<(), 
     })));
 
     let context = Context::full(&runtime).map_err(engine)?;
-    let result = context.with(|ctx| {
-        let result = evaluate(&ctx, state, source, command);
-        state.borrow_mut().handlers.clear();
+    let result = run_phases(&runtime, &context, state, source, command);
+    context.with(|ctx| {
+        let mut state = state.borrow_mut();
+        state.handlers.clear();
+        state.describe = None;
         // Release an exception that was thrown but never taken.
         ctx.catch();
-        result
     });
     if interrupted.get() {
         return Err(FailureCode::ResourceLimit);
     }
     result?;
-    if runtime.is_job_pending() || unhandled.get() != 0 {
+    if unhandled.get() != 0 {
         return Err(FailureCode::Exception);
     }
     Ok(())
 }
 
-fn evaluate<'js>(
-    ctx: &Ctx<'js>,
+/// What the module phase hands to activation.
+struct Loaded {
+    foil: Persistent<Object<'static>>,
+    activate: Persistent<Function<'static>>,
+}
+
+/// Runs module evaluation, activation and the handler. A job left queued by one
+/// phase would otherwise run with the privileges of the next, so it fails the run.
+fn run_phases(
+    runtime: &Runtime,
+    context: &Context,
     state: &Shared,
     source: String,
     command: Option<&str>,
 ) -> Result<(), FailureCode> {
+    // The runtime cannot be asked for pending jobs while a context is entered.
+    let drained = || {
+        if runtime.is_job_pending() {
+            Err(FailureCode::Exception)
+        } else {
+            Ok(())
+        }
+    };
+    let loaded = context.with(|ctx| load(&ctx, state, source))?;
+    drained()?;
+    context.with(|ctx| activate(&ctx, state, loaded))?;
+    drained()?;
+    if let Some(command) = command {
+        context.with(|ctx| handle(&ctx, state, command))?;
+        drained()?;
+    }
+    Ok(())
+}
+
+fn load(ctx: &Ctx<'_>, state: &Shared, source: String) -> Result<Loaded, FailureCode> {
     let failed = |fallback| move |error| classify(ctx, error, fallback);
     let globals = ctx.globals();
     for name in HOST_GLOBALS {
@@ -157,38 +191,41 @@ fn evaluate<'js>(
         .get("activate")
         .map_err(failed(FailureCode::InvalidModule))?;
     let activate = activate.as_function().ok_or(FailureCode::InvalidModule)?;
+    Ok(Loaded {
+        foil: Persistent::save(ctx, foil),
+        activate: Persistent::save(ctx, activate.clone()),
+    })
+}
 
+fn activate(ctx: &Ctx<'_>, state: &Shared, loaded: Loaded) -> Result<(), FailureCode> {
+    let failed = |error| classify(ctx, error, FailureCode::Exception);
+    let foil = loaded.foil.restore(ctx).map_err(failed)?;
+    let activate = loaded.activate.restore(ctx).map_err(failed)?;
     state.borrow_mut().phase = Phase::Activating;
-    activate
-        .call((foil,))
-        .and_then(settle)
-        .map_err(failed(FailureCode::Exception))?;
+    activate.call((foil,)).and_then(settle).map_err(failed)?;
 
-    let handler = {
-        let mut state = state.borrow_mut();
-        state.phase = Phase::Handling;
-        if state.handlers.len() != state.commands.len() {
-            return Err(FailureCode::Registration);
-        }
-        // A latched violation ends the run before the command starts.
-        if let Some(code) = state.failure {
-            return Err(code);
-        }
-        match command {
-            None => return Ok(()),
-            Some(command) => state
-                .handlers
-                .iter()
-                .find(|(id, _)| id == command)
-                .map(|(_, handler)| handler.clone())
-                .ok_or(FailureCode::Registration)?,
-        }
-    };
+    let mut state = state.borrow_mut();
+    state.phase = Phase::Handling;
+    if state.handlers.len() != state.commands.len() {
+        return Err(FailureCode::Registration);
+    }
+    // A latched violation ends the run before the command starts.
+    state.failure.map_or(Ok(()), Err)
+}
+
+fn handle(ctx: &Ctx<'_>, state: &Shared, command: &str) -> Result<(), FailureCode> {
+    let handler = state
+        .borrow()
+        .handlers
+        .iter()
+        .find(|(id, _)| id == command)
+        .map(|(_, handler)| handler.clone())
+        .ok_or(FailureCode::Registration)?;
     handler
         .restore(ctx)
         .and_then(|handler| handler.call::<_, Value>(()))
         .and_then(settle)
-        .map_err(failed(FailureCode::Exception))
+        .map_err(|error| classify(ctx, error, FailureCode::Exception))
 }
 
 /// Drives the job queue until a returned promise settles.

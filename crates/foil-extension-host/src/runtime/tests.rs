@@ -207,3 +207,86 @@ fn probe_checks_registration_without_project_access() {
         assert_eq!(run(&source, Mode::Probe, &[]), [expected], "{source}");
     }
 }
+
+#[test]
+fn proposal_reads_only_dense_own_data_without_running_getters() {
+    // A getter that ran would latch `Forbidden` through the second read.
+    let trap = "{ enumerable: true, get() { foil.selection.notes(); return 1; } }";
+    let operation = "{ kind: 'transpose', noteIds: ['2'], semitones: 1 }";
+    let trap_handler = "{ getOwnPropertyDescriptor() { foil.selection.notes(); }, \
+        ownKeys() { foil.selection.notes(); return []; } }";
+    let propose = "await foil.edits.propose({ baseRevision: revision, operations });";
+    for setup in [
+        // A hole balanced by an extra key, filled from the prototype.
+        "const noteIds = ['2']; noteIds.length = 2; noteIds.extra = 1; Array.prototype[1] = '9007199254740993'; \
+         const operations = [{ kind: 'transpose', noteIds, semitones: 1 }];".to_owned(),
+        format!(
+            "const operations = []; operations.length = 1; operations.extra = 1; Array.prototype[0] = {operation};"
+        ),
+        format!("const operations = []; Object.defineProperty(operations, 0, {trap});"),
+        format!(
+            "const operations = [{operation}]; Object.defineProperty(operations[0], 'semitones', {trap});"
+        ),
+        format!(
+            "const operations = [{operation}]; Object.defineProperty(operations[0], 'semitones', {{ get: () => 1 }}); \
+             Object.defineProperty(Object.prototype, 'value', {{ get() {{ return 1; }}, configurable: true }});"
+        ),
+        // Proxies are refused before any trap can answer a read.
+        format!("const operations = new Proxy([{operation}], {trap_handler});"),
+        format!("const operations = [new Proxy({operation}, {trap_handler})];"),
+        format!(
+            "const operations = [{operation}]; operations[0].noteIds = new Proxy(['2'], {trap_handler});"
+        ),
+        format!("const operations = [{operation}]; operations[Symbol()] = 1;"),
+    ] {
+        let body =
+            format!("const {{ revision }} = await foil.selection.notes(); {setup} {propose}");
+        assert_eq!(
+            invoke(&body),
+            [FromHost::ReadNotes {}, failed(FailureCode::InvalidProposal)],
+            "{setup}"
+        );
+    }
+}
+
+#[test]
+fn queued_jobs_never_cross_into_the_next_phase() {
+    let register = format!("foil.commands.register('up', async () => {{ {READ} {PROPOSE} }});");
+    let later = |job: &str| {
+        format!("Promise.resolve().then(() => {{}}).then(() => {{}}).then(() => {{ {job} }});")
+    };
+    let read = later("foil.selection.notes();");
+    for source in [
+        format!(
+            "{} export function activate(foil) {{ {register} }}",
+            later("")
+        ),
+        format!("export function activate(foil) {{ {register} {read} }}"),
+        format!("export async function activate(foil) {{ {register} {read} }}"),
+    ] {
+        assert_eq!(
+            run(&source, Mode::Invoke, &[]),
+            [failed(FailureCode::Exception)],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn settled_sync_and_async_phases_still_succeed() {
+    let selection = ToHost::Selection {
+        revision: 7,
+        note_ids: vec![BIG, 2],
+    };
+    let source = format!(
+        "await Promise.resolve(); export async function activate(foil) {{ \
+         await Promise.resolve().then(() => {{}}); \
+         foil.commands.register('up', async () => {{ {READ} {PROPOSE} }}); }}"
+    );
+    assert_eq!(
+        run(&source, Mode::Invoke, &[selection, ToHost::Accepted {}]),
+        [FromHost::ReadNotes {}, proposal(), FromHost::Done {}]
+    );
+    let sync = "export function activate(foil) { foil.commands.register('up', () => {}); }";
+    assert_eq!(run(sync, Mode::Invoke, &[]), [FromHost::Done {}]);
+}

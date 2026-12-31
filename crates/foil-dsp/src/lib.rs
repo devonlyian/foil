@@ -11,6 +11,7 @@ pub mod loudness;
 pub mod masking;
 pub mod peaks;
 pub mod piano;
+pub mod pitch;
 pub mod resample;
 pub mod spatial;
 pub mod spectrum;

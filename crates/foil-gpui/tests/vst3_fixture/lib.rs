@@ -117,8 +117,11 @@ enum Mode {
     CrashOnLoud,
     /// Hangs on such a block.
     HangOnLoud,
+    /// Adds a tenth of full scale before its gain, so that the order of inserts shows in the
+    /// output.
+    Bias,
 }
-const MODES: i32 = Mode::HangOnLoud as i32;
+const MODES: i32 = Mode::Bias as i32;
 
 struct Control {
     name: &'static str,
@@ -629,7 +632,8 @@ impl Gain {
             peak = peak.max(in_left[frame].abs());
             delay.push_back([in_left[frame], in_right[frame]]);
             let [a, b] = delay.pop_front().unwrap_or_default();
-            [left[frame], right[frame]] = [a * gain, b * gain];
+            let bias = if self.values.is(Mode::Bias) { 0.1 } else { 0. };
+            [left[frame], right[frame]] = [(a + bias) * gain, (b + bias) * gain];
         }
         let loud = peak > 0.5;
         if self.values.is(Mode::Crash) || loud && self.values.is(Mode::CrashOnLoud) {

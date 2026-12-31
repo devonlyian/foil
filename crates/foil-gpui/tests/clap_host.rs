@@ -1869,6 +1869,29 @@ fn live_external_inserts_run_in_series_and_talk_bypasses_them() {
     assert!((bypassed - talk * 0.5).abs() < 1e-3, "{bypassed} / {talk}");
 }
 
+/// What the soundcheck calls the voice is what leaves the rack, not what enters the microphone.
+#[test]
+fn live_voice_peak_is_silent_behind_a_muting_insert() {
+    setup();
+    let muting = PluginState::new(key(GAIN, "1.2.3"), "Gain", gain_state(0., 0.));
+    let song = live_rig::song(vec![muting]);
+    let mut rig = live_rig::Rig::new(&song);
+    rig.level(live_rig::SECOND);
+    rig.assert_holds(live_rig::SECOND, 0.);
+    rig.assert_healthy(&song);
+    let status = rig.status();
+    assert!(status.mic_peak > 0., "{}", status.mic_peak);
+    assert_eq!(status.voice_peak, 0.);
+
+    let preset = song.preset();
+    let scene = preset.scene(preset.initial_scene()).unwrap();
+    let mut mix = LiveMix::scene(1, preset, scene);
+    mix.bypass = 1;
+    rig.submit(LiveCommand::Mix(mix));
+    rig.level(live_rig::SECOND);
+    assert!(rig.status().voice_peak > 0.);
+}
+
 #[test]
 fn live_results_for_an_earlier_cue_are_dropped() {
     setup();
@@ -1939,7 +1962,7 @@ fn live_five_clap_inserts_play_in_series_within_the_budget() {
         let state = gain_state(gain.into(), 0.);
         PluginState::new(key(GAIN, "1.2.3"), "Gain", state)
     });
-    live_rig::check_series(inserts.into(), gains);
+    live_rig::check_series(inserts.into(), gains.map(|gain| (gain, 0.)));
 }
 
 /// Five hosts take 1,280 frames in blocks of 128 and the limiter 107, which leaves 53 of the

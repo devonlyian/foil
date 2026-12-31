@@ -332,10 +332,10 @@ pub(super) struct LiveControl {
     mix: Option<LiveMix>,
     mix_seen: u64,
     mics: u64,
-    mic: bool,
+    mic: Option<InputRoute>,
+    warn_until_frame: u64,
     closed: bool,
     origin: Instant,
-    catalog: Arc<DeviceCatalog>,
     capture: Option<Arc<CaptureSignals>>,
     discarded: u64,
     input_xruns_at_entry: u64,
@@ -347,9 +347,11 @@ impl LiveControl {
     /// The latest callback state with what only the control thread knows.
     fn status(&mut self) -> LiveStatus {
         let mut status = self.link.poll();
-        status.mic_on = self.mic;
-        if !self.mic {
+        status.input_route = self.mic;
+        status.mic_on = self.mic.is_some();
+        if self.mic.is_none() {
             status.measured_latency = None;
+            status.max_measured_latency = None;
         }
         status
     }
@@ -396,7 +398,9 @@ impl LiveControl {
         if let Some(capture) = self.capture.take() {
             self.discarded += capture.monitor_dropped_frames();
         }
-        if std::mem::take(&mut self.mic) {
+        if self.mic.take().is_some() {
+            // A close/reopen (including changing channels) can finish within one poll.
+            self.port.setup_revision.fetch_add(1, Release);
             self.outbox
                 .retain(|command| !matches!(command, RenderCommand::Mic(_)));
             self.outbox.push_back(RenderCommand::Mic(None));
@@ -588,10 +592,10 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             mix: None,
             mix_seen: 0,
             mics: 0,
-            mic: false,
+            mic: None,
+            warn_until_frame: 0,
             closed: false,
             origin: self.backend.now(),
-            catalog: Arc::clone(&self.status.catalog),
             capture: None,
             discarded: 0,
             input_xruns_at_entry: self.input_xruns_closed,
@@ -622,7 +626,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         self.close_input();
         self.close_stream();
         live.render = None;
-        live.mic = false;
+        live.mic = None;
         live.outbox.clear();
         while live.port.take().is_some() {}
         let mut status = live.status();
@@ -812,7 +816,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         })();
         match opened {
             Ok(monitor) => {
-                live.mic = true;
+                live.mic = Some(route);
                 live.port.mask.set([1, 0]);
                 // Mic off may have arrived while the device was opening.
                 if live.port.mics.load(SeqCst) != mics {
@@ -837,7 +841,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         }
         if !live.closed {
             self.observe_input();
-            if live.mic && self.active_input.is_none() {
+            if live.mic.is_some() && self.active_input.is_none() {
                 // The input was lost. It reconnects only when the user turns it on again.
                 live.drop_mic();
             }
@@ -847,19 +851,11 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     && active
                         .heartbeat
                         .timed_out(self.backend.now(), telemetry, true);
-                let missing = if !Arc::ptr_eq(&live.catalog, &self.status.catalog) {
-                    live.catalog = Arc::clone(&self.status.catalog);
-                    resolve_output(&live.catalog, &active.config.choice).is_err()
-                } else {
-                    false
-                };
-                let fault = telemetry
-                    .fault()
-                    .or(timeout.then_some(
-                        "The audio output stopped responding. Retry or select another output.",
-                    ))
-                    .or(missing
-                        .then_some("The audio output is no longer available. Select an output."));
+                // Only the running stream can report its device gone. A device list may fail,
+                // come up short or omit a device that is still playing.
+                let fault = telemetry.fault().or(timeout.then_some(
+                    "The audio output stopped responding. Retry or select another output.",
+                ));
                 if let Some(fault) = fault {
                     self.close_live(&mut live, Some(fault.into()));
                 }
@@ -901,6 +897,9 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     .as_ref()
                     .map_or(0, |c| c.monitor_dropped_frames());
             status.health = live.health;
+            if let Some(previous) = &self.status.live {
+                status.note_interruptions(previous, &mut live.warn_until_frame);
+            }
             status.health.check = live
                 .check
                 .as_mut()

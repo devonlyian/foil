@@ -41,7 +41,9 @@ pub enum VocalError {
         reason: String,
     },
     /// The loaded inserts and the limiter delay the voice by more than `limit` frames.
-    #[error("The vocal rack delays the voice by {frames} frames; the limit is {limit}.")]
+    #[error(
+        "The vocal rack delays the voice by {frames} frames; the 30 ms limit is {limit}. Choose a smaller buffer or fewer effects."
+    )]
     Budget {
         frames: usize,
         limit: usize,

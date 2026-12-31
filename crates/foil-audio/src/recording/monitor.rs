@@ -62,7 +62,8 @@ impl DenseRoute {
 
 pub(crate) struct MonitorBlock<'a> {
     /// When the input heard in the block's first frame was captured, on the stream origin's
-    /// clock. None unless the device timed it and the block is whole.
+    /// clock. None unless the device timed it, the block is whole and the capture timestamps
+    /// did not jump.
     pub(crate) captured_ns: Option<i64>,
     samples: &'a [f32],
     routes: &'a [Option<DenseRoute>; MAX_TRACKS],
@@ -106,6 +107,10 @@ impl LiveTrack<'_> {
     }
 }
 
+/// Callback timestamps come from the host clock and carry scheduling jitter. A gap this long, or
+/// half a callback if that is longer, is a discontinuity.
+const TIMESTAMP_JITTER_NS: u64 = 2_000_000;
+
 /// The input and output callbacks are independent; interpolate one common phase for all
 /// dense channels. Do not catch up by jumping through the middle of a discontinuity.
 pub(crate) struct Monitor {
@@ -124,6 +129,10 @@ pub(crate) struct Monitor {
     end: usize,
     /// Capture time of `block`'s first frame; None if the device did not report it.
     block_ns: Option<i64>,
+    /// When the next block was captured if the input has no gap.
+    next_block_ns: Option<i64>,
+    /// The capture timestamps jumped since the last rendered block.
+    broken: bool,
     /// The `block_ns` and sample offset of `past` and `next`.
     past_at: (Option<i64>, usize),
     next_at: (Option<i64>, usize),
@@ -157,6 +166,8 @@ impl Monitor {
             at: 0,
             end: 0,
             block_ns: None,
+            next_block_ns: None,
+            broken: false,
             past_at: (None, 0),
             next_at: (None, 0),
             expected: None,
@@ -170,8 +181,21 @@ impl Monitor {
         self.at = 0;
         self.end = 0;
         self.expected = None;
+        self.next_block_ns = None;
+        self.broken = false;
         self.phase = 0.;
         self.primed = false;
+    }
+
+    /// Whether a callback stamped `actual_ns` follows on from one expected at `expected_ns`.
+    pub(crate) fn continues(
+        expected_ns: i64,
+        actual_ns: i64,
+        callback_frames: usize,
+        rate_hz: u32,
+    ) -> bool {
+        let half = audio_offset_ns(callback_frames as u64 / 2, rate_hz) as u64;
+        actual_ns.abs_diff(expected_ns) <= half.max(TIMESTAMP_JITTER_NS)
     }
 
     fn next_block(&mut self) -> bool {
@@ -186,6 +210,19 @@ impl Monitor {
         }
         self.expected = Some(block.first_frame + block.frames as u64);
         self.block_ns = (!block.estimated).then_some(block.capture_ns);
+        let period = self
+            .telemetry
+            .frames()
+            .map_or(block.frames, |frames| frames as usize);
+        self.broken |= self
+            .next_block_ns
+            .zip(self.block_ns)
+            .is_some_and(|(expected, actual)| {
+                !Self::continues(expected, actual, period, self.rate_hz)
+            });
+        self.next_block_ns = self
+            .block_ns
+            .map(|ns| ns.saturating_add(audio_offset_ns(block.frames as u64, self.rate_hz)));
         self.at = 0;
         self.end = block.frames * self.channels;
         true
@@ -289,6 +326,9 @@ impl Monitor {
         if self.consumer.reprime() {
             self.pause();
             return None;
+        }
+        if std::mem::take(&mut self.broken) {
+            captured_ns = None;
         }
         if done < frames {
             captured_ns = None;

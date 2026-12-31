@@ -52,7 +52,8 @@ fn song(rate: u32, block: usize) -> Box<PreparedSong> {
 }
 
 /// Plays a quarter second and compares every reading with the age of the input sample that the
-/// PCM shows was played. Input blocks arrive only once complete, as from a converter.
+/// PCM shows was played. Input blocks arrive only once complete, as from a converter, and the
+/// output timestamps jitter, so only the block that played a sample can time it.
 fn readings_match_the_pcm(rate: u32, input: usize, output: usize, sung: bool) {
     let (mut engine, mut device) = AudioEngine::with_manual_output(rate).unwrap();
     let status = engine.poll();
@@ -90,26 +91,24 @@ fn readings_match_the_pcm(rate: u32, input: usize, output: usize, sung: bool) {
             device.capture_at(&samples, 1, ns(captured, rate));
             captured += input as u64;
         }
-        device.render_at(&mut out, 2, ns(start, rate) + OUTPUT_DELAY_NS);
+        let jitter = start / output as u64 % 3 * 400_000;
+        device.render_at(&mut out, 2, ns(start, rate) + OUTPUT_DELAY_NS + jitter);
         device.pump();
         played.extend(out.iter().step_by(2).copied());
         let status = engine.poll().live.expect("Live owns the output");
         if let Some(measured) = status.measured_latency {
-            readings.push((start, status.latency_frames as u64, measured));
+            readings.push((start, status.latency_frames as u64, jitter, measured));
         }
     }
 
-    // The microphone gate ramps open over the first readings, which scales the signal.
-    let settled = readings.first().expect("measured").0 + u64::from(rate / 50);
     let mut checked = 0;
-    for &(start, delay, measured) in readings.iter().filter(|reading| reading.0 >= settled) {
-        // The rack and limiter delay the block's first input sample by `delay` frames.
-        let at = start + delay;
-        let Some(&sample) = played.get(at as usize) else {
-            break;
-        };
+    for &(start, delay, jitter, measured) in &readings {
+        // The rack and limiter delay the first input sample of each block by `delay` frames,
+        // so this block plays that of the block `delay / output` earlier.
+        let at = start + delay % output as u64;
+        let sample = played[at as usize];
         let captured_ns = f64::from(sample) / f64::from(STEP) * 1e9 / f64::from(rate);
-        let expected = (ns(at, rate) + OUTPUT_DELAY_NS) as f64 - captured_ns;
+        let expected = (ns(at, rate) + OUTPUT_DELAY_NS + jitter) as f64 - captured_ns;
         assert!(
             (measured.as_nanos() as f64 - expected).abs() < 500.0,
             "{rate} Hz, {input}/{output}, sung {sung}, frame {start}: {measured:?} != {expected} ns",
@@ -143,6 +142,11 @@ struct Callback {
     mask: Arc<MonitorMask>,
     origin: Instant,
     at: u64,
+    /// Frames each callback carries.
+    frames: usize,
+    /// How far each device's timestamps have jumped ahead of the frame count.
+    input_slip_ns: u64,
+    output_slip_ns: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -197,18 +201,24 @@ impl Callback {
             mask,
             origin,
             at: 0,
+            frames: BLOCK,
+            input_slip_ns: 0,
+            output_slip_ns: 0,
         }
     }
 
     fn playback_ns(&self) -> i64 {
-        (ns(self.at, RATE) + OUTPUT_DELAY_NS) as i64
+        (ns(self.at, RATE) + OUTPUT_DELAY_NS + self.output_slip_ns) as i64
     }
 
     /// One input callback of the given kind, then one output callback.
     fn step(&mut self, input: Input, timestamp: Option<(i64, bool)>) -> LiveStatus {
-        let samples = [0.1_f32; BLOCK];
+        let samples = vec![0.1_f32; self.frames];
         match input {
-            Input::Timed => self.capture.capture_manual(&samples, 1, ns(self.at, RATE)),
+            Input::Timed => {
+                let captured = ns(self.at, RATE) + self.input_slip_ns;
+                self.capture.capture_manual(&samples, 1, captured);
+            }
             Input::Estimated => self.capture.capture_device(
                 &samples,
                 InputStreamTimestamp {
@@ -219,28 +229,82 @@ impl Callback {
             ),
             Input::Missing => {}
         }
-        let mut out = [0.0_f32; BLOCK * 2];
+        let mut out = vec![0.0_f32; self.frames * 2];
         self.render
             .render_into(&mut out, 2, |sample| sample, &|| false, timestamp);
-        self.at += BLOCK as u64;
+        self.at += self.frames as u64;
         self.port.poll()
     }
 
     /// Long enough for the monitor to drain or refill and for every ramp to end.
     fn run(&mut self, input: Input) -> LiveStatus {
         for _ in 0..15 {
-            self.step(input, Some((self.playback_ns(), false)));
+            self.timed(input);
         }
+        self.timed(input)
+    }
+
+    /// One pair of callbacks with both timestamps reported.
+    fn timed(&mut self, input: Input) -> LiveStatus {
         self.step(input, Some((self.playback_ns(), false)))
     }
 
     #[track_caller]
-    fn expect_measured(&mut self) {
+    fn expect_measured(&mut self) -> Duration {
         let measured = self.run(Input::Timed).measured_latency;
-        assert!(
-            measured.is_some_and(|latency| latency > Duration::from_nanos(OUTPUT_DELAY_NS)),
-            "{measured:?}",
-        );
+        match measured {
+            Some(latency) if latency > Duration::from_nanos(OUTPUT_DELAY_NS) => latency,
+            _ => panic!("{measured:?}"),
+        }
+    }
+}
+
+/// The monitor trims its resampling ratio by parts in a hundred thousand.
+#[track_caller]
+fn assert_latency(measured: Duration, expected: Duration) {
+    assert!(
+        measured.abs_diff(expected) < Duration::from_micros(50),
+        "{measured:?} != {expected:?}",
+    );
+}
+
+#[test]
+fn live_measured_latency_starts_over_after_a_gap_in_the_output_timestamps() {
+    const GAP: Duration = Duration::from_millis(10);
+    let mut callback = Callback::new();
+    let before = callback.expect_measured();
+    callback.output_slip_ns += GAP.as_nanos() as u64;
+    assert_eq!(callback.timed(Input::Timed).measured_latency, None);
+    assert_latency(callback.expect_measured(), before + GAP);
+    // Timestamps running backwards are a gap as well.
+    callback.output_slip_ns -= GAP.as_nanos() as u64;
+    assert_eq!(callback.timed(Input::Timed).measured_latency, None);
+    assert_latency(callback.expect_measured(), before);
+}
+
+#[test]
+fn live_measured_latency_starts_over_after_a_gap_in_the_capture_timestamps() {
+    const GAP: Duration = Duration::from_millis(6);
+    let mut callback = Callback::new();
+    callback.output_slip_ns = GAP.as_nanos() as u64;
+    let before = callback.expect_measured();
+    callback.input_slip_ns = GAP.as_nanos() as u64;
+    // The jump reaches the output once the monitor has queued its way to it.
+    let discarded = (0..8)
+        .filter(|_| callback.timed(Input::Timed).measured_latency.is_none())
+        .count();
+    assert!(discarded > 0, "the jump was measured across");
+    assert_latency(callback.expect_measured(), before - GAP);
+}
+
+#[test]
+fn live_measured_latency_is_held_over_blocks_that_play_no_timed_frame() {
+    let mut callback = Callback::new();
+    // A callback this long renders as a whole block and a short one, shorter than the delay.
+    callback.frames = 300;
+    callback.expect_measured();
+    for _ in 0..8 {
+        assert!(callback.timed(Input::Timed).measured_latency.is_some());
     }
 }
 

@@ -65,8 +65,8 @@ pub use recording::{
 pub use reference::{ReferenceAudio, ReferenceAudioError};
 pub use render::{MeterBallistics, MeterFrame, MeterReading, MeterSide, peak_db};
 pub use routing::{
-    ChainStatus, EffectFailureKind, EffectSlotState, EffectSlotStatus, ParameterList,
-    PluginEditorState,
+    ChainStatus, EffectFailureKind, EffectSlotState, EffectSlotStatus, HostTurnaround,
+    ParameterList, PluginEditorState,
 };
 pub use tempo::{TempoError, TempoJob, TempoOperation};
 

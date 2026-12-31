@@ -26,6 +26,11 @@ struct ManualBackend {
     output_unplugged: bool,
     /// Every input is gone from the system.
     inputs_unplugged: bool,
+    /// Listed instead of the devices that are there.
+    output_listing: Option<DeviceCatalog>,
+    input_listing: Option<DeviceCatalog>,
+    /// Stream heartbeats are watched once set, on a clock this far ahead.
+    heartbeat_clock: Option<Duration>,
 }
 
 pub(super) fn catalog(rate_hz: u32) -> DeviceCatalog {
@@ -82,6 +87,9 @@ impl InputBackend for ManualBackend {
     type InputStream = Capture;
 
     fn input_catalog(&mut self) -> DeviceCatalog {
+        if let Some(listing) = &self.input_listing {
+            return listing.clone();
+        }
         if self.inputs_unplugged {
             return DeviceCatalog::default();
         }
@@ -114,6 +122,9 @@ impl OutputBackend for ManualBackend {
     type Stream = Renderer;
 
     fn catalog(&mut self) -> DeviceCatalog {
+        if let Some(listing) = &self.output_listing {
+            return listing.clone();
+        }
         let mut catalog = self.catalog.clone();
         if self.output_unplugged {
             catalog.devices.remove(0);
@@ -123,7 +134,11 @@ impl OutputBackend for ManualBackend {
     }
 
     fn watches_heartbeat(&self) -> bool {
-        false
+        self.heartbeat_clock.is_some()
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now() + self.heartbeat_clock.unwrap_or_default()
     }
 
     fn manual_recording(&self) -> bool {
@@ -191,6 +206,9 @@ impl AudioEngine {
                 input_open_fails: false,
                 output_unplugged: false,
                 inputs_unplugged: false,
+                output_listing: None,
+                input_listing: None,
+                heartbeat_clock: None,
             },
             Arc::clone(&client.signals),
             Arc::clone(&client.latest),
@@ -339,6 +357,32 @@ impl ManualOutput {
             .unwrap_or_else(|error| error.into_inner())
             .backend
             .inputs_unplugged = !plugged;
+    }
+
+    /// Replaces what later output refreshes list, without touching a device or stream: a
+    /// failed, partial or empty enumeration, or other configurations. `None` lists the devices.
+    pub fn set_output_listing(&mut self, listing: Option<DeviceCatalog>) {
+        self.control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .backend
+            .output_listing = listing;
+    }
+
+    /// The input side of [`Self::set_output_listing`].
+    pub fn set_input_listing(&mut self, listing: Option<DeviceCatalog>) {
+        self.control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .backend
+            .input_listing = listing;
+    }
+
+    /// Watches stream heartbeats from now on, moving their clock `by` further ahead. A stream
+    /// that had no callback since the last pump times out once enough time has passed.
+    pub fn advance_heartbeat_clock(&mut self, by: Duration) {
+        let mut control = self.control.lock().unwrap_or_else(|err| err.into_inner());
+        *control.backend.heartbeat_clock.get_or_insert_default() += by;
     }
 
     /// Number of synthetic input streams started over this engine's lifetime.

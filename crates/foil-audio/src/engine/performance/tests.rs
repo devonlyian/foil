@@ -303,6 +303,9 @@ fn live_soundcheck_observes_ten_seconds_without_starting_or_changing_transport()
     assert!(!report.missing_timing);
     assert!((report.mic_peak - MIC).abs() < 0.001);
     assert!(report.backing_peak > 0.39 && report.output_peak > 0.49);
+    assert!((report.voice_peak - VOICE_A).abs() < 0.001);
+    assert_eq!(report.voice_quiet, Duration::ZERO);
+    assert!(report.backing_quiet < Duration::from_millis(50));
     assert_eq!(report.interruptions.monitor, 0);
     assert_eq!(report.interruptions.discarded_frames, 0);
     assert!(status.health.load_percent.is_some());
@@ -331,10 +334,12 @@ fn live_check_counts_new_monitor_gaps_and_never_approves_a_changed_chain() {
     let stalled = rig.status();
     let report = stalled.health.check.unwrap();
     assert!(report.missing_timing && report.running());
+    assert!(stalled.health.recent_interruption);
     assert_eq!(report.interruptions.monitor, 1);
     assert_eq!(report.length.seconds(), 600);
     rig.mic = Some(MIC);
     rig.run(SETTLE);
+    assert_eq!(rig.status().interruptions().monitor, 1);
     rig.submit(LiveCommand::Soundcheck(Some(CheckLength::Quick)));
     rig.run(SETTLE);
     assert_eq!(rig.status().health.check.unwrap().interruptions.monitor, 0);
@@ -349,6 +354,127 @@ fn live_check_counts_new_monitor_gaps_and_never_approves_a_changed_chain() {
     assert!(rig.status().health.check.unwrap().interrupted);
     rig.submit(LiveCommand::SetMic(None));
     assert_eq!(rig.status().measured_latency, None);
+}
+
+#[test]
+fn live_device_gaps_invalidate_timing_and_only_warn_for_three_seconds_of_audio() {
+    let mut before = LiveStatus {
+        rate_hz: RATE,
+        ..LiveStatus::default()
+    };
+    let mut until = 0;
+    for input in [true, false] {
+        let mut status = before.clone();
+        status.measured_latency = Some(Duration::from_millis(24));
+        if input {
+            status.input_xruns += 1;
+        } else {
+            status.xruns += 1;
+        }
+        status.note_interruptions(&before, &mut until);
+        assert!(status.measured_latency.is_none() && status.missing_timing);
+        assert!(status.health.recent_interruption);
+        before = status.clone();
+        status.health.rendered_frames += 3 * u64::from(RATE) - 1;
+        status.note_interruptions(&before, &mut until);
+        assert!(status.health.recent_interruption);
+        status.health.rendered_frames += 1;
+        status.note_interruptions(&before, &mut until);
+        assert!(!status.health.recent_interruption);
+        assert_eq!(status.interruptions(), before.interruptions());
+        before = status;
+    }
+}
+
+#[test]
+fn live_check_remembers_a_missing_timestamp_between_two_control_polls() {
+    let mut rig = Rig::new();
+    rig.cue(false, 1);
+    rig.mic_on();
+    rig.run(SETTLE);
+    rig.submit(LiveCommand::Soundcheck(Some(CheckLength::Quick)));
+    let mut out = [0.; BLOCK * 2];
+    for block in 0..SETTLE {
+        rig.capture(rig.at);
+        if block == 1 {
+            rig.device.render(&mut out, 2);
+        } else {
+            rig.device.render_at(&mut out, 2, ns(rig.at));
+        }
+        rig.at += BLOCK as u64;
+    }
+    rig.device.pump();
+    let recovered = rig.status();
+    assert!(recovered.measured_latency.is_some());
+    assert!(recovered.health.check.unwrap().missing_timing);
+}
+
+#[test]
+fn live_check_detects_an_intermittent_vocal_even_if_it_returns_before_the_end() {
+    let mut rig = Rig::new();
+    rig.cue(false, 1);
+    rig.mic_on();
+    rig.submit(LiveCommand::Loop(Some(time(0)..time(SONG_FRAMES))));
+    rig.submit(LiveCommand::Play);
+    rig.run(SETTLE);
+    rig.submit(LiveCommand::Soundcheck(Some(CheckLength::Quick)));
+    let second = RATE as usize / BLOCK;
+    rig.run(second);
+    rig.mic = Some(0.);
+    rig.run(4 * second);
+    rig.mic = Some(MIC);
+    rig.run(5 * second);
+    let report = rig.status().health.check.unwrap();
+    assert!(report.complete() && !report.interrupted);
+    assert!(report.voice_peak > 0.09);
+    assert!(report.voice_quiet.abs_diff(Duration::from_secs(4)) < Duration::from_millis(20));
+    assert_eq!(report.output_quiet, Duration::ZERO);
+    assert_eq!(report.backing_quiet, Duration::ZERO);
+}
+
+#[test]
+fn live_check_never_survives_reopening_or_rerouting_a_mic_between_polls() {
+    let mut rig = Rig::new();
+    rig.cue(false, 1);
+    rig.mic_on();
+    rig.run(SETTLE);
+    let device = rig.engine.poll().input_catalog.devices[1].id.clone();
+    for (channel, frames) in [(0, 128), (1, 128), (1, 256)] {
+        rig.submit(LiveCommand::Soundcheck(Some(CheckLength::Quick)));
+        assert!(rig.status().health.check.unwrap().running());
+        let choice = InputChoice::new(device.clone(), 3, BufferChoice::Fixed(frames));
+        rig.handle.submit(LiveCommand::SetMic(None)).unwrap();
+        rig.submit(LiveCommand::SetMic(Some((
+            choice.clone(),
+            InputRoute::Mono(channel),
+        ))));
+        let status = rig.status();
+        assert_eq!(status.input.unwrap().choice(), &choice);
+        assert_eq!(status.input_route, Some(InputRoute::Mono(channel)));
+        assert!(status.health.check.unwrap().interrupted);
+    }
+}
+
+#[test]
+fn live_endurance_keeps_the_original_measurements_after_a_late_change() {
+    let mut rig = Rig::new();
+    rig.cue(false, 1);
+    rig.mic_on();
+    rig.run(SETTLE);
+    let mut status = rig.status();
+    let expected = status.processing_latency();
+    let mut check = Observation::start(CheckLength::Endurance, &status, 7);
+    let second = u64::from(RATE);
+    status.health.rendered_frames += 599 * second;
+    assert!(check.observe(&status, 40., 7).running());
+    status.health.rendered_frames += second;
+    let done = check.observe(&status, 50., 7);
+    assert!(done.complete() && !done.interrupted);
+    status.latency_frames += BLOCK;
+    let stale = check.observe(&status, 80., 7);
+    assert!(stale.interrupted);
+    assert_eq!(stale.processing_latency, expected);
+    assert_eq!(stale.peak_percent, 50.);
 }
 
 #[test]

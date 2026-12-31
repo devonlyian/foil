@@ -7,6 +7,7 @@
 
 use std::{
     any::Any,
+    collections::VecDeque,
     ops::Range,
     sync::{
         Arc, LazyLock,
@@ -38,7 +39,7 @@ use super::{
     grid::LiveGrid,
 };
 use crate::{
-    EffectSlotStatus, InputConfig, OutputConfig,
+    EffectSlotStatus, InputConfig, InputRoute, OutputConfig,
     plugin::Cancellation,
     recording::{BeatGrid, Monitor, audio_offset_ns},
     render::BLOCK_FRAMES,
@@ -63,6 +64,9 @@ const RELEASE_MS: f32 = 100.0;
 const MIC_GAIN_DB: Range<f32> = -24.0..12.0;
 /// A longer time from capture to playback means the two clocks do not belong together.
 const MAX_MIC_PATH_NS: i64 = 2_000_000_000;
+/// Input frames that can be inside the racks and limiter and still be timed: one per block, so
+/// enough for the whole latency budget in 8-frame blocks. Further blocks go untimed.
+const TIMED: usize = 256;
 
 type Frames = [[f32; 2]; BLOCK_FRAMES];
 
@@ -494,16 +498,22 @@ pub struct LiveStatus {
     pub vocal_failed: bool,
     /// Linear sample peaks since the previous status.
     pub mic_peak: f32,
+    /// The song vocal after inserts and the return fader, before adding the backing.
+    pub voice_peak: f32,
     pub backing_peak: f32,
     pub out_peak: f32,
     pub limiter_reduction_db: f32,
     /// Voice delay through the rack and limiter, without device latency.
     pub latency_frames: usize,
-    /// Time from the microphone converter to the output converter for the input the latest
-    /// block consumed, including the monitor queue and the delay of the rack now heard (talk
-    /// or song) and the limiter. None while the microphone is off or not steadily heard, or
-    /// unless both devices timed their callbacks.
+    /// Time from the microphone converter to the output converter of the newest input frame
+    /// that has left the rack now heard (talk or song) and the limiter, by the timestamps of
+    /// its capture and of the output block that played it. None until such a frame has played
+    /// while the microphone stays steadily heard and both devices time their callbacks without
+    /// a gap.
     pub measured_latency: Option<Duration>,
+    /// A later valid timestamp must not hide a spike or a gap between control polls.
+    pub max_measured_latency: Option<Duration>,
+    pub missing_timing: bool,
     /// The bypassed inserts of the song in use; bit `i` is insert `i`.
     pub bypass: u8,
     pub underruns: u64,
@@ -515,6 +525,7 @@ pub struct LiveStatus {
     pub mic_on: bool,
     pub output: Option<OutputConfig>,
     pub input: Option<InputConfig>,
+    pub input_route: Option<InputRoute>,
     pub output_block_frames: Option<u32>,
     pub input_block_frames: Option<u32>,
     pub output_latency: Option<Duration>,
@@ -529,6 +540,9 @@ pub struct LiveStatus {
 #[derive(Clone, Copy, Default)]
 struct Peaks {
     mic: f32,
+    voice: f32,
+    latency: Option<Duration>,
+    missing_timing: bool,
     backing: f32,
     out: f32,
     reduction_db: f32,
@@ -658,6 +672,14 @@ pub(crate) struct LiveRender {
     limiter: Limiter,
     buffers: Box<Buffers>,
     sample: u64,
+    /// Input frames on their way through the racks and limiter: the output sample each plays
+    /// at and when it was captured. Never grows past `TIMED`.
+    timed: VecDeque<(u64, i64)>,
+    /// What `heard_path` gave for the last block.
+    heard: Option<(bool, usize)>,
+    /// When the next block plays if the output has no gap.
+    next_playback_ns: Option<i64>,
+    measured: Option<Duration>,
     peaks: Peaks,
     underruns: u64,
     non_finite: u64,
@@ -725,6 +747,10 @@ impl LiveRender {
                 talk: [[0.0; 2]; BLOCK_FRAMES],
             }),
             sample: 0,
+            timed: VecDeque::with_capacity(TIMED),
+            heard: None,
+            next_playback_ns: None,
+            measured: None,
             peaks: Peaks::default(),
             underruns: 0,
             non_finite: 0,
@@ -859,6 +885,9 @@ impl RenderPort {
         };
         while let Ok(mut next) = self.published.pop() {
             next.peaks.mic = next.peaks.mic.max(latest.peaks.mic);
+            next.peaks.voice = next.peaks.voice.max(latest.peaks.voice);
+            next.peaks.latency = next.peaks.latency.max(latest.peaks.latency);
+            next.peaks.missing_timing |= latest.peaks.missing_timing;
             next.peaks.backing = next.peaks.backing.max(latest.peaks.backing);
             next.peaks.out = next.peaks.out.max(latest.peaks.out);
             next.peaks.reduction_db = next.peaks.reduction_db.max(latest.peaks.reduction_db);
@@ -893,6 +922,9 @@ impl RenderPort {
             mic_muted: latest.mic_muted,
             vocal_failed: latest.vocal_failed,
             mic_peak: latest.peaks.mic,
+            voice_peak: latest.peaks.voice,
+            max_measured_latency: latest.peaks.latency,
+            missing_timing: latest.peaks.missing_timing,
             backing_peak: latest.peaks.backing,
             out_peak: latest.peaks.out,
             limiter_reduction_db: latest.peaks.reduction_db,
@@ -1017,33 +1049,88 @@ impl LiveRender {
             .peaks
             .reduction_db
             .max(self.limiter.take_reduction_db());
+        let measured = self.measure(frames, callback_frames, captured_ns, playback_ns);
         self.sample += frames as u64;
-        let measured = self.measure(captured_ns, playback_ns);
         self.publish(self.talking, self.talk_held, measured);
     }
 
-    /// Microphone to output time of a block's first input frame, only while one rack has
-    /// steadily played the voice through it.
-    fn measure(&self, captured_ns: Option<i64>, playback_ns: Option<i64>) -> Option<Duration> {
-        let path = playback_ns?.checked_sub(captured_ns?)?;
-        if !(1..=MAX_MIC_PATH_NS).contains(&path) {
+    /// Times the block's first input frame until the output block that plays it, so the racks
+    /// and limiter delay it by real output time. A block with unknown or broken timing, or a
+    /// change in what is heard, discards every frame still on its way and the last reading.
+    fn measure(
+        &mut self,
+        frames: usize,
+        callback_frames: usize,
+        captured_ns: Option<i64>,
+        playback_ns: Option<i64>,
+    ) -> Option<Duration> {
+        let continues = self
+            .next_playback_ns
+            .zip(playback_ns)
+            .is_some_and(|(expected, actual)| {
+                Monitor::continues(expected, actual, callback_frames, self.rate_hz)
+            });
+        self.next_playback_ns =
+            playback_ns.map(|ns| ns.saturating_add(audio_offset_ns(frames as u64, self.rate_hz)));
+        let heard = self.heard_path();
+        let steady = std::mem::replace(&mut self.heard, heard) == heard;
+        let (Some(captured), Some(playback), Some((_, delay))) = (captured_ns, playback_ns, heard)
+        else {
+            return self.discard_timing();
+        };
+        if !continues || !steady {
+            return self.discard_timing();
+        }
+
+        if self.timed.len() < TIMED {
+            self.timed.push_back((self.sample + delay as u64, captured));
+        }
+        let mut newest = None;
+        while let Some(&(due, captured)) = self.timed.front() {
+            let offset = due - self.sample;
+            if offset >= frames as u64 {
+                break;
+            }
+            self.timed.pop_front();
+            let path = playback
+                .saturating_add(audio_offset_ns(offset, self.rate_hz))
+                .saturating_sub(captured);
+            if !(1..=MAX_MIC_PATH_NS).contains(&path) {
+                return self.discard_timing();
+            }
+            newest = newest.max(Some(Duration::from_nanos(path as u64)));
+        }
+        self.measured = newest.or(self.measured);
+        self.measured
+    }
+
+    fn discard_timing(&mut self) -> Option<Duration> {
+        self.timed.clear();
+        self.measured = None;
+        None
+    }
+
+    /// Whether Talk is heard and the frames its rack and the limiter delay the voice by, only
+    /// while that one rack steadily plays the microphone.
+    fn heard_path(&self) -> Option<(bool, usize)> {
+        let full = |ramp: &Ramp| ramp.value == 1.0 && ramp.left == 0;
+        if !full(&self.mic_open) {
             return None;
         }
-        let full = |ramp: &Ramp| ramp.value == 1.0 && ramp.left == 0;
         let rack = if self.talking {
             (full(&self.talk_out) && full(&self.talk_swap) && self.song_out.silent())
                 .then(|| self.talk.talk().rack.latency_frames())?
         } else {
-            let rack = &self.song.as_ref()?.song().rack;
+            let song = self.song.as_ref()?.song();
             let heard = self.incoming.is_none()
                 && full(&self.song_in)
                 && full(&self.song_out)
                 && self.talk_out.silent()
-                && !rack.failed();
-            heard.then(|| rack.latency_frames())?
+                && !song.mix.mic_muted
+                && !song.rack.failed();
+            heard.then(|| song.rack.latency_frames())?
         };
-        let delay = audio_offset_ns((rack + self.limiter.latency()) as u64, self.rate_hz);
-        Some(Duration::from_nanos(path.saturating_add(delay) as u64))
+        Some((self.talking, rack + self.limiter.latency()))
     }
 
     /// Runs the workers a manual output drives itself.
@@ -1467,8 +1554,9 @@ impl LiveRender {
             self.return_delay = self.return_delay.saturating_sub(frames);
             for (out, &frame) in out.iter_mut().zip(voice.iter()) {
                 let gain = self.song_out.next();
-                let frame = clean(frame, &mut self.non_finite);
-                *out = [out[0] + frame[0] * gain, out[1] + frame[1] * gain];
+                let [left, right] = clean(frame, &mut self.non_finite).map(|v| v * gain);
+                self.peaks.voice = self.peaks.voice.max(left.abs()).max(right.abs());
+                *out = [out[0] + left, out[1] + right];
             }
         }
 
@@ -1491,6 +1579,8 @@ impl LiveRender {
     }
 
     fn publish(&mut self, talk: bool, talk_held: bool, measured: Option<Duration>) {
+        self.peaks.latency = self.peaks.latency.max(measured);
+        self.peaks.missing_timing |= measured.is_none();
         if self.snapshots.is_full() {
             return;
         }

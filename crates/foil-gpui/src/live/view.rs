@@ -195,8 +195,8 @@ impl FoilApp {
                 div()
                     .id("live-devices-region")
                     .flex_none()
-                    .max_h(unit(l.height / 2.))
-                    .overflow_y_scroll()
+                    .h(unit(l.height / 2.))
+                    .overflow_hidden()
                     .border_b_1()
                     .border_color(p.hairline)
                     .child(panel)
@@ -379,6 +379,39 @@ impl FoilApp {
                             .into_any_element(),
                         )
                     }),
+            )
+            .when_some(
+                self.live.status.as_ref().filter(|s| s.output.is_some()),
+                |bar, status| {
+                    let counts = status.interruptions();
+                    let gaps = counts.input
+                        + counts.output
+                        + counts.backing
+                        + counts.monitor
+                        + counts.plugins;
+                    let load = status
+                        .health
+                        .load_percent
+                        .map_or_else(|| "—".to_owned(), |v| format!("{v:.0}%"));
+                    let summary = format!("DSP {load} · {} {gaps}", text::GAPS.text(cx));
+                    let warning = status.health.recent_interruption
+                        || status.vocal_failed
+                        || status
+                            .slots
+                            .iter()
+                            .any(|(_, slot)| slot.turnaround.is_some_and(|h| h.near_deadline()));
+                    bar.child(
+                        div()
+                            .id("live-health")
+                            .role(Role::Label)
+                            .test_support()
+                            .font(theme::numeric_font())
+                            .text_size(theme::LABEL_SIZE)
+                            .text_color(if warning { p.warn } else { p.secondary })
+                            .aria_label(summary.clone())
+                            .child(summary),
+                    )
+                },
             )
             .child(
                 live_button(

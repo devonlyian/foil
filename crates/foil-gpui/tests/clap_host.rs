@@ -1869,6 +1869,29 @@ fn live_external_inserts_run_in_series_and_talk_bypasses_them() {
     assert!((bypassed - talk * 0.5).abs() < 1e-3, "{bypassed} / {talk}");
 }
 
+/// What the soundcheck calls the voice is what leaves the rack, not what enters the microphone.
+#[test]
+fn live_voice_peak_is_silent_behind_a_muting_insert() {
+    setup();
+    let muting = PluginState::new(key(GAIN, "1.2.3"), "Gain", gain_state(0., 0.));
+    let song = live_rig::song(vec![muting]);
+    let mut rig = live_rig::Rig::new(&song);
+    rig.level(live_rig::SECOND);
+    rig.assert_holds(live_rig::SECOND, 0.);
+    rig.assert_healthy(&song);
+    let status = rig.status();
+    assert!(status.mic_peak > 0., "{}", status.mic_peak);
+    assert_eq!(status.voice_peak, 0.);
+
+    let preset = song.preset();
+    let scene = preset.scene(preset.initial_scene()).unwrap();
+    let mut mix = LiveMix::scene(1, preset, scene);
+    mix.bypass = 1;
+    rig.submit(LiveCommand::Mix(mix));
+    rig.level(live_rig::SECOND);
+    assert!(rig.status().voice_peak > 0.);
+}
+
 #[test]
 fn live_results_for_an_earlier_cue_are_dropped() {
     setup();
@@ -1929,4 +1952,54 @@ fn live_rack_over_the_latency_budget_names_each_slot_and_is_refused() {
     let inserts: Vec<_> = song.preset().inserts().iter().map(|slot| slot.id).collect();
     assert_eq!(slots.iter().map(|(id, _)| *id).collect::<Vec<_>>(), inserts);
     assert!(slots.iter().all(|&(_, frames)| frames >= 480));
+}
+
+#[test]
+fn live_five_clap_inserts_play_in_series_within_the_budget() {
+    setup();
+    let gains = [0.9_f32, 0.8, 0.7, 0.6, 0.5];
+    let inserts = gains.map(|gain| {
+        let state = gain_state(gain.into(), 0.);
+        PluginState::new(key(GAIN, "1.2.3"), "Gain", state)
+    });
+    live_rig::check_series(inserts.into(), gains.map(|gain| (gain, 0.)));
+}
+
+/// Five hosts take 1,280 frames in blocks of 128 and the limiter 107, which leaves 53 of the
+/// 1,440 in 30 ms for what all the plug-ins report together.
+#[test]
+fn live_five_inserts_fit_30_ms_with_53_reported_frames_at_48_khz_and_not_at_44_1_khz() {
+    setup();
+    let prepare = |latency: [f64; 5], rate_hz| {
+        let inserts = latency
+            .map(|latency| PluginState::new(key(GAIN, "1.2.3"), "Gain", gain_state(1., latency)));
+        PreparedSong::prepare(
+            &live_rig::song(inserts.into()),
+            1,
+            rate_hz,
+            live_rig::QUANTUM,
+            true,
+            &[],
+            &plugin::Cancellation::default(),
+        )
+    };
+    let within = prepare([11., 11., 11., 11., 9.], 48_000).unwrap();
+    assert_eq!(within.latency_frames(), 1_333);
+    assert!(matches!(
+        prepare([11., 11., 11., 11., 10.], 48_000),
+        Err(LiveAudioError::Vocal(VocalError::Budget {
+            frames: 1_441,
+            limit: 1_440,
+            ..
+        }))
+    ));
+    // At 44.1 kHz the limiter takes 99 frames and 30 ms is 1,323, so five hosts never fit.
+    assert!(matches!(
+        prepare([0.; 5], 44_100),
+        Err(LiveAudioError::Vocal(VocalError::Budget {
+            frames: 1_379,
+            limit: 1_323,
+            ..
+        }))
+    ));
 }

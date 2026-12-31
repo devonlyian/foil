@@ -8,6 +8,7 @@ use std::{
         },
         mpsc::Sender,
     },
+    time::Duration,
 };
 
 use foil_project::session::{
@@ -81,6 +82,31 @@ pub struct EffectSlotStatus {
     pub missing_parameters: Arc<[u64]>,
     /// Whether the loaded plug-in has a sidechain input.
     pub sidechain: bool,
+    /// Measured for the plug-ins of a Live vocal rack only.
+    pub turnaround: Option<HostTurnaround>,
+}
+
+/// How long a plug-in host takes to answer: from the audio callback handing it a block until the
+/// processed block is ready, including every wait for the processor. Wall time, not CPU use. A
+/// host that stops answering adds no reading; its blocks count as dropouts instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostTurnaround {
+    /// The longest reply taken in during the last one to two seconds of audio, or `None` if
+    /// there was none.
+    pub recent: Option<Duration>,
+    /// The longest reply since the plug-in was loaded.
+    pub peak: Option<Duration>,
+    /// The two blocks of delay a host has to answer in.
+    pub budget: Duration,
+}
+
+impl HostTurnaround {
+    /// Whether a recent reply used three quarters of its budget, which warns before a block is
+    /// missed.
+    pub fn near_deadline(&self) -> bool {
+        self.recent
+            .is_some_and(|recent| recent * 4 >= self.budget * 3)
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -21,7 +21,7 @@ use foil_project::session::DeviceId;
 
 use super::{
     BlockCurves, ChainCurves, ChainRole, Delay, EditorControl, EffectFailureKind, EffectSlotState,
-    EffectSlotStatus, HostClock, TransportClock, editor::EditorWorker, take_events,
+    EffectSlotStatus, HostClock, HostTurnaround, TransportClock, editor::EditorWorker, take_events,
 };
 
 const SLOTS: usize = 4;
@@ -44,6 +44,11 @@ pub struct ChainStatus {
 pub(crate) struct Fault {
     name: Arc<str>,
     dropouts: AtomicU64,
+    /// Host turnaround in nanoseconds, written by the callback. A budget of 0 is unmeasured and
+    /// a reading of 0 is none.
+    budget_ns: AtomicU64,
+    recent_ns: AtomicU64,
+    peak_ns: AtomicU64,
     stop_code: AtomicU8,
     error: Mutex<Option<(EffectFailureKind, Arc<str>)>>,
     devices: Arc<[DeviceId]>,
@@ -68,6 +73,9 @@ impl Fault {
         Self {
             name,
             dropouts: AtomicU64::new(0),
+            budget_ns: AtomicU64::new(0),
+            recent_ns: AtomicU64::new(0),
+            peak_ns: AtomicU64::new(0),
             stop_code: AtomicU8::new(RUNNING),
             error: Mutex::default(),
             editor: editor.map(|_| Arc::new(EditorControl::new(Arc::clone(&devices)))),
@@ -171,6 +179,15 @@ impl Fault {
         }
     }
 
+    fn turnaround(&self) -> Option<HostTurnaround> {
+        let read = |cell: &AtomicU64| Some(cell.load(Relaxed)).filter(|&ns| ns != 0);
+        Some(HostTurnaround {
+            budget: Duration::from_nanos(read(&self.budget_ns)?),
+            recent: read(&self.recent_ns).map(Duration::from_nanos),
+            peak: read(&self.peak_ns).map(Duration::from_nanos),
+        })
+    }
+
     pub fn slot(&self, device: DeviceId) -> Option<EffectSlotStatus> {
         let index = self.devices.iter().position(|id| *id == device)?;
         let failure = self.failure();
@@ -204,6 +221,7 @@ impl Fault {
                 .cloned()
                 .unwrap_or_default(),
             sidechain: self.sidechain.get(index).copied().unwrap_or_default(),
+            turnaround: self.turnaround(),
         })
     }
 
@@ -226,6 +244,40 @@ struct Packet {
     sequence: u64,
     first: u64,
     clock: Option<TransportClock>,
+    /// When the callback handed the block over, in a chain that measures its host.
+    submitted: Option<Instant>,
+    /// How long after `submitted` the reply was ready.
+    turnaround: Duration,
+}
+
+/// The longest host reply in the current and the previous second of audio.
+struct Replies {
+    /// Blocks in one second.
+    window: u32,
+    blocks: u32,
+    current: Duration,
+    previous: Duration,
+}
+
+impl Replies {
+    fn record(&mut self, turnaround: Duration, fault: &Fault) {
+        let turnaround = turnaround.max(Duration::from_nanos(1));
+        self.current = self.current.max(turnaround);
+        fault
+            .peak_ns
+            .fetch_max(turnaround.as_nanos() as u64, Relaxed);
+    }
+
+    /// Counts a block of audio and publishes the recent reading.
+    fn advance(&mut self, fault: &Fault) {
+        let recent = self.current.max(self.previous);
+        fault.recent_ns.store(recent.as_nanos() as u64, Relaxed);
+        self.blocks += 1;
+        if self.blocks == self.window {
+            self.previous = std::mem::take(&mut self.current);
+            self.blocks = 0;
+        }
+    }
 }
 
 struct Worker {
@@ -308,6 +360,9 @@ impl Worker {
         if self.status.is_stopped() {
             return false;
         }
+        if let Some(submitted) = packet.submitted {
+            packet.turnaround = submitted.elapsed();
+        }
         if self.output.push(packet).is_err() {
             self.status.fail(
                 EffectFailureKind::Render,
@@ -331,6 +386,8 @@ pub(super) struct LiveChain {
     sequence: u64,
     origin: u64,
     missed: u8,
+    /// Only a Live vocal chain measures its host.
+    replies: Option<Replies>,
     fault: Arc<Fault>,
     shutdown: Arc<AtomicBool>,
     cancel: crate::plugin::Cancellation,
@@ -349,6 +406,9 @@ impl LiveChain {
         manual: bool,
     ) -> Result<Self, String> {
         let (mut chain, input, output) = Self::packets(quantum, host.keyed(), fault, cancel);
+        if chain.fault.role == ChainRole::LiveVocal {
+            chain.measure(curves.rate_hz);
+        }
         let fault = &chain.fault;
         let instrument = fault.role == ChainRole::Instrument;
         let ChainCurves {
@@ -473,6 +533,8 @@ impl LiveChain {
                 sequence: 0,
                 first: 0,
                 clock: None,
+                submitted: None,
+                turnaround: Duration::ZERO,
             })
         });
         (
@@ -488,6 +550,7 @@ impl LiveChain {
                 sequence: 0,
                 origin: 0,
                 missed: 0,
+                replies: None,
                 fault,
                 shutdown: Arc::new(AtomicBool::new(false)),
                 cancel,
@@ -498,6 +561,21 @@ impl LiveChain {
             input,
             output,
         )
+    }
+
+    /// Starts publishing how long the host takes to answer each block.
+    fn measure(&mut self, rate_hz: u32) {
+        let frames = self.quantum as u64;
+        let budget = Duration::from_nanos(2 * frames * 1_000_000_000 / u64::from(rate_hz));
+        self.fault
+            .budget_ns
+            .store(budget.as_nanos() as u64, Relaxed);
+        self.replies = Some(Replies {
+            window: u64::from(rate_hz).div_ceil(frames) as u32,
+            blocks: 0,
+            current: Duration::ZERO,
+            previous: Duration::ZERO,
+        });
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -585,6 +663,10 @@ impl LiveChain {
             let Ok(packet) = self.response.pop() else {
                 break;
             };
+            // Late and discarded replies count too: they show an overloaded host.
+            if let Some(replies) = &mut self.replies {
+                replies.record(packet.turnaround, &self.fault);
+            }
             if packet.generation == self.generation
                 && Some(packet.sequence) == due
                 && packet.first == self.origin + packet.sequence * self.quantum as u64
@@ -595,6 +677,9 @@ impl LiveChain {
                 break;
             }
             self.recycle(packet);
+        }
+        if let Some(replies) = &mut self.replies {
+            replies.advance(&self.fault);
         }
         if self.fault.is_stopped() {
             return;
@@ -625,12 +710,13 @@ impl LiveChain {
     fn finish_chunk(&mut self, len: usize) {
         self.position += len;
         if self.position == self.quantum {
-            if let Some(packet) = self.writing.take()
-                && let Err(PushError::Full(packet)) = self.request.push(packet)
-            {
-                self.recycle(packet);
-                if self.fault.role == ChainRole::Instrument {
-                    self.fault.instrument_overflow();
+            if let Some(mut packet) = self.writing.take() {
+                packet.submitted = self.replies.is_some().then(Instant::now);
+                if let Err(PushError::Full(packet)) = self.request.push(packet) {
+                    self.recycle(packet);
+                    if self.fault.role == ChainRole::Instrument {
+                        self.fault.instrument_overflow();
+                    }
                 }
             }
             self.sequence += 1;
@@ -770,6 +856,88 @@ mod tests {
             source: EventLayer::Score,
             event: EventKind::Release,
         }
+    }
+
+    #[test]
+    fn a_slow_live_host_is_near_its_deadline_before_it_misses_a_block() {
+        let device = DeviceId::Plugin("00000000-0000-4000-8000-000000000001".parse().unwrap());
+        let fault = Arc::new(Fault::new(
+            "Loaded effect".into(),
+            Arc::from([device]),
+            ChainRole::LiveVocal,
+            None,
+        ));
+        let (mut chain, mut input, mut output) =
+            LiveChain::packets(QUANTUM, false, fault, Default::default());
+        // Blocks of 4 frames at 4 kHz give a host 2 ms, and a second is 1000 of them.
+        chain.measure(4_000);
+        let reading = |chain: &LiveChain| {
+            let slot = chain.fault.slot(device).unwrap();
+            (slot.turnaround.unwrap(), slot.dropouts)
+        };
+        let budget = Duration::from_millis(2);
+        let mut block = 0;
+        let mut run = |chain: &mut LiveChain| {
+            let mut samples = [[0.; 2]; QUANTUM];
+            let clock = clock(block * QUANTUM as u64);
+            chain.process(clock, &mut samples, None, &mut Delay::default(), None);
+            block += 1;
+            let packet = input.pop().unwrap();
+            assert!(packet.submitted.is_some());
+            packet
+        };
+        // The host answers a block in artificial time.
+        let mut answer = |mut packet: Packet, micros| {
+            packet.turnaround = Duration::from_micros(micros);
+            assert!(output.push(packet).is_ok());
+        };
+
+        answer(run(&mut chain), 400);
+        assert_eq!(
+            reading(&chain).0,
+            HostTurnaround {
+                recent: None,
+                peak: None,
+                budget,
+            }
+        );
+        answer(run(&mut chain), 400);
+        answer(run(&mut chain), 1_600);
+        assert!(!reading(&chain).0.near_deadline());
+        answer(run(&mut chain), 400);
+        answer(run(&mut chain), 400);
+        let (slow, dropouts) = reading(&chain);
+        assert_eq!(slow.recent, Some(Duration::from_micros(1_600)));
+        assert!(slow.near_deadline());
+        assert_eq!(dropouts, 0);
+
+        // The slow reply leaves the recent reading within two seconds, but stays the peak.
+        for _ in 0..2_000 {
+            answer(run(&mut chain), 400);
+        }
+        let (settled, _) = reading(&chain);
+        assert_eq!(settled.recent, Some(Duration::from_micros(400)));
+        assert_eq!(settled.peak, Some(Duration::from_micros(1_600)));
+        assert!(!settled.near_deadline());
+
+        // A reply too late to be played is still measured.
+        let late = [run(&mut chain), run(&mut chain), run(&mut chain)];
+        assert_eq!(reading(&chain).1, 1);
+        for (packet, micros) in late.into_iter().zip([3_000, 400, 400]) {
+            answer(packet, micros);
+        }
+        run(&mut chain);
+        let (overloaded, dropouts) = reading(&chain);
+        assert_eq!(overloaded.recent, Some(Duration::from_micros(3_000)));
+        assert_eq!(dropouts, 1);
+    }
+
+    #[test]
+    fn only_a_live_vocal_chain_measures_its_host() {
+        let (device, mut chain, mut input, _output) = instrument();
+        chain.process_instrument(clock(0), &[], &mut [[0.; 2]; QUANTUM]);
+        assert!(input.pop().unwrap().submitted.is_none());
+        assert_eq!(chain.fault.slot(device).unwrap().turnaround, None);
     }
 
     #[test]

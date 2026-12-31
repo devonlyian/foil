@@ -8,14 +8,17 @@ use std::{
 };
 
 use foil_audio::{
-    MidiMessage,
-    live::{EditorEvent, LiveCommand, LiveEditor, LivePlayback},
+    EffectFailureKind, MidiMessage,
+    live::{EditorEvent, LiveCommand, LiveEditor, LiveMix, LivePlayback},
     plugin::{
         self, Cancellation, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent,
         PluginKind, ScanMode, Transport, UnitSpec,
     },
 };
-use foil_project::session::routing::{PluginKey, PluginState};
+use foil_project::{
+    session::routing::{PluginKey, PluginState},
+    time::Time,
+};
 
 #[path = "clap_fixture/bundle.rs"]
 mod bundle;
@@ -37,6 +40,8 @@ const MODE: u64 = 4;
 const THEME: u64 = 5;
 const PEAK: u64 = 6;
 const CLOCK: &str = "464F494C464958545552450000000007";
+/// The mode in which the fixture gain adds a tenth of full scale to its input.
+const BIAS: f64 = 9.;
 
 /// Every test shares the search folders, which belong to the process.
 fn setup() {
@@ -555,10 +560,7 @@ fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
         if let Some(value) = ready() {
             return value;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the plug-in window did not answer"
-        );
+        assert!(Instant::now() < deadline, "the plug-in did not answer");
         std::thread::park_timeout(Duration::from_millis(5));
     }
 }
@@ -794,10 +796,7 @@ fn tempo_map_transport_reaches_a_vst3_plugin_in_its_process() {
 
 #[test]
 fn live_search_and_preparation_agree_on_missing_versions() {
-    use foil_audio::{
-        EffectFailureKind,
-        live::{Installation, LiveAudioError, PreparedSong, VocalError, installation},
-    };
+    use foil_audio::live::{Installation, LiveAudioError, PreparedSong, VocalError, installation};
 
     setup();
     let cancel = Cancellation::default();
@@ -908,6 +907,413 @@ fn live_hung_plugin_never_stalls_the_callback_and_talk_still_works() {
     assert!(rig.status().talk_held);
     rig.submit(LiveCommand::SetMic(None));
     assert_eq!(rig.level(40), 0.);
+}
+
+/// The gains of [`five`], in order.
+const GAINS: [f32; 5] = [0.9, 0.8, 0.7, 0.6, 0.5];
+
+/// VST3 and CLAP gains in turn, the VST3 inserts in the given modes.
+fn five_in(modes: [f64; 3]) -> Vec<PluginState> {
+    let vst3 = |gain: f64, mode| {
+        PluginState::new(key(GAIN, false), "Gain", Arc::from([]))
+            .with_own(Arc::from([(VALUE, gain / 2.), (MODE, mode)]))
+    };
+    let clap = |gain| {
+        let key = PluginKey::Clap {
+            id: "org.foil.fixture.gain".into(),
+            version: "1.2.3".into(),
+            instrument: false,
+        };
+        PluginState::new(key, "Gain", Arc::from([])).with_own(Arc::from([(1, gain)]))
+    };
+    vec![
+        vst3(0.9, modes[0]),
+        clap(0.8),
+        vst3(0.7, modes[1]),
+        clap(0.6),
+        vst3(0.5, modes[2]),
+    ]
+}
+
+/// Five gains, the third one in `mode`.
+fn five(mode: f64) -> Vec<PluginState> {
+    five_in([0., mode, 0.])
+}
+
+/// [`five`] with VST3 inserts that add a tenth of full scale before their gain, so that any
+/// change of order shows, and what each insert does as `(gain, bias)`.
+fn five_biased() -> (Vec<PluginState>, [(f32, f32); 5]) {
+    let stages = std::array::from_fn(|index| (GAINS[index], if index % 2 == 0 { 0.1 } else { 0. }));
+    (five_in([BIAS; 3]), stages)
+}
+
+#[test]
+fn live_five_vst3_and_clap_inserts_play_in_series_within_the_budget() {
+    setup();
+    let (inserts, stages) = five_biased();
+    live_rig::check_series(inserts, stages);
+}
+
+/// Five hosts take two blocks each, so blocks of 256 at 48 kHz put them far beyond 30 ms.
+#[test]
+fn live_five_inserts_are_refused_in_blocks_of_256_at_48_khz() {
+    use foil_audio::live::{LiveAudioError, PreparedSong, VocalError};
+
+    setup();
+    let song = live_rig::song(five(0.));
+    let cancel = Cancellation::default();
+    let prepared = PreparedSong::prepare(&song, 1, live_rig::RATE, 256, true, &[], &cancel);
+    let Err(LiveAudioError::Vocal(VocalError::Budget {
+        frames: 2_667,
+        limit: 1_440,
+        slots,
+    })) = prepared
+    else {
+        panic!("five hosts in blocks of 256 were not refused")
+    };
+    let inserts: Vec<_> = song.preset().inserts().iter().map(|slot| slot.id).collect();
+    let expected: Vec<_> = inserts.into_iter().map(|id| (id, 512)).collect();
+    assert_eq!(slots, expected);
+}
+
+#[test]
+fn live_crash_in_a_series_of_five_stays_silent_until_a_new_cue() {
+    setup();
+    let song = live_rig::song(five(7.));
+    let third = song.preset().inserts()[2].id;
+    let product = live_rig::VOICE * GAINS.iter().product::<f32>();
+    let mut rig = live_rig::Rig::new(&song);
+    rig.level(live_rig::SECOND);
+    rig.assert_holds(50, product);
+
+    // The third insert now hears 0.68, and its host dies on that block.
+    rig.voice = 0.95;
+    wait_for(|| {
+        rig.level(1);
+        rig.status().vocal_failed.then_some(())
+    });
+    let failures: Vec<_> = rig
+        .status()
+        .slots
+        .iter()
+        .filter_map(|(id, slot)| Some((*id, slot.failure?)))
+        .collect();
+    assert_eq!(failures, [(third, EffectFailureKind::Crash)]);
+    assert_eq!(
+        rig.status().slots[2].1.state,
+        foil_audio::EffectSlotState::Failed
+    );
+    rig.level(20);
+    rig.assert_holds(100, 0.);
+
+    // Neither bypassing everything nor a quieter voice brings the voice back.
+    let preset = song.preset();
+    let scene = preset.scene(preset.initial_scene()).unwrap();
+    let mut mix = LiveMix::scene(1, preset, scene);
+    mix.bypass = 0b1_1111;
+    mix.fx = false;
+    rig.submit(LiveCommand::Mix(mix));
+    rig.assert_holds(100, 0.);
+    rig.voice = live_rig::VOICE;
+    rig.assert_holds(live_rig::SECOND, 0.);
+
+    // The user retries with a new cue of the same settings.
+    rig.cue(&song, 2, true);
+    rig.assert_at_most(live_rig::SECOND, product);
+    rig.assert_holds(live_rig::SECOND, product);
+    rig.assert_healthy(&song);
+    assert_eq!(rig.status().generation, 2);
+
+    rig.voice = 0.95;
+    wait_for(|| {
+        rig.level(1);
+        rig.status().vocal_failed.then_some(())
+    });
+    rig.voice = live_rig::VOICE;
+    rig.handle.set_talk(true);
+    rig.level(20);
+    rig.assert_holds(50, live_rig::VOICE);
+    rig.handle.set_talk(false);
+    rig.level(20);
+    rig.assert_holds(50, live_rig::VOICE);
+    assert!(rig.status().talk_held);
+    rig.submit(LiveCommand::SetMic(None));
+    rig.level(20);
+    rig.assert_holds(50, 0.);
+}
+
+/// How long a device of the Live rig takes to play one block.
+const PERIOD: Duration =
+    Duration::from_nanos(live_rig::QUANTUM as u64 * 1_000_000_000 / live_rig::RATE as u64);
+
+/// Starts callbacks at the period of the device, on the thread that runs them.
+struct Pacer {
+    due: Instant,
+    /// Turns that began a whole period late, so the harness did not pace like a device.
+    late: u64,
+    /// Callbacks that ended later than a period after they were due, which a device would have
+    /// played as a gap.
+    missed: u64,
+    worst_lateness: Duration,
+    longest: Duration,
+}
+
+impl Pacer {
+    fn new() -> Self {
+        Self {
+            due: Instant::now(),
+            late: 0,
+            missed: 0,
+            worst_lateness: Duration::ZERO,
+            longest: Duration::ZERO,
+        }
+    }
+
+    /// Waits until the next callback is due and runs it.
+    fn turn(&mut self, rig: &mut live_rig::Rig) -> [f32; live_rig::QUANTUM * 2] {
+        while let Some(left) = self
+            .due
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        {
+            std::thread::park_timeout(left);
+        }
+        let (output, started, took) = rig.callback_timed();
+        let lateness = started.saturating_duration_since(self.due);
+        self.worst_lateness = self.worst_lateness.max(lateness);
+        self.longest = self.longest.max(took);
+        self.missed += u64::from(lateness + took > PERIOD);
+        // After a stall, go on from now: catching up would rush the hosts.
+        if lateness > PERIOD {
+            self.late += 1;
+            self.due = started;
+        }
+        self.due += PERIOD;
+        output
+    }
+}
+
+/// Plays at the pace of the device until the third host, which hangs on the loud block it is
+/// given, is given up. That takes exactly eight blocks in a row that it owed and did not return.
+fn hang_until_the_deadline(rig: &mut live_rig::Rig, pacer: &mut Pacer) {
+    rig.voice = 0.95;
+    let started = Instant::now();
+    let mut dropouts = Vec::new();
+    let failure = loop {
+        pacer.turn(rig);
+        if let Some((_, slot)) = rig.status().slots.get(2) {
+            dropouts.push(slot.dropouts);
+            if let Some(failure) = slot.failure {
+                break failure;
+            }
+        }
+        // Far longer than eight blocks and far shorter than the host's own ten-second limit, so
+        // that a callback waiting for the hung host would not get here in time.
+        assert!(started.elapsed() < Duration::from_secs(5), "{dropouts:?}");
+    };
+    assert_eq!(failure, EffectFailureKind::Deadline);
+    let last = &dropouts[dropouts.len().saturating_sub(9)..];
+    assert!(
+        last.len() == 9 && last.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "{dropouts:?}"
+    );
+    rig.voice = live_rig::VOICE;
+}
+
+#[test]
+fn live_hang_in_a_series_of_five_mutes_the_voice_until_a_new_cue() {
+    setup();
+    let song = live_rig::song(five(8.));
+    let product = live_rig::VOICE * GAINS.iter().product::<f32>();
+    // The hosts run on their own threads, so that the hung one cannot stall the caller.
+    let mut rig = live_rig::Rig::with(&song, false);
+    hang_until_the_deadline(&mut rig, &mut Pacer::new());
+
+    rig.level(20);
+    rig.assert_holds(50, 0.);
+    rig.handle.set_talk(true);
+    rig.level(20);
+    rig.assert_holds(50, live_rig::VOICE);
+    rig.handle.set_talk(false);
+    rig.level(20);
+    assert!(rig.status().talk_held);
+
+    // Talk stays up until the retried rack is ready.
+    rig.cue(&song, 2, true);
+    rig.assert_at_most(live_rig::SECOND, live_rig::VOICE);
+    rig.assert_holds(live_rig::SECOND, product);
+    rig.assert_healthy(&song);
+    assert!(!rig.status().talk);
+}
+
+/// Serializes the runs that judge the timing of their own thread.
+static PACED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The hang above with every callback held to the period of the device. Run it alone, with
+/// `cargo test --release -p foil-gpui --test vst3_host live_hang_keeps -- --ignored`.
+#[test]
+#[ignore = "judges real-time deadlines, which a loaded machine misses"]
+fn live_hang_keeps_every_deadline_at_the_pace_of_a_device() {
+    let _paced = PACED.lock().unwrap_or_else(|error| error.into_inner());
+    setup();
+    let song = live_rig::song(five(8.));
+    let mut rig = live_rig::Rig::with(&song, false);
+    let mut pacer = Pacer::new();
+    hang_until_the_deadline(&mut rig, &mut pacer);
+    for talk in [false, true] {
+        rig.handle.set_talk(talk);
+        for block in 0..live_rig::SECOND {
+            let output = pacer.turn(&mut rig);
+            let level = if talk { live_rig::VOICE } else { 0. };
+            if block >= 20 {
+                assert!(
+                    output.iter().all(|&sample| live_rig::close(sample, level)),
+                    "block {block}: {output:?} instead of {level}"
+                );
+            }
+        }
+    }
+    assert_eq!(rig.status().health.overruns, 0);
+    assert_eq!(
+        (pacer.late, pacer.missed),
+        (0, 0),
+        "worst lateness {:?}, longest callback {:?} of {:?}",
+        pacer.worst_lateness,
+        pacer.longest,
+        PERIOD
+    );
+}
+
+/// Five hosted inserts and a looping backing at the pace of a 48 kHz device with 128-frame
+/// blocks, each host on its own thread as on real hardware, which this does not stand in for.
+/// After a second of warm-up, any interrupted path, late or missed callback, or wrong sample
+/// fails. Run it alone, with
+/// `cargo test --release -p foil-gpui --test vst3_host live_soak -- --ignored --nocapture`;
+/// `FOIL_LIVE_SOAK_SECONDS` shortens the ten minutes.
+#[test]
+#[ignore = "plays for ten minutes of real time"]
+fn live_soak_of_five_hosts_at_the_pace_of_a_device() {
+    const BACKING: f32 = 0.25;
+    let _paced = PACED.lock().unwrap_or_else(|error| error.into_inner());
+    setup();
+    let seconds: u64 = std::env::var("FOIL_LIVE_SOAK_SECONDS")
+        .map_or(600, |seconds| seconds.parse().expect("whole seconds"));
+    assert!((1..=600).contains(&seconds), "use 1–600 seconds");
+    let blocks = seconds * u64::from(live_rig::RATE) / live_rig::QUANTUM as u64;
+    let (inserts, stages) = five_biased();
+    let song = live_rig::song(inserts);
+    let chain = |input: f32| {
+        stages
+            .iter()
+            .fold(input, |level, &(gain, bias)| (level + bias) * gain)
+    };
+    let expected =
+        |frame| BACKING + chain(live_rig::voice_at(live_rig::VOICE, live_rig::SWING, frame));
+    let mut rig = live_rig::Rig::with(&song, false);
+    rig.swing = live_rig::SWING;
+    rig.attach(&song, 1, BACKING);
+
+    let mut pacer = Pacer::new();
+    // The deck is ready once it has read its first pages.
+    for block in 0.. {
+        pacer.turn(&mut rig);
+        if rig.status().state == LivePlayback::Ready {
+            break;
+        }
+        assert!(block < live_rig::SECOND, "the backing did not become ready");
+    }
+    rig.submit(LiveCommand::Play);
+    pacer.turn(&mut rig);
+    let second = Time::from_frames(u64::from(live_rig::RATE), live_rig::RATE).unwrap();
+    rig.submit(LiveCommand::Loop(Some(Time::ZERO..second)));
+    for _ in 0..live_rig::SECOND {
+        pacer.turn(&mut rig);
+    }
+    let first = rig.frame();
+    let output = pacer.turn(&mut rig);
+    let warm = rig.status();
+    assert_eq!(warm.state, LivePlayback::Playing);
+    assert_eq!(warm.loop_frames, Some(0..u64::from(live_rig::RATE)));
+    assert!(!warm.vocal_failed, "a host failed while warming up");
+    let delay = live_rig::delay_of(&output, first, warm.latency_frames, expected);
+
+    let baseline = warm.interruptions();
+    let rendered = warm.health.rendered_frames;
+    let mut pacer = Pacer::new();
+    // Ends a run that cannot keep pace.
+    let deadline = Instant::now() + Duration::from_secs(seconds + 60);
+    let (mut played, mut wrong) = (0, 0_u64);
+    while played < blocks && Instant::now() < deadline {
+        let first = rig.frame();
+        let output = pacer.turn(&mut rig);
+        played += 1;
+        wrong += u64::from(output.iter().enumerate().any(|(index, &sample)| {
+            !live_rig::close(sample, expected(first + index as u64 / 2 - delay))
+        }));
+        if played.is_multiple_of(live_rig::SECOND as u64) {
+            let status = rig.status();
+            // The rest of the run would only be silence.
+            if status.vocal_failed {
+                break;
+            }
+            assert!(
+                live_rig::close(status.backing_peak, BACKING),
+                "{}",
+                status.backing_peak
+            );
+            assert!(status.mic_peak > 0. && status.voice_peak > 0.);
+        }
+    }
+    let status = rig.status();
+    let interruptions = status.interruptions();
+    let hosts: Vec<_> = status
+        .slots
+        .iter()
+        .map(|(_, slot)| (slot.dropouts, slot.turnaround))
+        .collect();
+    println!(
+        "Live soak: {played} of {blocks} blocks after warm-up, {wrong} off level, {} late turns \
+         of the harness (worst {:?}), {} missed deadlines, longest callback {:?} of {:?}, voice \
+         delay {} frames, interruptions {interruptions:?} since {baseline:?} at warm-up, dropouts \
+         and turnaround per insert {hosts:?}",
+        pacer.late,
+        pacer.worst_lateness,
+        pacer.missed,
+        pacer.longest,
+        PERIOD,
+        status.latency_frames,
+    );
+    assert_eq!(played, blocks, "the run did not finish");
+    assert!(!status.vocal_failed);
+    for (index, (_, slot)) in status.slots.iter().enumerate() {
+        assert_eq!(
+            (slot.state, slot.failure),
+            (foil_audio::EffectSlotState::Prepared, None),
+            "insert {index}: {:?}",
+            slot.reason
+        );
+        assert!(
+            slot.turnaround
+                .is_some_and(|time| time.recent.is_some() && time.peak >= time.recent),
+            "insert {index} reported no reply time for the running chain"
+        );
+    }
+    assert_eq!(hosts.len(), 5);
+    assert_eq!(
+        (&status.error, &status.input_error, &status.backing_error),
+        (&None, &None, &None)
+    );
+    // Every path: backing, input, output, monitor, plug-ins, callback overruns and bad samples.
+    assert_eq!(
+        interruptions, baseline,
+        "a path was interrupted after warm-up"
+    );
+    assert_eq!(
+        status.health.rendered_frames - rendered,
+        blocks * live_rig::QUANTUM as u64
+    );
+    assert_eq!((pacer.late, pacer.missed), (0, 0), "deadlines");
+    assert_eq!(wrong, 0);
 }
 
 #[test]

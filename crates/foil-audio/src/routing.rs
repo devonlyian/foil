@@ -27,7 +27,8 @@ use curves::BlockCurves;
 pub(crate) use curves::{CurveTable, DeviceCurves, compensated};
 pub(crate) use editor::{EditorAction, EditorControl, EditorTag, answer};
 pub use editor::{
-    EffectFailureKind, EffectSlotState, EffectSlotStatus, ParameterList, PluginEditorState,
+    EffectFailureKind, EffectSlotState, EffectSlotStatus, HostTurnaround, ParameterList,
+    PluginEditorState,
 };
 pub use realtime::ChainStatus;
 pub(crate) use realtime::Fault;
@@ -907,6 +908,8 @@ impl Processing {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChainRole {
     Insert,
+    /// Unlike a production insert, a failed vocal rack must not pass dry microphone audio.
+    LiveVocal,
     Return,
     Instrument,
 }

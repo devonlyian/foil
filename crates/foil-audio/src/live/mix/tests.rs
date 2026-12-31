@@ -63,7 +63,7 @@ impl Rig {
             self.render.pump_effects();
             out.fill(0.0);
             self.render
-                .render_into(&mut out, 2, |sample| sample, &|| false);
+                .render_into(&mut out, 2, |sample| sample, &|| false, None);
         }
         out.iter().step_by(2).copied().collect()
     }

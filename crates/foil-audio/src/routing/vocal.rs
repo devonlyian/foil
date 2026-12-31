@@ -25,8 +25,6 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// The most a rack and the limiter behind it may delay the voice.
-const BUDGET_MS: usize = 30;
 /// Levels and switches ramp over this much time.
 const RAMP_MS: u32 = 10;
 
@@ -43,7 +41,9 @@ pub enum VocalError {
         reason: String,
     },
     /// The loaded inserts and the limiter delay the voice by more than `limit` frames.
-    #[error("The vocal rack delays the voice by {frames} frames; the limit is {limit}.")]
+    #[error(
+        "The vocal rack delays the voice by {frames} frames; the 30 ms limit is {limit}. Choose a smaller buffer or fewer effects."
+    )]
     Budget {
         frames: usize,
         limit: usize,
@@ -299,7 +299,7 @@ impl VocalRack {
                 wet: Ramp::default(),
             });
         }
-        let limit = rate_hz as usize * BUDGET_MS / 1000;
+        let limit = rate_hz as usize * crate::live::PROCESSING_BUDGET.as_millis() as usize / 1000;
         let frames = latency.saturating_add(Limiter::new(rate_hz).latency());
         if frames > limit {
             return Err(VocalError::Budget {
@@ -566,7 +566,7 @@ fn external(
         Fault::new(
             Arc::clone(&name),
             Arc::clone(&devices),
-            ChainRole::Insert,
+            ChainRole::LiveVocal,
             None,
         )
         .loaded(worker.units()),

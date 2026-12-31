@@ -32,6 +32,16 @@ Choose **View → Live Set** or **Live** in the title bar. Create a set, then ad
 - If you turn off Talk while the song’s vocal preset is unavailable, Talk stays on until the preset is usable again. Turn off the mic to silence your voice without stopping the backing.
 - Output is monitor-only. Choose the input and turn the mic on separately. **Ctrl+Shift+.** mutes all output. **Esc** does the same in Live when no editor, input or menu is active. Resuming does not restart playback or the mic. Live does not record or broadcast.
 
+**Before a show**, select a song, connect headphones, turn on the mic and open **Devices → Soundcheck**. Play a loud section, loop it if needed and sing at performance level. Run the 10-second check or the 10-minute check. Neither starts playback or records audio. Changing the setup invalidates the result.
+
+Check both the mic and the processed vocal. A plug-in can silence the vocal while the backing still plays. If either part goes quiet for three seconds, repeat with a continuous passage.
+
+**Performance** shows DSP load (output render time relative to the block duration, not total CPU), external plug-in response time, missed deadlines and dropouts. The toolbar keeps the gap count but stops highlighting past incidents after three seconds of clean audio. Mic-to-output latency uses device timestamps, not analog loopback. Missing or discontinuous timestamps leave the result unconfirmed.
+
+**Five external effects:** start at 48 kHz / 128 frames. The hosts and limiter use 1,387 of the 1,440 frames allowed by the 30 ms processing budget. That leaves 53 frames for additional delays across the chain. Five inserts exceed the budget at 44.1 kHz / 128 frames and at 48 kHz / 256 frames. If the rack is refused, choose a smaller buffer or fewer effects and check again.
+
+If the mic disconnects, the backing keeps playing. Turn the mic on again explicitly after reconnecting. If the output disconnects, refresh the device list, select an output again and restart playback or the mic when ready. Foil never switches to another output on its own.
+
 ### Mix
 
 - **EQ:** up to 24 bands, with a live spectrum and another channel’s spectrum over it. Bells and shelves can react to the level. Choose zero latency or linear phase.

@@ -14,9 +14,12 @@ use gpui_kit::{
 
 use super::*;
 
+mod consent;
 mod grid;
 mod playback;
 mod rack;
+mod reconnect;
+mod soundcheck;
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 128;

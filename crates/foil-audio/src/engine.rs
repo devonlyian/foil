@@ -3829,7 +3829,9 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         if self.last_input_refresh != Some(request.input_refresh) {
             self.status.input_catalog = Arc::new(self.backend.input_catalog());
             self.last_input_refresh = Some(request.input_refresh);
-            if let Some(actual) = &self.status.actual_input
+            // Live keeps a running microphone until its stream faults or stops calling back.
+            if request.live.is_none()
+                && let Some(actual) = &self.status.actual_input
                 && let Err(error) = crate::resolve_input(
                     &self.status.input_catalog,
                     actual.choice(),
@@ -4414,6 +4416,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     installed_version: None,
                     missing_parameters: Arc::default(),
                     sidechain: false,
+                    turnaround: None,
                 };
                 if insert.bypassed {
                     fallback()

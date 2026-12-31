@@ -4,6 +4,11 @@ mod editor;
 pub use crate::routing::vocal::VocalError;
 pub use editor::{EditorEvent, Installation, LiveEditor, installation};
 mod grid;
+mod health;
+pub(crate) use health::Observation;
+pub use health::{
+    CheckLength, Interruptions, LiveHealth, PROCESSING_BUDGET, ROUND_TRIP_TARGET, Soundcheck,
+};
 mod media;
 mod mix;
 pub use crate::engine::{LiveCommand, LiveHandle};

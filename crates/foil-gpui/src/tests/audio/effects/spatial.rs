@@ -119,7 +119,9 @@ async fn a_delay_starts_with_the_mix_of_its_place(cx: &mut TestAppContext) {
 fn pick_note(cx: &mut TestAppContext, editor: AnyWindowHandle, note: usize) {
     drive(cx, editor, |w, cx| w.click("delay-note", cx));
     drive(cx, editor, |w, cx| {
-        for _ in 0..=note {
+        // The menu opens on the current note.
+        w.press("home", cx);
+        for _ in 0..note {
             w.press("down", cx);
         }
         w.press("enter", cx);

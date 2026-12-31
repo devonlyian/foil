@@ -21,6 +21,10 @@ use foil_project::{
 use rtrb::RingBuffer;
 
 use super::*;
+#[path = "performance/load.rs"]
+mod load;
+use crate::live::{CheckLength, LiveHealth, Observation};
+use crate::recording::CaptureSignals;
 use crate::{
     BufferChoice, InputChoice, InputRoute, InputSetup, TrackInput,
     live::{
@@ -48,6 +52,8 @@ pub enum LiveCommand {
     Mix(LiveMix),
     SetMic(Option<(InputChoice, InputRoute)>),
     ReplaceTalk(Box<PreparedTalk>),
+    /// Observe the active monitor path without changing transport or opening devices.
+    Soundcheck(Option<CheckLength>),
 }
 
 /// A command with the Stop and Mic off counts at the time it was submitted, so a later
@@ -72,6 +78,9 @@ pub(super) struct LivePort {
     mics: AtomicU64,
     mask: Arc<MonitorMask>,
     underruns: Arc<AtomicU64>,
+    load: load::Load,
+    /// A result is valid only for the mix, mic gain and voice path that were checked.
+    setup_revision: AtomicU64,
     dead: AtomicBool,
 }
 
@@ -209,6 +218,7 @@ impl LiveHandle {
                 // Levels of a superseded cue must not replace those still waiting for a newer one.
                 if self.cued.is_none_or(|cued| mix.generation >= cued) {
                     port.mix.write(mix);
+                    port.setup_revision.fetch_add(1, Release);
                     self.mailbox.wake();
                 }
                 return Ok(());
@@ -244,12 +254,14 @@ impl LiveHandle {
 
     pub fn set_talk(&self, on: bool) {
         self.port.switches.set_talk(on);
+        self.port.setup_revision.fetch_add(1, Release);
         self.mailbox.wake();
     }
 
     /// Microphone gain before the racks. It belongs to the session, not to a song.
     pub fn set_mic_gain(&self, db: f32) {
         self.port.switches.set_mic_gain(db);
+        self.port.setup_revision.fetch_add(1, Release);
     }
 }
 
@@ -264,9 +276,15 @@ fn valid_mix(mix: &LiveMix) -> bool {
 pub(crate) struct LiveSink {
     render: Box<LiveRender>,
     port: Arc<LivePort>,
+    origin: Instant,
+    average: load::Average,
 }
 
 impl LiveSink {
+    pub(crate) fn clock_origin(&self) -> Instant {
+        self.origin
+    }
+
     /// `out` already holds `silence`.
     pub(crate) fn render_into<T: Copy>(
         &mut self,
@@ -275,11 +293,21 @@ impl LiveSink {
         silence: T,
         convert: impl Fn(f32) -> T,
         signals: &Signals,
+        timestamp: Option<(i64, bool)>,
     ) {
+        let start = Instant::now();
         let port = &self.port;
         let halted =
             || signals.panic.load(Acquire) || signals.shutdown.load(Acquire) || port.is_dead();
-        self.render.render_into(out, channels, convert, &halted);
+        self.render
+            .render_into(out, channels, convert, &halted, timestamp);
+        port.load.record(
+            &mut self.average,
+            out.len() / channels,
+            port.quantum,
+            port.output.rate_hz,
+            start.elapsed(),
+        );
         if halted() {
             out.fill(silence);
         }
@@ -306,6 +334,13 @@ pub(super) struct LiveControl {
     mics: u64,
     mic: bool,
     closed: bool,
+    origin: Instant,
+    catalog: Arc<DeviceCatalog>,
+    capture: Option<Arc<CaptureSignals>>,
+    discarded: u64,
+    input_xruns_at_entry: u64,
+    health: LiveHealth,
+    check: Option<Observation>,
 }
 
 impl LiveControl {
@@ -313,6 +348,9 @@ impl LiveControl {
     fn status(&mut self) -> LiveStatus {
         let mut status = self.link.poll();
         status.mic_on = self.mic;
+        if !self.mic {
+            status.measured_latency = None;
+        }
         status
     }
 
@@ -355,6 +393,9 @@ impl LiveControl {
 
     fn drop_mic(&mut self) {
         self.port.mask.set([0; 2]);
+        if let Some(capture) = self.capture.take() {
+            self.discarded += capture.monitor_dropped_frames();
+        }
         if std::mem::take(&mut self.mic) {
             self.outbox
                 .retain(|command| !matches!(command, RenderCommand::Mic(_)));
@@ -444,6 +485,8 @@ impl AudioEngine {
             mics: AtomicU64::new(0),
             mask: Arc::default(),
             underruns: Arc::default(),
+            load: load::Load::default(),
+            setup_revision: AtomicU64::new(0),
             dead: AtomicBool::new(false),
         });
         self.client.cancel_preview();
@@ -547,6 +590,13 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             mics: 0,
             mic: false,
             closed: false,
+            origin: self.backend.now(),
+            catalog: Arc::clone(&self.status.catalog),
+            capture: None,
+            discarded: 0,
+            input_xruns_at_entry: self.input_xruns_closed,
+            health: LiveHealth::default(),
+            check: None,
         });
     }
 
@@ -640,6 +690,18 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     frames: range.map(|range| frame(range.start)..frame(range.end)),
                 }),
                 LiveCommand::ReplaceTalk(talk) => Some(RenderCommand::Talk(talk)),
+                LiveCommand::Soundcheck(length) => {
+                    live.check = length
+                        .zip(self.status.live.as_ref())
+                        .map(|(length, status)| {
+                            Observation::start(
+                                length,
+                                status,
+                                live.port.setup_revision.load(Acquire),
+                            )
+                        });
+                    None
+                }
                 LiveCommand::SetMic(Some((choice, route))) => {
                     if queued.mics == live.port.mics.load(SeqCst) {
                         self.open_live_mic(request, live, choice, route, queued.mics);
@@ -678,6 +740,8 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 renderer.set_live(LiveSink {
                     render,
                     port: Arc::clone(&live.port),
+                    origin: live.origin,
+                    average: load::Average::default(),
                 });
                 let (preview, _) = PreviewDisk::new(self.backend.manual_recording());
                 let device = self.start_device(&config, renderer)?;
@@ -727,7 +791,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 vec![TrackInput::new(ChannelId::Vocal, route, false, true)],
                 0,
             );
-            let (capture, mut pipes) = Capture::new(&config, &setup, false, self.backend.now())?;
+            let (capture, mut pipes) = Capture::new(&config, &setup, false, live.origin)?;
             let telemetry = Arc::clone(capture.telemetry());
             let mut routes = [None; MAX_TRACKS];
             routes[0] = DenseRoute::resolve(route, &pipes);
@@ -743,6 +807,7 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 (pipes.channels.len(), config.rate_hz()),
             );
             self.start_input(&config, capture)?;
+            live.capture = Some(pipes.signals);
             Ok(monitor)
         })();
         match opened {
@@ -782,9 +847,19 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     && active
                         .heartbeat
                         .timed_out(self.backend.now(), telemetry, true);
-                let fault = telemetry.fault().or(timeout.then_some(
-                    "The audio output stopped responding. Retry or select another output.",
-                ));
+                let missing = if !Arc::ptr_eq(&live.catalog, &self.status.catalog) {
+                    live.catalog = Arc::clone(&self.status.catalog);
+                    resolve_output(&live.catalog, &active.config.choice).is_err()
+                } else {
+                    false
+                };
+                let fault = telemetry
+                    .fault()
+                    .or(timeout.then_some(
+                        "The audio output stopped responding. Retry or select another output.",
+                    ))
+                    .or(missing
+                        .then_some("The audio output is no longer available. Select an output."));
                 if let Some(fault) = fault {
                     self.close_live(&mut live, Some(fault.into()));
                 }
@@ -798,15 +873,38 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             if let Some(active) = &self.active {
                 let telemetry = &active.device.telemetry;
                 status.output = Some(active.config.clone());
-                status.output_block_frames = telemetry.frames().or(active.device.estimated_frames);
-                status.output_latency = telemetry.latency();
+                status.output_block_frames = telemetry.frames();
+                status.output_latency = telemetry
+                    .latency()
+                    .filter(|_| !telemetry.timing_estimated());
                 status.xruns = telemetry.xruns.load(Relaxed);
             }
             status.input = self.status.actual_input.clone();
             status.input_block_frames = self.status.observed_input_block_frames;
-            status.input_latency = self.status.input_latency;
-            status.input_xruns = self.status.input_xruns;
+            status.input_latency = self
+                .status
+                .input_latency
+                .filter(|_| !self.status.input_timing_estimated);
+            status.input_xruns = self
+                .status
+                .input_xruns
+                .saturating_sub(live.input_xruns_at_entry);
             status.input_error = self.status.input_last_error.clone();
+            let peak = live
+                .port
+                .load
+                .read(live.port.output.rate_hz, &mut live.health);
+            live.health.monitor_underruns = live.port.underruns.load(Relaxed);
+            live.health.discarded_input_frames = live.discarded
+                + live
+                    .capture
+                    .as_ref()
+                    .map_or(0, |c| c.monitor_dropped_frames());
+            status.health = live.health;
+            status.health.check = live
+                .check
+                .as_mut()
+                .map(|check| check.observe(&status, peak, live.port.setup_revision.load(Acquire)));
             self.status.live = Some(status);
         }
         // An unmonitored MIDI route stays selected; keep its queue drained.
@@ -817,5 +915,11 @@ impl<B: OutputBackend + InputBackend> Control<B> {
 }
 
 #[cfg(test)]
+#[path = "performance/reconnect_tests.rs"]
+mod reconnect_tests;
+#[cfg(test)]
 #[path = "performance/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "performance/timing_tests.rs"]
+mod timing_tests;

@@ -1663,6 +1663,9 @@ impl Renderer {
     }
 
     pub(crate) fn clock_origin(&self) -> Option<Instant> {
+        if let Some(live) = &self.live {
+            return Some(live.clock_origin());
+        }
         let setup = self.setup.as_ref()?;
         (setup.recording.is_some() || self.signals.midi.has_route()).then_some(setup.clock_origin)
     }
@@ -1902,7 +1905,7 @@ impl Renderer {
             return;
         }
         if let Some(live) = &mut self.live {
-            live.render_into(out, channels, silence, convert, &self.signals);
+            live.render_into(out, channels, silence, convert, &self.signals, timestamp);
             return;
         }
         let frames = out.len() / channels;

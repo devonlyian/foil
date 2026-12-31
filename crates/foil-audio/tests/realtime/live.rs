@@ -99,11 +99,18 @@ fn live_callbacks_do_not_allocate_reallocate_or_free() {
 
     // Install the rack and backing, then start.
     run(&mut device, &mut clock, 16);
+    handle
+        .submit(LiveCommand::Soundcheck(Some(
+            foil_audio::live::CheckLength::Quick,
+        )))
+        .unwrap();
     handle.submit(LiveCommand::Play).unwrap();
     device.pump();
     run(&mut device, &mut clock, 16);
     let status = engine.poll().live.unwrap();
     assert_eq!(status.song, Some(first_id));
+    assert!(status.health.check.unwrap().running());
+    assert!(status.measured_latency.is_some());
     assert_eq!(status.state, LivePlayback::Playing);
 
     for on in [true, false] {

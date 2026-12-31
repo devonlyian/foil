@@ -10,7 +10,7 @@ use foil_project::session::ChannelId;
 
 use crate::{MAX_TRACKS, device::Telemetry, render::BLOCK_FRAMES};
 
-use super::{CaptureConsumer, CapturePipes, CaptureRead, InputRoute};
+use super::{CaptureConsumer, CapturePipes, CaptureRead, InputRoute, audio_offset_ns};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InputMeter {
@@ -61,6 +61,9 @@ impl DenseRoute {
 }
 
 pub(crate) struct MonitorBlock<'a> {
+    /// When the input heard in the block's first frame was captured, on the stream origin's
+    /// clock. None unless the device timed it and the block is whole.
+    pub(crate) captured_ns: Option<i64>,
     samples: &'a [f32],
     routes: &'a [Option<DenseRoute>; MAX_TRACKS],
     mask: [u64; 2],
@@ -119,6 +122,11 @@ pub(crate) struct Monitor {
     next: Vec<f32>,
     at: usize,
     end: usize,
+    /// Capture time of `block`'s first frame; None if the device did not report it.
+    block_ns: Option<i64>,
+    /// The `block_ns` and sample offset of `past` and `next`.
+    past_at: (Option<i64>, usize),
+    next_at: (Option<i64>, usize),
     expected: Option<u64>,
     phase: f64,
     ratio: f64,
@@ -148,6 +156,9 @@ impl Monitor {
             next: vec![0.; channels],
             at: 0,
             end: 0,
+            block_ns: None,
+            past_at: (None, 0),
+            next_at: (None, 0),
             expected: None,
             phase: 0.,
             ratio: 1.,
@@ -174,6 +185,7 @@ impl Monitor {
             return false;
         }
         self.expected = Some(block.first_frame + block.frames as u64);
+        self.block_ns = (!block.estimated).then_some(block.capture_ns);
         self.at = 0;
         self.end = block.frames * self.channels;
         true
@@ -186,8 +198,20 @@ impl Monitor {
         std::mem::swap(&mut self.past, &mut self.next);
         self.next
             .copy_from_slice(&self.block[self.at..self.at + self.channels]);
+        self.past_at = self.next_at;
+        self.next_at = (self.block_ns, self.at);
         self.at += self.channels;
         true
+    }
+
+    /// Capture time of what interpolating at `phase` between `past` and `next` plays.
+    fn capture_time(&self, phase: f64) -> Option<i64> {
+        let time = |(block_ns, at): (Option<i64>, usize)| {
+            let offset = audio_offset_ns((at / self.channels) as u64, self.rate_hz);
+            Some(block_ns?.saturating_add(offset))
+        };
+        let (past, next) = (time(self.past_at)?, time(self.next_at)?);
+        Some(past.saturating_add((next.saturating_sub(past) as f64 * phase) as i64))
     }
 
     pub(crate) fn render(
@@ -243,12 +267,16 @@ impl Monitor {
             return None;
         }
         let mut done = 0;
+        let mut captured_ns = None;
         'output: while done < frames {
             while self.phase >= 1.0 {
                 if !self.advance() {
                     break 'output;
                 }
                 self.phase -= 1.0;
+            }
+            if done == 0 {
+                captured_ns = self.capture_time(self.phase);
             }
             let phase = self.phase as f32;
             let out = &mut self.scratch[done * self.channels..][..self.channels];
@@ -263,11 +291,13 @@ impl Monitor {
             return None;
         }
         if done < frames {
+            captured_ns = None;
             self.underruns.fetch_add(1, Relaxed);
             self.scratch[done * self.channels..frames * self.channels].fill(0.);
             self.pause();
         }
         Some(MonitorBlock {
+            captured_ns,
             samples: &self.scratch[..frames * self.channels],
             routes: &self.routes,
             mask,

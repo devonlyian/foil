@@ -265,6 +265,93 @@ fn assert_level(out: &[f32], level: f32) {
 }
 
 #[test]
+fn live_soundcheck_observes_ten_seconds_without_starting_or_changing_transport() {
+    let mut rig = Rig::new();
+    rig.cue(false, 1);
+    rig.submit(LiveCommand::Soundcheck(Some(CheckLength::Quick)));
+    assert_eq!(
+        (rig.device.input_starts(), rig.device.output_starts()),
+        (0, 0)
+    );
+    assert!(rig.status().health.check.unwrap().interrupted);
+
+    rig.mic_on();
+    rig.run(SETTLE);
+    let start = rig.status();
+    assert!(start.measured_latency.is_some());
+    rig.submit(LiveCommand::Soundcheck(Some(CheckLength::Quick)));
+    assert_level(&rig.run(SETTLE), VOICE_A);
+    assert_eq!(rig.status().position_frames, 0);
+    rig.submit(LiveCommand::Loop(Some(time(0)..time(SONG_FRAMES))));
+    rig.submit(LiveCommand::Play);
+    let blocks = RATE as usize * 10 / BLOCK;
+    rig.run(blocks - SETTLE - 1);
+    assert!(rig.status().health.check.unwrap().running());
+    rig.step();
+    let status = rig.status();
+    let report = status.health.check.unwrap();
+    assert!(report.complete() && !report.interrupted);
+    assert_eq!(report.elapsed, Duration::from_secs(10));
+    // The two timestamps are independently rounded to integer nanoseconds.
+    assert!(
+        report
+            .max_latency
+            .unwrap()
+            .abs_diff(start.measured_latency.unwrap())
+            <= Duration::from_nanos(1)
+    );
+    assert!(!report.missing_timing);
+    assert!((report.mic_peak - MIC).abs() < 0.001);
+    assert!(report.backing_peak > 0.39 && report.output_peak > 0.49);
+    assert_eq!(report.interruptions.monitor, 0);
+    assert_eq!(report.interruptions.discarded_frames, 0);
+    assert!(status.health.load_percent.is_some());
+    assert_eq!(status.state, LivePlayback::Playing);
+    assert_eq!(
+        (rig.device.input_starts(), rig.device.output_starts()),
+        (1, 1)
+    );
+    rig.handle.set_mic_gain(-3.);
+    rig.step();
+    assert!(rig.status().health.check.unwrap().interrupted);
+    rig.submit(LiveCommand::Soundcheck(None));
+    assert!(rig.status().health.check.is_none());
+    assert_eq!(rig.status().state, LivePlayback::Playing);
+}
+
+#[test]
+fn live_check_counts_new_monitor_gaps_and_never_approves_a_changed_chain() {
+    let mut rig = Rig::new();
+    rig.cue(false, 1);
+    rig.mic_on();
+    rig.run(SETTLE);
+    rig.submit(LiveCommand::Soundcheck(Some(CheckLength::Endurance)));
+    rig.mic = None;
+    rig.run(SETTLE);
+    let stalled = rig.status();
+    let report = stalled.health.check.unwrap();
+    assert!(report.missing_timing && report.running());
+    assert_eq!(report.interruptions.monitor, 1);
+    assert_eq!(report.length.seconds(), 600);
+    rig.mic = Some(MIC);
+    rig.run(SETTLE);
+    rig.submit(LiveCommand::Soundcheck(Some(CheckLength::Quick)));
+    rig.run(SETTLE);
+    assert_eq!(rig.status().health.check.unwrap().interruptions.monitor, 0);
+    rig.handle.set_talk(true);
+    assert_level(&rig.run(SETTLE), VOICE_TALK);
+    assert!(rig.status().health.check.unwrap().interrupted);
+    rig.handle.set_talk(false);
+    rig.run(SETTLE);
+    rig.submit(LiveCommand::Soundcheck(Some(CheckLength::Quick)));
+    rig.cue(true, 2);
+    rig.run(SETTLE);
+    assert!(rig.status().health.check.unwrap().interrupted);
+    rig.submit(LiveCommand::SetMic(None));
+    assert_eq!(rig.status().measured_latency, None);
+}
+
+#[test]
 fn live_entering_and_cueing_open_no_device() {
     let mut rig = Rig::new();
     let (outputs, inputs) = (rig.device.output_starts(), rig.device.input_starts());

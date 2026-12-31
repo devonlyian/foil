@@ -40,7 +40,7 @@ use super::{
 use crate::{
     EffectSlotStatus, InputConfig, OutputConfig,
     plugin::Cancellation,
-    recording::{BeatGrid, Monitor},
+    recording::{BeatGrid, Monitor, audio_offset_ns},
     render::BLOCK_FRAMES,
     routing::{
         Fault, Processing, TransportClock,
@@ -61,6 +61,8 @@ const RAMP_PER_SECOND: u32 = 100;
 const CEILING_DBTP: f32 = -0.5;
 const RELEASE_MS: f32 = 100.0;
 const MIC_GAIN_DB: Range<f32> = -24.0..12.0;
+/// A longer time from capture to playback means the two clocks do not belong together.
+const MAX_MIC_PATH_NS: i64 = 2_000_000_000;
 
 type Frames = [[f32; 2]; BLOCK_FRAMES];
 
@@ -497,6 +499,13 @@ pub struct LiveStatus {
     pub limiter_reduction_db: f32,
     /// Voice delay through the rack and limiter, without device latency.
     pub latency_frames: usize,
+    /// Time from the microphone converter to the output converter for the input the latest
+    /// block consumed, including the monitor queue and the delay of the rack now heard (talk
+    /// or song) and the limiter. None while the microphone is off or not steadily heard, or
+    /// unless both devices timed their callbacks.
+    pub measured_latency: Option<Duration>,
+    /// The bypassed inserts of the song in use; bit `i` is insert `i`.
+    pub bypass: u8,
     pub underruns: u64,
     pub non_finite: u64,
     pub slots: Vec<(SlotId, EffectSlotStatus)>,
@@ -514,6 +523,7 @@ pub struct LiveStatus {
     pub input_xruns: u64,
     pub error: Option<Arc<str>>,
     pub input_error: Option<Arc<str>>,
+    pub health: super::LiveHealth,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -539,6 +549,8 @@ struct Snapshot {
     vocal_failed: bool,
     peaks: Peaks,
     latency: usize,
+    measured: Option<Duration>,
+    bypass: u8,
     underruns: u64,
     non_finite: u64,
 }
@@ -627,6 +639,8 @@ pub(crate) struct LiveRender {
 
     /// Silent frames the song rack still needs before it may hear the microphone.
     warm: usize,
+    /// On leaving Talk, keep its output up until the first new voice reaches the last insert.
+    return_delay: usize,
     talking: bool,
     talk_held: bool,
     /// The song rack holds nothing from before the current talk.
@@ -692,6 +706,7 @@ impl LiveRender {
             next_talk: None,
             monitor: None,
             warm: 0,
+            return_delay: 0,
             talking: false,
             talk_held: false,
             flushed: true,
@@ -882,6 +897,8 @@ impl RenderPort {
             out_peak: latest.peaks.out,
             limiter_reduction_db: latest.peaks.reduction_db,
             latency_frames: latest.latency,
+            measured_latency: latest.measured,
+            bypass: latest.bypass,
             underruns: latest.underruns,
             non_finite: latest.non_finite,
             slots,
@@ -894,17 +911,20 @@ impl RenderPort {
 
 impl LiveRender {
     /// Fills the first two channels of a device callback whose buffer already holds silence.
-    /// `halted` is asked before every block.
+    /// `halted` is asked before every block. `timestamp` is when the first frame plays on the
+    /// capture stream's clock, and whether that is only estimated.
     pub(crate) fn render_into<T: Copy>(
         &mut self,
         out: &mut [T],
         channels: usize,
         convert: impl Fn(f32) -> T,
         halted: &dyn Fn() -> bool,
+        timestamp: Option<(i64, bool)>,
     ) {
         if channels < 2 {
             return;
         }
+        let playback_ns = timestamp.and_then(|(ns, estimated)| (!estimated).then_some(ns));
         let callback_frames = out.len() / channels;
         for (chunk, samples) in out.chunks_mut(BLOCK_FRAMES * channels).enumerate() {
             if halted() {
@@ -912,7 +932,13 @@ impl LiveRender {
             }
             let frames = samples.len() / channels;
             let mut block = [[0.0; 2]; BLOCK_FRAMES];
-            self.render(&mut block[..frames], callback_frames, chunk == 0);
+            let offset = audio_offset_ns((chunk * BLOCK_FRAMES) as u64, self.rate_hz);
+            self.render(
+                &mut block[..frames],
+                callback_frames,
+                chunk == 0,
+                playback_ns.map(|ns| ns.saturating_add(offset)),
+            );
             for (out, frame) in samples.chunks_exact_mut(channels).zip(&block[..frames]) {
                 out[0] = convert(frame[0]);
                 out[1] = convert(frame[1]);
@@ -931,7 +957,7 @@ impl LiveRender {
         if let Some(deck) = &mut self.deck {
             deck.render.receive();
         }
-        self.publish(self.switches.talk.load(Acquire), false);
+        self.publish(self.switches.talk.load(Acquire), false, None);
     }
 
     /// Applies queued commands in order.
@@ -961,8 +987,15 @@ impl LiveRender {
     }
 
     /// Fills at most `BLOCK_FRAMES`. `first` marks the start of a device callback of
-    /// `callback_frames`.
-    fn render(&mut self, out: &mut [[f32; 2]], callback_frames: usize, first: bool) {
+    /// `callback_frames`; `playback_ns` is when the block's first frame plays, if the device
+    /// said so.
+    fn render(
+        &mut self,
+        out: &mut [[f32; 2]],
+        callback_frames: usize,
+        first: bool,
+        playback_ns: Option<i64>,
+    ) {
         out.fill([0.0; 2]);
         let frames = out.len();
 
@@ -970,7 +1003,7 @@ impl LiveRender {
         if self.retired.slots() >= RETIRE_MARGIN {
             self.swap();
         }
-        self.hear(frames, callback_frames, first);
+        let captured_ns = self.hear(frames, callback_frames, first);
         self.route_talk();
         let clock = self.clock();
         self.play_backing(out);
@@ -985,7 +1018,32 @@ impl LiveRender {
             .reduction_db
             .max(self.limiter.take_reduction_db());
         self.sample += frames as u64;
-        self.publish(self.talking, self.talk_held);
+        let measured = self.measure(captured_ns, playback_ns);
+        self.publish(self.talking, self.talk_held, measured);
+    }
+
+    /// Microphone to output time of a block's first input frame, only while one rack has
+    /// steadily played the voice through it.
+    fn measure(&self, captured_ns: Option<i64>, playback_ns: Option<i64>) -> Option<Duration> {
+        let path = playback_ns?.checked_sub(captured_ns?)?;
+        if !(1..=MAX_MIC_PATH_NS).contains(&path) {
+            return None;
+        }
+        let full = |ramp: &Ramp| ramp.value == 1.0 && ramp.left == 0;
+        let rack = if self.talking {
+            (full(&self.talk_out) && full(&self.talk_swap) && self.song_out.silent())
+                .then(|| self.talk.talk().rack.latency_frames())?
+        } else {
+            let rack = &self.song.as_ref()?.song().rack;
+            let heard = self.incoming.is_none()
+                && full(&self.song_in)
+                && full(&self.song_out)
+                && self.talk_out.silent()
+                && !rack.failed();
+            heard.then(|| rack.latency_frames())?
+        };
+        let delay = audio_offset_ns((rack + self.limiter.latency()) as u64, self.rate_hz);
+        Some(Duration::from_nanos(path.saturating_add(delay) as u64))
     }
 
     /// Runs the workers a manual output drives itself.
@@ -1166,6 +1224,7 @@ impl LiveRender {
                 self.retire(Retired::Song(old));
             }
             self.warm = self.song.as_ref().map_or(0, |song| song.latency_frames());
+            self.return_delay = 0;
             self.song_in = Ramp::at(0.0);
             self.song_out = Ramp::at(if self.talking { 0.0 } else { 1.0 });
             self.flushed = true;
@@ -1204,8 +1263,9 @@ impl LiveRender {
         }
     }
 
-    /// Reads the microphone into `buffers.mic`, silent while it is off.
-    fn hear(&mut self, frames: usize, callback_frames: usize, first: bool) {
+    /// Reads the microphone into `buffers.mic`, silent while it is off. Returns when the input
+    /// in the first frame was captured, if the device timed it.
+    fn hear(&mut self, frames: usize, callback_frames: usize, first: bool) -> Option<i64> {
         let db = f32::from_bits(self.switches.mic_gain_db.load(Relaxed));
         let db = if db.is_finite() {
             db.clamp(MIC_GAIN_DB.start, MIC_GAIN_DB.end)
@@ -1217,11 +1277,13 @@ impl LiveRender {
         let mic = &mut self.buffers.mic[..frames];
         mic.fill([0.0; 2]);
         let mut live = false;
+        let mut captured_ns = None;
         if let Some(monitor) = &mut self.monitor
             && let Some(block) = monitor.render(frames, callback_frames, first)
             && let Some(track) = block.track(0)
         {
             live = true;
+            captured_ns = block.captured_ns;
             for (index, frame) in mic.iter_mut().enumerate() {
                 *frame = track.input(index).0;
             }
@@ -1229,6 +1291,7 @@ impl LiveRender {
         #[cfg(test)]
         if let Some(level) = self.test_mic {
             live = true;
+            captured_ns = None;
             mic.fill([level; 2]);
         }
         if self.monitor.is_some() || live {
@@ -1252,6 +1315,7 @@ impl LiveRender {
             *frame = clean(*frame, &mut self.non_finite).map(|sample| sample * gain);
             self.peaks.mic = self.peaks.mic.max(frame[0].abs()).max(frame[1].abs());
         }
+        captured_ns
     }
 
     fn route_talk(&mut self) {
@@ -1261,6 +1325,24 @@ impl LiveRender {
                 .song
                 .as_ref()
                 .is_none_or(|song| self.warm == 0 && !song.song().rack.failed());
+        if !asked
+            && self.talking
+            && usable
+            && self.mic_live
+            && let Some(song) = &self.song
+            && !song.mix().mic_muted
+        {
+            if self.flushed && song.latency_frames() != 0 {
+                self.return_delay = song.latency_frames();
+                self.flushed = false;
+                self.song_in = Ramp::at(1.);
+            }
+            if self.return_delay > 0 {
+                self.talk_held = false;
+                return;
+            }
+        }
+        self.return_delay = 0;
         self.talking = asked || (self.talking && !usable);
         self.talk_held = self.talking && !asked;
         self.talk_out
@@ -1382,6 +1464,7 @@ impl LiveRender {
             self.song_in.apply(voice);
             song.song_mut().rack.process(clock, voice);
             self.warm = self.warm.saturating_sub(frames);
+            self.return_delay = self.return_delay.saturating_sub(frames);
             for (out, &frame) in out.iter_mut().zip(voice.iter()) {
                 let gain = self.song_out.next();
                 let frame = clean(frame, &mut self.non_finite);
@@ -1407,7 +1490,7 @@ impl LiveRender {
         }
     }
 
-    fn publish(&mut self, talk: bool, talk_held: bool) {
+    fn publish(&mut self, talk: bool, talk_held: bool, measured: Option<Duration>) {
         if self.snapshots.is_full() {
             return;
         }
@@ -1446,7 +1529,14 @@ impl LiveRender {
                 mic_muted: !talk && song.is_some_and(|song| song.mix.mic_muted),
                 vocal_failed: song.is_some_and(|song| song.rack.failed()),
                 peaks: std::mem::take(&mut self.peaks),
-                latency: self.limiter.latency() + song.map_or(0, |song| song.rack.latency_frames()),
+                latency: self.limiter.latency()
+                    + if talk {
+                        self.talk.talk().rack.latency_frames()
+                    } else {
+                        song.map_or(0, |song| song.rack.latency_frames())
+                    },
+                measured,
+                bypass: song.map_or(0, |song| song.mix.bypass),
                 underruns: self.underruns,
                 non_finite: self.non_finite,
             })

@@ -22,6 +22,10 @@ struct ManualBackend {
     input_starts: usize,
     output_starts: usize,
     input_open_fails: bool,
+    /// The first output is gone from the system.
+    output_unplugged: bool,
+    /// Every input is gone from the system.
+    inputs_unplugged: bool,
 }
 
 pub(super) fn catalog(rate_hz: u32) -> DeviceCatalog {
@@ -78,6 +82,9 @@ impl InputBackend for ManualBackend {
     type InputStream = Capture;
 
     fn input_catalog(&mut self) -> DeviceCatalog {
+        if self.inputs_unplugged {
+            return DeviceCatalog::default();
+        }
         self.catalog.devices[0]
             .default_rate_hz
             .map_or_else(DeviceCatalog::default, input_catalog)
@@ -88,7 +95,7 @@ impl InputBackend for ManualBackend {
         config: &InputConfig,
         capture: Capture,
     ) -> Result<DeviceStream<Self::InputStream>, cpal::Error> {
-        if self.input_open_fails {
+        if self.input_open_fails || self.inputs_unplugged {
             return Err(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
         }
         self.input_starts += 1;
@@ -107,7 +114,12 @@ impl OutputBackend for ManualBackend {
     type Stream = Renderer;
 
     fn catalog(&mut self) -> DeviceCatalog {
-        self.catalog.clone()
+        let mut catalog = self.catalog.clone();
+        if self.output_unplugged {
+            catalog.devices.remove(0);
+            catalog.default_id = None;
+        }
+        catalog
     }
 
     fn watches_heartbeat(&self) -> bool {
@@ -123,6 +135,9 @@ impl OutputBackend for ManualBackend {
         output: &OutputConfig,
         renderer: Renderer,
     ) -> Result<DeviceStream<Self::Stream>, cpal::Error> {
+        if self.output_unplugged && output.choice.id == self.catalog.devices[0].id {
+            return Err(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        }
         self.output_starts += 1;
         Ok(DeviceStream {
             _stream: renderer,
@@ -174,6 +189,8 @@ impl AudioEngine {
                 input_starts: 0,
                 output_starts: 0,
                 input_open_fails: false,
+                output_unplugged: false,
+                inputs_unplugged: false,
             },
             Arc::clone(&client.signals),
             Arc::clone(&client.latest),
@@ -285,8 +302,8 @@ impl ManualOutput {
         control.observe(&request, None);
     }
 
-    #[cfg(test)]
-    pub(crate) fn disconnect_output(&mut self) {
+    /// The open output stream reports that its device went away.
+    pub fn disconnect_output(&mut self) {
         let control = self.control.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(active) = &control.active {
             active
@@ -295,6 +312,33 @@ impl ManualOutput {
                 .error(cpal::ErrorKind::DeviceNotAvailable);
             active.device._stream.output_fault(false);
         }
+    }
+
+    /// The open input stream reports that its device went away.
+    pub fn disconnect_input(&mut self) {
+        let control = self.control.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(active) = &control.active_input {
+            active.telemetry.error(cpal::ErrorKind::DeviceNotAvailable);
+        }
+    }
+
+    /// Removes or returns the first output in the system's device list, without a stream error.
+    /// The engine sees it on the next device refresh; opening it meanwhile fails.
+    pub fn set_output_plugged(&mut self, plugged: bool) {
+        self.control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .backend
+            .output_unplugged = !plugged;
+    }
+
+    /// Removes or returns every input, like [`Self::set_output_plugged`].
+    pub fn set_inputs_plugged(&mut self, plugged: bool) {
+        self.control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .backend
+            .inputs_unplugged = !plugged;
     }
 
     /// Number of synthetic input streams started over this engine's lifetime.

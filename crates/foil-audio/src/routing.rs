@@ -907,6 +907,8 @@ impl Processing {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChainRole {
     Insert,
+    /// Unlike a production insert, a failed vocal rack must not pass dry microphone audio.
+    LiveVocal,
     Return,
     Instrument,
 }

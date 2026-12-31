@@ -147,7 +147,14 @@ impl FoilApp {
             ),
         };
         let open_review = state.review.is_some() && !state.disclose;
-        let mut body = column().min_w_0().w_full().p_3().gap_2();
+        let mut body = column()
+            .min_w_0()
+            .w_full()
+            .pl_3()
+            // As wide as the scrollbar, so that it covers nothing.
+            .pr_4()
+            .py_3()
+            .gap_2();
         if let Some(notice) = &state.notice {
             body = body.child(status("assistant-notice", notice.render(cx), p));
         }

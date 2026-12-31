@@ -188,6 +188,68 @@ fn save_retires_recovery_and_late_work() {
     assert!(file.recovery().unwrap().is_none());
     assert_eq!(LiveFile::open(file.path()).unwrap().1.name(), "Final");
 }
+/// Rewrites a saved manifest without pitch correction as version 1 had it.
+fn downgrade(path: &std::path::Path) -> Vec<u8> {
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    value["format_version"] = 1.into();
+    for song in value["songs"].as_array_mut().unwrap() {
+        let preset = song["preset"].as_object_mut().unwrap();
+        preset.remove("pitch_engine").unwrap();
+        for scene in preset["scenes"].as_array_mut().unwrap() {
+            scene.as_object_mut().unwrap().remove("pitch").unwrap();
+        }
+    }
+    let bytes = serde_json::to_vec(&value).unwrap();
+    fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+fn version(bytes: &[u8]) -> u64 {
+    let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    value["format_version"].as_u64().unwrap()
+}
+
+#[test]
+fn version_1_is_rewritten_only_by_saving() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut set = LiveSet::new("Set").unwrap();
+    let mut file = LiveFile::create(&dir.path().join("Set"), &set).unwrap();
+    set.execute(LiveChange::Add(vec![song("A")])).unwrap();
+    file.save(&set).unwrap();
+    let path = file.path().to_owned();
+    drop(file);
+    let old = downgrade(&path);
+    let (mut file, mut read) = LiveFile::open(&path).unwrap();
+    assert_eq!(read.revision(), 0);
+    assert_eq!(fs::read(&path).unwrap(), old);
+    read.execute(LiveChange::Rename("Draft".into())).unwrap();
+    file.save_recovery(&read).unwrap();
+    let recovery = file.recovery().unwrap().unwrap();
+    assert!(recovery.matches_base);
+    assert_eq!(recovery.draft.songs(), read.songs());
+    // The recovery copy has a 48-byte header before the manifest.
+    let copy = fs::read(path.with_file_name("Set.foil-live-recovery")).unwrap();
+    assert_eq!(version(&copy[48..]), 2);
+    file.save(&read).unwrap();
+    assert_eq!(version(&fs::read(&path).unwrap()), 2);
+}
+
+#[test]
+fn version_1_saves_as_version_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let set = LiveSet::new("Set").unwrap();
+    let file = LiveFile::create(&dir.path().join("Set"), &set).unwrap();
+    let path = file.path().to_owned();
+    drop(file);
+    let old = downgrade(&path);
+    let (file, read) = LiveFile::open(&path).unwrap();
+    let copy = file
+        .save_as(&dir.path().join("Copy"), &read, &|| false)
+        .unwrap();
+    assert_eq!(version(&fs::read(copy.path()).unwrap()), 2);
+    assert_eq!(fs::read(&path).unwrap(), old);
+}
+
 #[test]
 fn unsafe_destination_and_corrupt_manifest_are_not_rewritten() {
     let dir = tempfile::tempdir().unwrap();
@@ -202,7 +264,7 @@ fn unsafe_destination_and_corrupt_manifest_are_not_rewritten() {
     let path = file.path().to_owned();
     drop(file);
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    value["format_version"] = 2.into();
+    value["format_version"] = 3.into();
     for bytes in [serde_json::to_vec(&value).unwrap(), b"{".to_vec()] {
         fs::write(&path, &bytes).unwrap();
         assert!(LiveFile::open(&path).is_err());

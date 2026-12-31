@@ -1,5 +1,6 @@
-//! The `.foil-live` manifest, format version 1.
+//! The `.foil-live` manifest, format version 2.
 //!
+//! Version 1 has no pitch fields: it reads as no engine and every scene's default settings.
 //! Every value read is checked here or by the model before a [`LiveSet`] exists.
 
 use std::{
@@ -7,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use super::LiveStorageError::{self, Invalid};
@@ -15,8 +16,8 @@ use crate::session::{
     effects::BuiltInEffect,
     live::{
         Analysis, BeatMap, KeyMode, LiveMedia, LiveSet, LiveSong, MAX_SONGS, MediaDigest,
-        MediaKind, Meter, RackSlot, Scene, SceneId, SlotId, SongId, SongKey, SongPreset,
-        TalkPreset, VocalPreset,
+        MediaKind, Meter, PitchBinding, PitchControl, PitchEngine, PitchSettings, RackSlot, Scene,
+        SceneId, SlotId, SongId, SongKey, SongPreset, TalkPreset, VocalPreset,
     },
     routing::{AuKey, PluginKey, PluginState, Vst3Class},
     storage::{MAX_PROJECT_BYTES, fx::EncodedState},
@@ -24,7 +25,9 @@ use crate::session::{
 use crate::time::Time;
 
 const FORMAT: &str = "foil-live";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
+/// The last format without pitch correction.
+const UNTUNED_VERSION: u32 = 1;
 
 /// Read first, so that a newer format is refused before its fields are.
 #[derive(Deserialize)]
@@ -121,6 +124,9 @@ struct PresetEntry {
     delay: Vec<(u64, f64)>,
     initial_scene: Uuid,
     scenes: Vec<SceneEntry>,
+    /// Absent in version 1 and required from version 2.
+    #[serde(default, deserialize_with = "present")]
+    pitch_engine: Option<EngineEntry>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,6 +141,41 @@ struct SceneEntry {
     reverb_send_db: f32,
     delay_send_db: f32,
     bypassed: Vec<Uuid>,
+    /// Absent in version 1 and required from version 2.
+    #[serde(default, deserialize_with = "present")]
+    pitch: Option<PitchSettings>,
+}
+
+/// The variants without data are empty so that stray fields on them are refused.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum EngineEntry {
+    None {},
+    BuiltIn {},
+    External {
+        slot: Uuid,
+        bindings: Vec<BindingEntry>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindingEntry {
+    control: PitchControl,
+    address: u64,
+    minimum: f64,
+    maximum: f64,
+    /// `null` for a continuous parameter, but never left out.
+    #[serde(deserialize_with = "Option::deserialize")]
+    step: Option<f64>,
+    values: Vec<Option<f64>>,
+}
+
+/// Reads a field that may be absent but not `null`.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -212,7 +253,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<LiveSet, LiveStorageError> {
         return Err(Invalid);
     }
     let header: Header = serde_json::from_slice(bytes)?;
-    if header.format != FORMAT || header.format_version != FORMAT_VERSION {
+    if header.format != FORMAT || !matches!(header.format_version, UNTUNED_VERSION | FORMAT_VERSION)
+    {
         return Err(Invalid);
     }
     let manifest: Manifest = serde_json::from_slice(bytes)?;
@@ -227,6 +269,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<LiveSet, LiveStorageError> {
             return Err(Invalid);
         }
     }
+    let tuned = header.format_version == FORMAT_VERSION;
     let mut used = BTreeSet::new();
     let songs = manifest
         .songs
@@ -242,7 +285,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<LiveSet, LiveStorageError> {
                 song.semitones,
                 song.loop_ticks
                     .map(|(start, end)| Time::from_ticks(start)..Time::from_ticks(end)),
-                read_preset(song.preset)?,
+                read_preset(song.preset, tuned)?,
             )?)
         })
         .collect::<Result<Vec<_>, LiveStorageError>>()?;
@@ -341,11 +384,18 @@ fn song_entry(song: &LiveSong) -> SongEntry {
             delay: preset.delay().own().to_vec(),
             initial_scene: preset.initial_scene().0,
             scenes: preset.scenes().iter().map(scene_entry).collect(),
+            pitch_engine: Some(engine_entry(preset.pitch())),
         },
     }
 }
 
-fn read_preset(entry: PresetEntry) -> Result<SongPreset, LiveStorageError> {
+/// `tuned` says that the format carries the pitch fields, which must then all be there.
+fn read_preset(entry: PresetEntry, tuned: bool) -> Result<SongPreset, LiveStorageError> {
+    let pitch = match (tuned, entry.pitch_engine) {
+        (true, Some(engine)) => read_engine(engine)?,
+        (false, None) => PitchEngine::None,
+        _ => return Err(Invalid),
+    };
     let space = |effect: BuiltInEffect, values: Vec<(u64, f64)>| {
         PluginState::new(PluginKey::BuiltIn(effect), effect.name(), Arc::default())
             .with_own(values.into())
@@ -358,9 +408,55 @@ fn read_preset(entry: PresetEntry) -> Result<SongPreset, LiveStorageError> {
         entry
             .scenes
             .into_iter()
-            .map(read_scene)
+            .map(|scene| read_scene(scene, tuned))
             .collect::<Result<_, _>>()?,
-    )?)
+    )?
+    .with_pitch(pitch)?)
+}
+
+fn engine_entry(engine: &PitchEngine) -> EngineEntry {
+    match engine {
+        PitchEngine::None => EngineEntry::None {},
+        PitchEngine::BuiltIn => EngineEntry::BuiltIn {},
+        PitchEngine::External { slot, bindings } => EngineEntry::External {
+            slot: slot.0,
+            bindings: bindings
+                .iter()
+                .map(|binding| BindingEntry {
+                    control: binding.control(),
+                    address: binding.address(),
+                    minimum: binding.minimum(),
+                    maximum: binding.maximum(),
+                    step: binding.step(),
+                    values: binding.values().to_vec(),
+                })
+                .collect(),
+        },
+    }
+}
+
+fn read_engine(entry: EngineEntry) -> Result<PitchEngine, LiveStorageError> {
+    Ok(match entry {
+        EngineEntry::None {} => PitchEngine::None,
+        EngineEntry::BuiltIn {} => PitchEngine::BuiltIn,
+        EngineEntry::External { slot, bindings } => PitchEngine::External {
+            slot: SlotId(slot),
+            bindings: bindings
+                .into_iter()
+                .map(|binding| {
+                    PitchBinding::new(
+                        binding.control,
+                        binding.address,
+                        binding.minimum,
+                        binding.maximum,
+                        binding.step,
+                        binding.values,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .into(),
+        },
+    })
 }
 
 fn scene_entry(scene: &Scene) -> SceneEntry {
@@ -374,10 +470,16 @@ fn scene_entry(scene: &Scene) -> SceneEntry {
         reverb_send_db: scene.reverb_send_db,
         delay_send_db: scene.delay_send_db,
         bypassed: scene.bypassed.iter().map(|slot| slot.0).collect(),
+        pitch: Some(scene.pitch),
     }
 }
 
-fn read_scene(entry: SceneEntry) -> Result<Scene, LiveStorageError> {
+fn read_scene(entry: SceneEntry, tuned: bool) -> Result<Scene, LiveStorageError> {
+    let pitch = match (tuned, entry.pitch) {
+        (true, Some(pitch)) => pitch,
+        (false, None) => PitchSettings::default(),
+        _ => return Err(Invalid),
+    };
     let count = entry.bypassed.len();
     let bypassed: BTreeSet<SlotId> = entry.bypassed.into_iter().map(SlotId).collect();
     if bypassed.len() != count {
@@ -393,6 +495,7 @@ fn read_scene(entry: SceneEntry) -> Result<Scene, LiveStorageError> {
         reverb_send_db: entry.reverb_send_db,
         delay_send_db: entry.delay_send_db,
         bypassed,
+        pitch,
     })
 }
 
@@ -537,6 +640,18 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::session::live::{PitchRange, PitchScale, ScaleKind, VibratoShape};
+
+    fn binding(
+        control: &str,
+        address: u64,
+        maximum: f64,
+        step: Option<f64>,
+        values: Vec<Option<f64>>,
+    ) -> PitchBinding {
+        let control = serde_json::from_value(json!(control)).unwrap();
+        PitchBinding::new(control, address, 0., maximum, step, values).unwrap()
+    }
 
     /// Two songs on one file, a repeat, a scene bypass and one slot of every kind.
     fn set() -> LiveSet {
@@ -587,6 +702,38 @@ mod tests {
         scene.mic_db = -3.3;
         scene.reverb_send_db = -12.;
         scene.bypassed.insert(inserts[1].id);
+        scene.pitch.enabled = true;
+        scene.pitch.scale = PitchScale::Manual {
+            root: 2,
+            scale: ScaleKind::Major,
+        };
+        scene.pitch.range = PitchRange::High;
+        scene.pitch.reference_tenths_hz = 4421;
+        scene.pitch.retune_ms = 0;
+        scene.pitch.natural_vibrato = -40;
+        scene.pitch.vibrato.shape = VibratoShape::Saw;
+        scene.pitch.vibrato.delay_ms = 1200;
+        let external_engine = PitchEngine::External {
+            slot: inserts[2].id,
+            bindings: vec![
+                binding(
+                    "root",
+                    10,
+                    11.,
+                    Some(1.),
+                    (0..12).map(|value| Some(f64::from(value))).collect(),
+                ),
+                binding(
+                    "scale",
+                    11,
+                    4.,
+                    Some(1.),
+                    vec![Some(0.), Some(1.), None, None, Some(4.)],
+                ),
+                binding("retune_ms", 12, 1., None, vec![Some(1.), Some(0.)]),
+            ]
+            .into(),
+        };
         let preset = SongPreset::new(
             inserts,
             BuiltInEffect::Reverb.unit(),
@@ -594,10 +741,15 @@ mod tests {
             scene.id,
             vec![scene],
         )
+        .unwrap()
+        .with_pitch(external_engine)
         .unwrap();
         let other = {
             let mut scene = Scene::new("Chorus").unwrap();
             scene.mic_db = 2.;
+            scene.pitch.include = 1 << 1;
+            scene.pitch.remove = 1 << 4;
+            scene.pitch.bypass = 1 << 7;
             SongPreset::new(
                 vec![RackSlot::built_in(BuiltInEffect::DeEsser).unwrap()],
                 BuiltInEffect::Reverb.unit(),
@@ -605,6 +757,8 @@ mod tests {
                 scene.id,
                 vec![scene],
             )
+            .unwrap()
+            .with_pitch(PitchEngine::BuiltIn)
             .unwrap()
         };
         let song = |name, semitones, range, preset| {
@@ -655,12 +809,132 @@ mod tests {
         ));
     }
 
+    /// What version 1 wrote for the same set.
+    fn untuned(mut manifest: Value) -> Value {
+        manifest["format_version"] = json!(1);
+        for song in manifest["songs"].as_array_mut().unwrap() {
+            let preset = song["preset"].as_object_mut().unwrap();
+            preset.remove("pitch_engine").unwrap();
+            for scene in preset["scenes"].as_array_mut().unwrap() {
+                scene.as_object_mut().unwrap().remove("pitch").unwrap();
+            }
+        }
+        manifest
+    }
+
+    #[test]
+    fn version_1_reads_without_pitch_correction() {
+        let read = decode(&serde_json::to_vec(&untuned(manifest())).unwrap()).unwrap();
+        for song in read.songs() {
+            assert_eq!(*song.preset().pitch(), PitchEngine::None);
+            for scene in song.preset().scenes() {
+                assert_eq!(scene.pitch, PitchSettings::default());
+            }
+        }
+        assert_eq!(read.revision(), 0);
+        let written: Value = serde_json::from_slice(&encode(&read).unwrap()).unwrap();
+        assert_eq!(written["format_version"], 2);
+        assert_eq!(
+            written["songs"][0]["preset"]["pitch_engine"]["kind"],
+            "none"
+        );
+    }
+
     #[test]
     fn malformed_manifests_are_refused() {
         type Damage = fn(&mut Value);
         let cases: &[(&str, Damage)] = &[
             ("other format", |v| v["format"] = json!("foil")),
-            ("newer version", |v| v["format_version"] = json!(2)),
+            ("newer version", |v| v["format_version"] = json!(3)),
+            ("pitch fields in version 1", |v| {
+                v["format_version"] = json!(1)
+            }),
+            ("missing engine", |v| {
+                let preset = v["songs"][0]["preset"].as_object_mut().unwrap();
+                preset.remove("pitch_engine");
+            }),
+            ("null engine", |v| {
+                v["songs"][0]["preset"]["pitch_engine"] = json!(null)
+            }),
+            ("unknown engine", |v| {
+                v["songs"][1]["preset"]["pitch_engine"]["kind"] = json!("cloud")
+            }),
+            ("field on a built-in engine", |v| {
+                v["songs"][1]["preset"]["pitch_engine"]["slot"] = json!(Uuid::new_v4())
+            }),
+            ("missing scene pitch", |v| {
+                let scene = v["songs"][0]["preset"]["scenes"][0].as_object_mut();
+                scene.unwrap().remove("pitch");
+            }),
+            ("null scene pitch", |v| {
+                v["songs"][0]["preset"]["scenes"][0]["pitch"] = json!(null)
+            }),
+            ("unknown pitch field", |v| {
+                v["songs"][0]["preset"]["scenes"][0]["pitch"]["formant"] = json!(1)
+            }),
+            ("missing pitch field", |v| {
+                let pitch = v["songs"][0]["preset"]["scenes"][0]["pitch"].as_object_mut();
+                pitch.unwrap().remove("amount");
+            }),
+            ("unknown vibrato shape", |v| {
+                v["songs"][0]["preset"]["scenes"][0]["pitch"]["vibrato"]["shape"] = json!("noise")
+            }),
+            ("field on a scale without one", |v| {
+                v["songs"][1]["preset"]["scenes"][0]["pitch"]["scale"]["root"] = json!(3)
+            }),
+            ("amount", |v| {
+                v["songs"][0]["preset"]["scenes"][0]["pitch"]["amount"] = json!(101)
+            }),
+            ("reference", |v| {
+                v["songs"][0]["preset"]["scenes"][0]["pitch"]["reference_tenths_hz"] = json!(3999)
+            }),
+            ("manual root", |v| {
+                v["songs"][0]["preset"]["scenes"][0]["pitch"]["scale"]["root"] = json!(12)
+            }),
+            ("mask above the octave", |v| {
+                v["songs"][1]["preset"]["scenes"][0]["pitch"]["include"] = json!(1 << 12)
+            }),
+            ("overlapping masks", |v| {
+                v["songs"][1]["preset"]["scenes"][0]["pitch"]["include"] = json!(1 << 4)
+            }),
+            ("ghost engine slot", |v| {
+                v["songs"][0]["preset"]["pitch_engine"]["slot"] = json!(Uuid::new_v4())
+            }),
+            ("built-in engine slot", |v| {
+                v["songs"][0]["preset"]["pitch_engine"]["slot"] =
+                    v["songs"][0]["preset"]["inserts"][0]["id"].clone()
+            }),
+            ("bypassed engine slot", |v| {
+                v["songs"][0]["preset"]["pitch_engine"]["slot"] =
+                    v["songs"][0]["preset"]["inserts"][1]["id"].clone()
+            }),
+            ("duplicate address", |v| {
+                v["songs"][0]["preset"]["pitch_engine"]["bindings"][2]["address"] = json!(10)
+            }),
+            ("duplicate control", |v| {
+                let bindings = &mut v["songs"][0]["preset"]["pitch_engine"]["bindings"];
+                let mut copy = bindings[2].clone();
+                copy["address"] = json!(99);
+                bindings.as_array_mut().unwrap().push(copy);
+            }),
+            ("root without scale", |v| {
+                let bindings = &mut v["songs"][0]["preset"]["pitch_engine"]["bindings"];
+                bindings.as_array_mut().unwrap().remove(1);
+            }),
+            ("empty binding range", |v| {
+                v["songs"][0]["preset"]["pitch_engine"]["bindings"][2]["maximum"] = json!(0)
+            }),
+            ("binding step", |v| {
+                v["songs"][0]["preset"]["pitch_engine"]["bindings"][0]["step"] = json!(0)
+            }),
+            ("missing binding step", |v| {
+                let binding =
+                    v["songs"][0]["preset"]["pitch_engine"]["bindings"][2].as_object_mut();
+                binding.unwrap().remove("step");
+            }),
+            ("value outside the binding", |v| {
+                v["songs"][0]["preset"]["pitch_engine"]["bindings"][2]["values"][0] = json!(2)
+            }),
             ("unknown field", |v| v["device"] = json!("mic")),
             ("unknown song field", |v| {
                 v["songs"][0]["playing"] = json!(true)

@@ -17,6 +17,8 @@ use super::{
 use crate::time::{TICKS_PER_SECOND, Time};
 
 mod beats;
+mod pitch;
+pub use pitch::*;
 #[cfg(test)]
 mod tests;
 
@@ -325,6 +327,7 @@ pub struct Scene {
     pub reverb_send_db: f32,
     pub delay_send_db: f32,
     pub bypassed: BTreeSet<SlotId>,
+    pub pitch: PitchSettings,
 }
 
 impl Scene {
@@ -340,12 +343,14 @@ impl Scene {
             reverb_send_db: SEND_SILENCE_DB,
             delay_send_db: SEND_SILENCE_DB,
             bypassed: BTreeSet::new(),
+            pitch: PitchSettings::default(),
         })
     }
 
     fn validate(&self) -> Result<(), LiveError> {
         let send = |db: f32| db == SEND_SILENCE_DB || (MIN_GAIN_DB..=MAX_SEND_DB).contains(&db);
         check_name(&self.name)?;
+        self.pitch.validate()?;
         if gain(self.mic_db)
             && gain(self.backing_db)
             && send(self.reverb_send_db)
@@ -369,6 +374,7 @@ pub struct SongPreset(Arc<SongData>);
 
 #[derive(Debug, Clone, PartialEq)]
 struct SongData {
+    pitch: PitchEngine,
     inserts: Vec<RackSlot>,
     reverb: PluginState,
     delay: PluginState,
@@ -419,6 +425,7 @@ impl SongPreset {
             return Err(LiveError::InvalidScene);
         }
         Ok(Self(Arc::new(SongData {
+            pitch: PitchEngine::None,
             inserts,
             reverb,
             delay,
@@ -429,6 +436,34 @@ impl SongPreset {
 
     pub fn inserts(&self) -> &[RackSlot] {
         &self.0.inserts
+    }
+
+    pub fn pitch(&self) -> &PitchEngine {
+        &self.0.pitch
+    }
+
+    /// Restore an already consistent snapshot, never repair malformed saved scenes.
+    pub fn with_pitch(mut self, pitch: PitchEngine) -> Result<Self, LiveError> {
+        pitch.validate(self.inserts(), self.scenes())?;
+        Arc::make_mut(&mut self.0).pitch = pitch;
+        Ok(self)
+    }
+
+    /// Transfer ownership of the wet switch only when changing processors.
+    pub fn switch_pitch(mut self, pitch: PitchEngine) -> Result<Self, LiveError> {
+        let old = self.pitch().slot();
+        let new = pitch.slot();
+        if old != new
+            || (matches!(self.pitch(), PitchEngine::None) && matches!(pitch, PitchEngine::BuiltIn))
+        {
+            for scene in &mut Arc::make_mut(&mut self.0).scenes {
+                if let Some(slot) = old {
+                    scene.bypassed.insert(slot);
+                }
+                scene.pitch.enabled = new.is_some_and(|slot| !scene.bypassed.remove(&slot));
+            }
+        }
+        self.with_pitch(pitch)
     }
 
     pub fn reverb(&self) -> &PluginState {
@@ -458,6 +493,9 @@ impl SongPreset {
         if data.inserts.len() == self.0.inserts.len() {
             return Err(LiveError::InvalidSlot);
         }
+        if data.pitch.slot() == Some(id) {
+            data.pitch = PitchEngine::None;
+        }
         for scene in &mut data.scenes {
             scene.bypassed.remove(&id);
         }
@@ -469,6 +507,7 @@ impl Default for SongPreset {
     fn default() -> Self {
         let scene = Scene::new(DEFAULT_SCENE_NAME).expect("a valid name");
         Self(Arc::new(SongData {
+            pitch: PitchEngine::None,
             inserts: Vec::new(),
             reverb: BuiltInEffect::Reverb.unit(),
             delay: BuiltInEffect::Delay.unit(),

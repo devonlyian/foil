@@ -12,12 +12,14 @@ use foil_project::{
 use gpui_kit::{
     base::TestSupportExt,
     component::{
-        Disableable, Selectable, Sizable,
+        ActiveTheme, Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         input::Textarea,
         menu::{DropdownMenu, PopupMenuItem},
         scroll::ScrollableElement,
+        text::{MarkdownExtensions, TextView, TextViewStyle},
+        tooltip::Tooltip,
     },
     prelude::*,
     *,
@@ -34,7 +36,7 @@ use crate::{
     editor::piano::pitch_name,
     messages::{self, Locale, Message, assistant as m},
     output::choice_button,
-    theme::{Palette, palette},
+    theme::{BROWSER_TITLE_SIZE, Palette, VALUE_SIZE, palette},
 };
 
 pub(super) fn caption(text: impl Into<SharedString>, p: Palette) -> Div {
@@ -43,6 +45,43 @@ pub(super) fn caption(text: impl Into<SharedString>, p: Palette) -> Div {
         .text_xs()
         .text_color(p.secondary)
         .child(text.into())
+}
+
+/// Ends every line with a hard break: Markdown would join lines that a model only wrapped.
+pub(super) fn markdown_lines(text: &str) -> SharedString {
+    text.lines().collect::<Vec<_>>().join("  \n").into()
+}
+
+fn is_web(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+    })
+}
+
+/// Markdown from a model or another app. It can’t load anything by being shown, and only a
+/// click on a web link leaves Foil.
+fn explanation(id: impl Into<ElementId>, text: SharedString, cx: &App) -> impl IntoElement {
+    let rem = cx.theme().font_size;
+    let style = TextViewStyle::default().heading_font_size(move |level, _| {
+        let size = if level <= 2 {
+            BROWSER_TITLE_SIZE
+        } else {
+            VALUE_SIZE
+        };
+        size.to_pixels(rem)
+    });
+    div().id(id).test_support().min_w_0().child(
+        TextView::markdown("markdown", text)
+            .style(style)
+            .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+            .image_source(|_| {
+                ImageSource::from(|_: &mut Window, _: &mut App| {
+                    Some(Err(ImageCacheError::Asset("images are not loaded".into())))
+                })
+            })
+            .link(|link, _| is_web(&link.url).then(|| link.clone()))
+            .link_tooltip(|url, window, cx| Tooltip::new(url.clone()).build(window, cx)),
+    )
 }
 
 pub(super) fn status(
@@ -155,7 +194,11 @@ impl FoilApp {
                         .test_support()
                         .aria_label(title),
                 )
-                .child(review.explanation().clone());
+                .child(explanation(
+                    "assistant-review-text",
+                    review.explanation().clone(),
+                    cx,
+                ));
         }
         if state.disclose {
             body = body.child(self.assistant_disclosure(p, cx));
@@ -179,7 +222,7 @@ impl FoilApp {
                 p,
             ));
         }
-        for exchange in state.conversation.iter().rev() {
+        for (ix, exchange) in state.conversation.iter().enumerate().rev() {
             let reply = exchange
                 .reply
                 .as_ref()
@@ -200,7 +243,7 @@ impl FoilApp {
                     .when_some(reply, |panel, reply| {
                         panel
                             .child(caption(m::EXPLANATION.text(cx), p))
-                            .child(reply)
+                            .child(explanation(("assistant-reply", ix), reply, cx))
                     }),
             );
         }

@@ -25,7 +25,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Authority, Base, PendingReview, Publishing, Route, scope::music_at};
+use super::{
+    Authority, Base, PendingReview, Publishing, Route, scope::music_at, view::markdown_lines,
+};
 use crate::{
     arrange::FoilApp,
     layout::Side,
@@ -507,7 +509,7 @@ impl FoilApp {
                 author: ApprovalAuthor::new(client.clone(), EXTERNAL_PROVIDER, protocol),
             },
             checkpoint,
-            summary.into(),
+            markdown_lines(&summary),
             None,
         );
         let changes = review.count();

@@ -789,6 +789,55 @@ async fn assistant_sends_only_verified_scoped_reads_back_to_the_same_model(
 }
 
 #[gpui_kit::test]
+async fn assistant_replies_load_no_images_and_open_only_web_links(cx: &mut TestAppContext) {
+    use gpui_kit::http_client::FakeHttpClient;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let fetched = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&fetched);
+    let client = FakeHttpClient::create(move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+        async { Err(std::io::Error::other("no network").into()) }
+    });
+    cx.update(|cx| cx.set_http_client(client));
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::start();
+    fixture.configure(dir.path(), cx);
+    let (handle, view, _) = open(cx).await;
+    add_fixture_tracks(cx, handle, &view);
+    let ask = foil_ai::tools::PermissionMode::Ask as usize;
+    disclose(cx, handle, &view, ask, "Where can I read more?");
+    send(cx, handle);
+    // One line each, which Markdown alone would join.
+    fixture.receive(cx, handle).await.reply(json!({
+        "role": "assistant",
+        "content": "[local](file:///etc/hosts)\n\
+            ![cover](https://example.com/cover.png)\n\
+            [guide](https://example.com/guide)",
+    }));
+    wait_for_status(cx, handle, "Ready").await;
+
+    let reply = ElementId::from(("assistant-reply", 0_usize));
+    let bottom = act(cx, handle, |w, cx| {
+        reveal(w, reply.clone(), cx);
+        w.click_at(reply.clone(), point(px(8.), px(8.)), cx);
+        w.find(reply.clone()).bounds().size.height - px(8.)
+    });
+    assert_eq!(cx.opened_url(), None);
+    act(cx, handle, |w, cx| {
+        w.click_at(reply, point(px(8.), bottom), cx)
+    });
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://example.com/guide")
+    );
+    assert_eq!(fetched.load(Ordering::Relaxed), 0);
+}
+
+#[gpui_kit::test]
 async fn assistant_never_calls_a_provider_when_the_before_agent_checkpoint_cannot_publish(
     cx: &mut TestAppContext,
 ) {

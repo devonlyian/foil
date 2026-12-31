@@ -208,7 +208,7 @@ async fn assistant_measures_only_the_loop_of_the_mix(cx: &mut TestAppContext) {
     act(cx, handle, |w, cx| {
         reveal(w, "assistant-mix-range", cx);
         w.click("assistant-mix-range", cx);
-        w.press("down", cx);
+        w.press("home", cx);
         w.press("down", cx);
         w.press("enter", cx);
     });

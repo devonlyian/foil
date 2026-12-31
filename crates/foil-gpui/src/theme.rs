@@ -14,9 +14,8 @@ use foil_project::session::ChannelId;
 use foil_registry::packs::Colors;
 
 const BASE_SIZE: f32 = 16.;
-pub(crate) const BODY: &str = "Geist";
+pub(crate) const BODY: &str = "Pretendard";
 pub(crate) const TITLE: &str = "Plus Jakarta Sans";
-pub(crate) const KOREAN: &str = "Wanted Sans";
 pub(crate) const MONO: &str = "JetBrains Mono";
 
 // Text sizes measured from Studio Pro 8.1.1 (ink heights of Hangul and Latin digits at 2x).
@@ -44,8 +43,9 @@ pub(crate) const fn unit(n: f32) -> Rems {
 }
 
 pub(crate) fn body_font() -> Font {
+    // Text that changes only the family inherits this: the title and mono faces have no Korean.
     static FALLBACKS: LazyLock<FontFallbacks> =
-        LazyLock::new(|| FontFallbacks::from_fonts(vec![KOREAN.to_owned()]));
+        LazyLock::new(|| FontFallbacks::from_fonts(vec![BODY.to_owned()]));
     Font {
         fallbacks: Some(FALLBACKS.clone()),
         ..font(BODY)
@@ -63,30 +63,28 @@ pub(crate) fn numeric_font() -> Font {
     }
 }
 
+// macOS picks a weight by file and never moves the axis of a variable font, so the face that
+// appears in several weights has a file for each.
 const FONT_ASSETS: &[(&str, &[u8])] = &[
     (
         "PlusJakartaSans[wght].ttf",
         include_bytes!("../assets/fonts/plusjakartasans/PlusJakartaSans[wght].ttf"),
     ),
     (
-        "Geist[wght].ttf",
-        include_bytes!("../assets/fonts/geist/Geist[wght].ttf"),
-    ),
-    (
         "JetBrainsMono[wght].ttf",
         include_bytes!("../assets/fonts/jetbrainsmono/JetBrainsMono[wght].ttf"),
     ),
     (
-        "WantedSans-Regular.ttf",
-        include_bytes!("../assets/fonts/wanted-sans/WantedSans-Regular.ttf"),
+        "Pretendard-Regular.otf",
+        include_bytes!("../assets/fonts/pretendard/Pretendard-Regular.otf"),
     ),
     (
-        "WantedSans-Medium.ttf",
-        include_bytes!("../assets/fonts/wanted-sans/WantedSans-Medium.ttf"),
+        "Pretendard-Medium.otf",
+        include_bytes!("../assets/fonts/pretendard/Pretendard-Medium.otf"),
     ),
     (
-        "WantedSans-SemiBold.ttf",
-        include_bytes!("../assets/fonts/wanted-sans/WantedSans-SemiBold.ttf"),
+        "Pretendard-SemiBold.otf",
+        include_bytes!("../assets/fonts/pretendard/Pretendard-SemiBold.otf"),
     ),
 ];
 

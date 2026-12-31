@@ -13,7 +13,7 @@ use crate::{
     arrange::{FoilApp, button, column, row, text_input},
     layout::{Layout, Side},
     messages::{self, comparison as m},
-    theme::{BODY_SIZE, KOREAN, MONO, Palette, palette, unit},
+    theme::{BODY_SIZE, MONO, Palette, palette, unit},
     timeline::{AxisScale, TimeAxis},
 };
 
@@ -153,12 +153,7 @@ impl FoilApp {
                                     .child(heading(m::PROPOSAL.text(cx)))
                                     .child(muted(m::SCOPE.text(cx), p)),
                             )
-                            .child(
-                                div()
-                                    .font_family(KOREAN)
-                                    .text_size(BODY_SIZE)
-                                    .child(REQUEST),
-                            )
+                            .child(div().text_size(BODY_SIZE).child(REQUEST))
                             .child(
                                 div()
                                     .font_family(MONO)

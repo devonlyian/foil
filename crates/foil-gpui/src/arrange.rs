@@ -32,7 +32,7 @@ use crate::{
         AddAudioTrack, ApplyRecordingSetup, CancelRecordingSetup, RecordingSetup, RecordingState,
         StartRecording, ToggleClick,
     },
-    theme::{self, KOREAN, Palette, TITLE, palette, unit},
+    theme::{self, Palette, TITLE, palette, unit},
     timeline::Timeline,
     transport::{LoopWholeSong, ReturnToZero, SetLoopEnd, SetLoopStart, ToggleLoop, Transport},
     waveforms::Waveforms,
@@ -2364,17 +2364,15 @@ impl FoilApp {
                     .child("Foil"),
             )
             .when(self.session.is_demo(), |r| {
-                r.child(div().font_family(KOREAN).text_sm().child(SONG))
-                    .child(BRANCH)
-                    .child(
-                        div()
-                            .text_color(p.secondary)
-                            .child(if self.session.dirty() {
-                                m::DIRTY.text(cx)
-                            } else {
-                                m::SAVED.text(cx)
-                            }),
-                    )
+                r.child(div().text_sm().child(SONG)).child(BRANCH).child(
+                    div()
+                        .text_color(p.secondary)
+                        .child(if self.session.dirty() {
+                            m::DIRTY.text(cx)
+                        } else {
+                            m::SAVED.text(cx)
+                        }),
+                )
             })
             .when(!self.session.is_demo(), |r| {
                 let branch = self.version_branch_name();

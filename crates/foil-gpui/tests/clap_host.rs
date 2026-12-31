@@ -1930,3 +1930,53 @@ fn live_rack_over_the_latency_budget_names_each_slot_and_is_refused() {
     assert_eq!(slots.iter().map(|(id, _)| *id).collect::<Vec<_>>(), inserts);
     assert!(slots.iter().all(|&(_, frames)| frames >= 480));
 }
+
+#[test]
+fn live_five_clap_inserts_play_in_series_within_the_budget() {
+    setup();
+    let gains = [0.9_f32, 0.8, 0.7, 0.6, 0.5];
+    let inserts = gains.map(|gain| {
+        let state = gain_state(gain.into(), 0.);
+        PluginState::new(key(GAIN, "1.2.3"), "Gain", state)
+    });
+    live_rig::check_series(inserts.into(), gains);
+}
+
+/// Five hosts take 1,280 frames in blocks of 128 and the limiter 107, which leaves 53 of the
+/// 1,440 in 30 ms for what all the plug-ins report together.
+#[test]
+fn live_five_inserts_fit_30_ms_with_53_reported_frames_at_48_khz_and_not_at_44_1_khz() {
+    setup();
+    let prepare = |latency: [f64; 5], rate_hz| {
+        let inserts = latency
+            .map(|latency| PluginState::new(key(GAIN, "1.2.3"), "Gain", gain_state(1., latency)));
+        PreparedSong::prepare(
+            &live_rig::song(inserts.into()),
+            1,
+            rate_hz,
+            live_rig::QUANTUM,
+            true,
+            &[],
+            &plugin::Cancellation::default(),
+        )
+    };
+    let within = prepare([11., 11., 11., 11., 9.], 48_000).unwrap();
+    assert_eq!(within.latency_frames(), 1_333);
+    assert!(matches!(
+        prepare([11., 11., 11., 11., 10.], 48_000),
+        Err(LiveAudioError::Vocal(VocalError::Budget {
+            frames: 1_441,
+            limit: 1_440,
+            ..
+        }))
+    ));
+    // At 44.1 kHz the limiter takes 99 frames and 30 ms is 1,323, so five hosts never fit.
+    assert!(matches!(
+        prepare([0.; 5], 44_100),
+        Err(LiveAudioError::Vocal(VocalError::Budget {
+            frames: 1_379,
+            limit: 1_323,
+            ..
+        }))
+    ));
+}

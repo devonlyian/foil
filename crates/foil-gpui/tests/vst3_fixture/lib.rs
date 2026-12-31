@@ -112,8 +112,13 @@ enum Mode {
     Reload,
     SameConnections,
     Hang,
+    /// Crashes only on a block that is louder than half of full scale, so that a host started
+    /// again with the same settings works until the input is that loud again.
+    CrashOnLoud,
+    /// Hangs on such a block.
+    HangOnLoud,
 }
-const MODES: i32 = Mode::Hang as i32;
+const MODES: i32 = Mode::HangOnLoud as i32;
 
 struct Control {
     name: &'static str,
@@ -626,10 +631,11 @@ impl Gain {
             let [a, b] = delay.pop_front().unwrap_or_default();
             [left[frame], right[frame]] = [a * gain, b * gain];
         }
-        if self.values.is(Mode::Crash) {
+        let loud = peak > 0.5;
+        if self.values.is(Mode::Crash) || loud && self.values.is(Mode::CrashOnLoud) {
             std::process::abort();
         }
-        if self.values.is(Mode::Hang) {
+        if self.values.is(Mode::Hang) || loud && self.values.is(Mode::HangOnLoud) {
             // Longer than the host waits. The app kills the process.
             let start = std::time::Instant::now();
             while start.elapsed() < std::time::Duration::from_secs(60) {

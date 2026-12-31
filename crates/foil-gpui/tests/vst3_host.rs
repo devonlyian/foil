@@ -8,8 +8,8 @@ use std::{
 };
 
 use foil_audio::{
-    MidiMessage,
-    live::{EditorEvent, LiveCommand, LiveEditor, LivePlayback},
+    EffectFailureKind, MidiMessage,
+    live::{EditorEvent, LiveCommand, LiveEditor, LiveMix, LivePlayback},
     plugin::{
         self, Cancellation, ChainConfig, ChainWorker, Error, InstrumentEvent, ParameterEvent,
         PluginKind, ScanMode, Transport, UnitSpec,
@@ -555,10 +555,7 @@ fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
         if let Some(value) = ready() {
             return value;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the plug-in window did not answer"
-        );
+        assert!(Instant::now() < deadline, "the plug-in did not answer");
         std::thread::park_timeout(Duration::from_millis(5));
     }
 }
@@ -794,10 +791,7 @@ fn tempo_map_transport_reaches_a_vst3_plugin_in_its_process() {
 
 #[test]
 fn live_search_and_preparation_agree_on_missing_versions() {
-    use foil_audio::{
-        EffectFailureKind,
-        live::{Installation, LiveAudioError, PreparedSong, VocalError, installation},
-    };
+    use foil_audio::live::{Installation, LiveAudioError, PreparedSong, VocalError, installation};
 
     setup();
     let cancel = Cancellation::default();
@@ -908,6 +902,227 @@ fn live_hung_plugin_never_stalls_the_callback_and_talk_still_works() {
     assert!(rig.status().talk_held);
     rig.submit(LiveCommand::SetMic(None));
     assert_eq!(rig.level(40), 0.);
+}
+
+/// The gains of [`five`], in order.
+const GAINS: [f32; 5] = [0.9, 0.8, 0.7, 0.6, 0.5];
+
+/// VST3 and CLAP gains in turn, the third one a VST3 in `mode`.
+fn five(mode: f64) -> Vec<PluginState> {
+    let vst3 = |gain: f64, mode| {
+        PluginState::new(key(GAIN, false), "Gain", Arc::from([]))
+            .with_own(Arc::from([(VALUE, gain / 2.), (MODE, mode)]))
+    };
+    let clap = |gain| {
+        let key = PluginKey::Clap {
+            id: "org.foil.fixture.gain".into(),
+            version: "1.2.3".into(),
+            instrument: false,
+        };
+        PluginState::new(key, "Gain", Arc::from([])).with_own(Arc::from([(1, gain)]))
+    };
+    vec![
+        vst3(0.9, 0.),
+        clap(0.8),
+        vst3(0.7, mode),
+        clap(0.6),
+        vst3(0.5, 0.),
+    ]
+}
+
+#[test]
+fn live_five_vst3_and_clap_inserts_play_in_series_within_the_budget() {
+    setup();
+    live_rig::check_series(five(0.), GAINS);
+}
+
+#[test]
+fn live_crash_in_a_series_of_five_stays_silent_until_a_new_cue() {
+    setup();
+    let song = live_rig::song(five(7.));
+    let third = song.preset().inserts()[2].id;
+    let product = live_rig::VOICE * GAINS.iter().product::<f32>();
+    let mut rig = live_rig::Rig::new(&song);
+    rig.level(live_rig::SECOND);
+    rig.assert_holds(50, product);
+
+    // The third insert now hears 0.68, and its host dies on that block.
+    rig.voice = 0.95;
+    wait_for(|| {
+        rig.level(1);
+        rig.status().vocal_failed.then_some(())
+    });
+    let failures: Vec<_> = rig
+        .status()
+        .slots
+        .iter()
+        .filter_map(|(id, slot)| Some((*id, slot.failure?)))
+        .collect();
+    assert_eq!(failures, [(third, EffectFailureKind::Crash)]);
+    assert_eq!(
+        rig.status().slots[2].1.state,
+        foil_audio::EffectSlotState::Failed
+    );
+    rig.level(20);
+    rig.assert_holds(100, 0.);
+
+    // Neither bypassing everything nor a quieter voice brings the voice back.
+    let preset = song.preset();
+    let scene = preset.scene(preset.initial_scene()).unwrap();
+    let mut mix = LiveMix::scene(1, preset, scene);
+    mix.bypass = 0b1_1111;
+    mix.fx = false;
+    rig.submit(LiveCommand::Mix(mix));
+    rig.assert_holds(100, 0.);
+    rig.voice = live_rig::VOICE;
+    rig.assert_holds(live_rig::SECOND, 0.);
+
+    // The user retries with a new cue of the same settings.
+    rig.cue(&song, 2, true);
+    rig.assert_at_most(live_rig::SECOND, product);
+    rig.assert_holds(live_rig::SECOND, product);
+    rig.assert_healthy(&song);
+    assert_eq!(rig.status().generation, 2);
+
+    rig.voice = 0.95;
+    wait_for(|| {
+        rig.level(1);
+        rig.status().vocal_failed.then_some(())
+    });
+    rig.voice = live_rig::VOICE;
+    rig.handle.set_talk(true);
+    rig.level(20);
+    rig.assert_holds(50, live_rig::VOICE);
+    rig.handle.set_talk(false);
+    rig.level(20);
+    rig.assert_holds(50, live_rig::VOICE);
+    assert!(rig.status().talk_held);
+    rig.submit(LiveCommand::SetMic(None));
+    rig.level(20);
+    rig.assert_holds(50, 0.);
+}
+
+#[test]
+fn live_hang_in_a_series_of_five_mutes_the_voice_until_a_new_cue() {
+    setup();
+    let song = live_rig::song(five(8.));
+    let product = live_rig::VOICE * GAINS.iter().product::<f32>();
+    // The hosts run on their own threads, so that the hung one cannot stall the caller.
+    let mut rig = live_rig::Rig::with(&song, false);
+    rig.voice = 0.95;
+    let started = Instant::now();
+    let mut longest = Duration::ZERO;
+    let failure = wait_for(|| {
+        longest = longest.max(rig.callback().1);
+        std::thread::park_timeout(Duration::from_millis(2));
+        rig.status().slots.get(2).and_then(|(_, slot)| slot.failure)
+    });
+    assert_eq!(failure, EffectFailureKind::Deadline);
+    // Well before the host's own ten-second limit, and without a callback that waited for it.
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(longest < Duration::from_millis(500), "{longest:?}");
+    assert!(rig.status().slots[2].1.dropouts >= 8);
+
+    rig.voice = live_rig::VOICE;
+    rig.level(20);
+    rig.assert_holds(50, 0.);
+    rig.handle.set_talk(true);
+    rig.level(20);
+    rig.assert_holds(50, live_rig::VOICE);
+    rig.handle.set_talk(false);
+    rig.level(20);
+    assert!(rig.status().talk_held);
+
+    // Talk stays up until the retried rack is ready.
+    rig.cue(&song, 2, true);
+    rig.assert_at_most(live_rig::SECOND, live_rig::VOICE);
+    rig.assert_holds(live_rig::SECOND, product);
+    rig.assert_healthy(&song);
+    assert!(!rig.status().talk);
+}
+
+/// Five hosted inserts at the pace of a 48 kHz device with 128-frame blocks, each host on its own
+/// thread as on real hardware, which this does not stand in for. Run with
+/// `cargo test --release -p foil-gpui --test vst3_host live_soak -- --ignored --nocapture`;
+/// `FOIL_LIVE_SOAK_SECONDS` shortens the ten minutes.
+#[test]
+#[ignore = "plays for ten minutes of real time"]
+fn live_soak_of_five_hosts_at_the_pace_of_a_device() {
+    setup();
+    let seconds: u64 = std::env::var("FOIL_LIVE_SOAK_SECONDS")
+        .map_or(600, |seconds| seconds.parse().expect("whole seconds"));
+    assert!((1..=600).contains(&seconds), "use 1–600 seconds");
+    let period = Duration::from_secs_f64(live_rig::QUANTUM as f64 / f64::from(live_rig::RATE));
+    let blocks = seconds * u64::from(live_rig::RATE) / live_rig::QUANTUM as u64;
+    let warm_up = live_rig::SECOND as u64;
+    let song = live_rig::song(five(0.));
+    let product = live_rig::VOICE * GAINS.iter().product::<f32>();
+    let mut rig = live_rig::Rig::with(&song, false);
+    // Ends a run that cannot keep pace.
+    let deadline = Instant::now() + Duration::from_secs(seconds + 60);
+    let mut due = Instant::now();
+    let (mut played, mut wrong, mut late) = (0, 0_u64, 0_u64);
+    let mut longest = Duration::ZERO;
+    let mut before = [0; 5];
+    while played < warm_up + blocks && Instant::now() < deadline {
+        while let Some(left) = due
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        {
+            std::thread::park_timeout(left);
+        }
+        // After a stall, go on from now: catching up would rush the hosts.
+        if due.elapsed() > period {
+            late += u64::from(played >= warm_up);
+            due = Instant::now();
+        }
+        due += period;
+        let (output, took) = rig.callback();
+        played += 1;
+        if played > warm_up {
+            let off = output
+                .iter()
+                .any(|&sample| !live_rig::close(sample, product));
+            wrong += u64::from(off);
+            longest = longest.max(took);
+        }
+        if played.is_multiple_of(live_rig::SECOND as u64) {
+            let status = rig.status();
+            if played == warm_up {
+                for (before, (_, slot)) in before.iter_mut().zip(&status.slots) {
+                    *before = slot.dropouts;
+                }
+            }
+            // The rest of the run would only be silence.
+            if status.vocal_failed {
+                break;
+            }
+        }
+    }
+    let status = rig.status();
+    let dropouts: Vec<_> = status
+        .slots
+        .iter()
+        .zip(before)
+        .map(|((_, slot), before)| slot.dropouts - before)
+        .collect();
+    let failures: Vec<_> = status
+        .slots
+        .iter()
+        .filter_map(|(_, slot)| slot.reason.clone())
+        .collect();
+    println!(
+        "Live soak: {} of {blocks} blocks after warm-up, {wrong} off level, dropouts per insert \
+         {dropouts:?}, {late} late turns of the harness, longest callback {longest:?} of \
+         {period:?}, voice delay {} frames, failures {failures:?}, {:?}",
+        played.saturating_sub(warm_up),
+        status.latency_frames,
+        status.interruptions(),
+    );
+    assert_eq!(played, warm_up + blocks, "the run did not finish");
+    assert!(!status.vocal_failed, "{failures:?}");
+    assert_eq!(dropouts, [0; 5]);
+    assert_eq!(wrong, 0);
 }
 
 #[test]

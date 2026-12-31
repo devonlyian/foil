@@ -637,6 +637,12 @@ pub(crate) fn change(dark: bool, colors: Option<Colors>, cx: &mut App) {
         colors.list_hover = p.hover;
         colors.list_active = p.selected;
         colors.list_active_border = p.secondary;
+        colors.table = p.panel;
+        colors.table_head = p.well;
+        colors.table_head_foreground = p.secondary;
+        colors.table_hover = p.hover;
+        colors.link = p.text;
+        colors.link_hover = p.value;
         colors.scrollbar = p.well;
         colors.scrollbar_thumb = p.outline;
         colors.scrollbar_thumb_hover = p.secondary;

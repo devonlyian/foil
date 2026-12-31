@@ -914,7 +914,7 @@ impl FoilApp {
                 if let Some(turn) = state.coordinator.turn()
                     && let Some(exchange) = state.conversation.last_mut()
                 {
-                    exchange.reply = Some(turn.text().to_owned().into());
+                    exchange.reply = Some(view::markdown_lines(turn.text()));
                 }
                 if state.draft.read(cx).value() == request.draft {
                     state
@@ -932,7 +932,7 @@ impl FoilApp {
                         review.proposal().clone(),
                         request.route.clone(),
                         checkpoint,
-                        turn.text().to_owned().into(),
+                        view::markdown_lines(turn.text()),
                         request.mix.clone(),
                     ));
                     if self.assistant_owns_comparison()

@@ -38,6 +38,10 @@ impl FoilApp {
             self.live_notice(copy::STOP_TO_EDIT_PLUGIN.text(cx), cx);
             return;
         }
+        // One result waits at a time, and only the user drops it.
+        if self.live_plugin_decision_pending(window, cx) {
+            return;
+        }
         let Some((song, original)) = self.live_rack_song().and_then(|song| {
             let found = song
                 .preset()
@@ -68,7 +72,6 @@ impl FoilApp {
                 }
             }
         });
-        self.live.rack.staged = None;
         self.live.rack.params = None;
         self.live.rack.picker = None;
         self.live.rack.editor = Some(EditorSession {
@@ -124,27 +127,50 @@ impl FoilApp {
         false
     }
 
+    /// The saved plug-in the unapplied settings belong to, while its song still holds the slot.
+    fn live_staged_slot(&self) -> Option<&PluginState> {
+        let staged = self.live.rack.staged.as_ref()?;
+        let inserts = self.live.set()?.song(staged.song)?.preset().inserts();
+        inserts
+            .iter()
+            .find(|slot| slot.id == staged.slot)
+            .map(|slot| &slot.plugin)
+    }
+
+    /// Forgets a result only once the document holds it, so a refused change keeps it.
+    pub(in crate::live) fn settle_live_staged(&mut self) {
+        let applied = self
+            .live
+            .rack
+            .staged
+            .as_ref()
+            .is_some_and(|staged| self.live_staged_slot() == Some(&staged.unit));
+        if applied {
+            self.live.rack.staged = None;
+        }
+    }
+
+    /// Applies to the song the window was opened for, whichever preset the panel shows.
     fn apply_live_plugin_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(staged) = self.live.rack.staged.take() else {
+        let Some(staged) = self.live.rack.staged.as_ref() else {
             return;
         };
-        // The song or slot may have changed while the window was open.
-        let unchanged = self.live_rack_song().is_some_and(|song| {
-            song.id() == staged.song
-                && song
-                    .preset()
-                    .inserts()
-                    .iter()
-                    .any(|slot| slot.id == staged.slot && slot.plugin == staged.original)
-        });
-        if !unchanged {
-            cx.notify();
+        if self.live_staged_slot() != Some(&staged.original) {
             return;
         }
+        let Some(song) = self
+            .live
+            .set()
+            .and_then(|set| set.song(staged.song))
+            .cloned()
+        else {
+            return;
+        };
+        let (slot, unit) = (staged.slot, staged.unit.clone());
         // Saving may record the installed version.
-        self.live.rack.approve(staged.unit.key());
-        let (slot, unit) = (staged.slot, staged.unit);
-        self.change_live_preset(
+        self.live.rack.approve(unit.key());
+        self.change_live_song_preset(
+            song,
             |parts| {
                 if let Some(found) = parts.inserts.iter_mut().find(|found| found.id == slot) {
                     found.plugin = unit;
@@ -153,6 +179,37 @@ impl FoilApp {
             window,
             cx,
         );
+        cx.notify();
+    }
+
+    /// Holds settings as if a plug-in window had just closed with them.
+    #[cfg(test)]
+    pub(crate) fn stage_live_plugin_settings(
+        &mut self,
+        song: SongId,
+        slot: SlotId,
+        unit: PluginState,
+        cx: &mut Context<Self>,
+    ) {
+        let original = self
+            .live
+            .set()
+            .and_then(|set| set.song(song))
+            .and_then(|song| {
+                song.preset()
+                    .inserts()
+                    .iter()
+                    .find(|found| found.id == slot)
+            })
+            .map(|found| found.plugin.clone())
+            .expect("the song holds the slot");
+        self.live.rack.staged = Some(Staged {
+            song,
+            slot,
+            original,
+            unit,
+            latency_seconds: 0.,
+        });
         cx.notify();
     }
 
@@ -194,16 +251,26 @@ impl FoilApp {
             );
         }
         let staged = self.live.rack.staged.as_ref()?;
+        let song = self
+            .live
+            .set()
+            .and_then(|set| set.song(staged.song))
+            .map_or("", LiveSong::name);
         let summary = format!(
-            "{} {} · {} {:.1} ms",
+            "{song} · {} {} · {} {:.1} ms",
             staged.unit.name(),
             copy::STAGED.text(cx),
             copy::LATENCY.text(cx),
             staged.latency_seconds * 1000.
         );
-        let can_apply = self.live_can_edit();
+        let unchanged = self.live_staged_slot() == Some(&staged.original);
+        let can_apply = unchanged && self.live_can_edit();
+        let mut panel = column().child(caption(summary, cx));
+        if !unchanged {
+            panel = panel.child(caption(copy::SLOT_CHANGED.text(cx), cx));
+        }
         Some(
-            column().child(caption(summary, cx)).child(
+            panel.child(
                 row()
                     .child(element(
                         "live-plugin-apply",

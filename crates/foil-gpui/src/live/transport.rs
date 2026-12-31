@@ -5,12 +5,16 @@ use std::collections::BTreeMap;
 use foil_audio::{AudioEngine, BufferChoice, plugin::Cancellation};
 use foil_dsp::peaks::Peak;
 
-use super::selection::NO_OUTPUT;
+use super::selection::{NEEDS_APPROVAL, NO_OUTPUT, NOT_PREPARED};
 use super::*;
 use crate::messages::Message;
 
 const CHOOSE_SONG: Message = Message::new("Choose a song first", "먼저 곡을 선택하세요");
 const PREPARING: Message = Message::new("Preparing the song…", "곡을 준비하는 중입니다…");
+const FILE_BUSY: Message = Message::new(
+    "Wait for the Live Set file task to finish",
+    "라이브 세트 파일 작업이 끝날 때까지 기다리세요",
+);
 const PLUGIN_WINDOW: Message = Message::new(
     "Close the plug-in window first",
     "먼저 플러그인 창을 닫으세요",
@@ -146,6 +150,15 @@ impl LiveState {
         )
     }
 
+    /// The backing is fading out after a Stop; Play and Pause wait until it has.
+    pub(crate) fn stopping(&self) -> bool {
+        match self.state() {
+            Some(LivePlayback::Stopping) => true,
+            Some(LivePlayback::Playing) => self.playback.stop_requested,
+            _ => false,
+        }
+    }
+
     pub(crate) fn paused(&self) -> bool {
         self.state() == Some(LivePlayback::Paused)
     }
@@ -182,6 +195,9 @@ impl FoilApp {
                     cx.notify();
                     return;
                 }
+                if self.live.stopping() {
+                    return;
+                }
                 if self.live.state() == Some(LivePlayback::Playing) {
                     self.live_send_if_streaming(LiveCommand::Pause, cx);
                 } else {
@@ -214,6 +230,17 @@ impl FoilApp {
                         self.live_notice(NO_INPUT.text(cx), cx);
                     } else {
                         self.live.playback.want_mic = true;
+                        // The engine that held the current rack may be gone.
+                        if self.live.pending.is_none()
+                            && self.live.playback.incoming.is_none()
+                            && self
+                                .live
+                                .active
+                                .as_ref()
+                                .is_some_and(|active| matches!(active.backing, Backing::Unloaded))
+                        {
+                            self.live_reload_current(window, cx);
+                        }
                         self.live_connect(window, cx);
                     }
                 } else {
@@ -246,8 +273,22 @@ impl FoilApp {
     pub(crate) fn live_play_blocked(&self, cx: &App) -> Option<SharedString> {
         if let Some(reason) = self.live_start_blocked(cx) {
             Some(reason)
-        } else if self.live.pending.is_some() {
+        } else if self.live.pending.is_some() || self.live.playback.incoming.is_some() {
             Some(PREPARING.text(cx).into())
+        } else if self.live.files.busy() {
+            Some(FILE_BUSY.text(cx).into())
+        } else if let Some(id) = self.live.playback.blocked {
+            let unapproved = self
+                .live
+                .set()
+                .and_then(|set| set.song(id))
+                .is_some_and(|song| self.live.rack.preset_to_load(song.preset()).is_err());
+            let reason = if unapproved {
+                NEEDS_APPROVAL
+            } else {
+                NOT_PREPARED
+            };
+            Some(reason.text(cx).into())
         } else if self.live.active.is_none() {
             Some(CHOOSE_SONG.text(cx).into())
         } else {
@@ -272,7 +313,7 @@ impl FoilApp {
             }
             // Given back with an earlier engine: this Play waits for it once.
             Backing::Unloaded => {
-                self.live_reprepare(window, cx);
+                self.live_reload_current(window, cx);
                 self.live.playback.want_play = self
                     .live
                     .pending
@@ -280,7 +321,7 @@ impl FoilApp {
                     .map(|_| self.live.playback.generation);
             }
             // A retry. The user presses Play again once it is ready.
-            Backing::Failed(_) => self.live_reprepare(window, cx),
+            Backing::Failed(_) => self.live_reload_current(window, cx),
             Backing::Loading => {}
         }
     }
@@ -324,15 +365,14 @@ impl FoilApp {
             self.live_notice(NO_LOOP.text(cx), cx);
             return;
         };
-        self.live.playback.looping = !self.live.playback.looping;
-        if !self.live.playback.looping {
-            self.live_send_if_streaming(LiveCommand::Loop(None), cx);
-            return;
-        }
+        let looping = !self.live.playback.looping;
         let start = range.start;
         let outside = !range.contains(&self.live.position());
-        self.live_send_if_streaming(LiveCommand::Loop(Some(range)), cx);
-        if outside {
+        if !self.live_send_if_streaming(LiveCommand::Loop(looping.then_some(range)), cx) {
+            return;
+        }
+        self.live.playback.looping = looping;
+        if looping && outside {
             self.live.playback.cursor = start;
             self.live_send_if_streaming(LiveCommand::Seek(start), cx);
         }
@@ -384,15 +424,19 @@ impl FoilApp {
             set.song(id)
                 .is_some_and(|song| song.media().digest() == digest)
         };
-        self.live.playback.problems.retain(|id, _| !uses(*id));
-        let current = self
+        let selected = self
             .live
             .pending
             .as_ref()
             .map(|pending| pending.id)
-            .or_else(|| self.live.current_song());
-        if current.is_some_and(uses) && !self.live.playing() {
-            self.live_reprepare(window, cx);
+            .or(self.live.playback.blocked)
+            .or_else(|| self.live.current_song())
+            .filter(|id| uses(*id));
+        self.live.playback.problems.retain(|id, _| !uses(*id));
+        if let Some(id) = selected
+            && !self.live.playing()
+        {
+            self.live_prepare_again(id, window, cx);
         }
         cx.notify();
     }
@@ -430,19 +474,32 @@ impl FoilApp {
             return;
         };
         let manual = self.live.playback.manual;
-        let prepared = cx.background_spawn(async move {
-            PreparedTalk::prepare(&talk, rate_hz, quantum, manual, &Cancellation::default())
+        let prepared = cx.background_spawn({
+            let talk = talk.clone();
+            async move {
+                PreparedTalk::prepare(&talk, rate_hz, quantum, manual, &Cancellation::default())
+            }
         });
         let document = self.live.generation;
         self.live.playback.connect = Some(cx.spawn_in(window, async move |view, cx| {
             let prepared = prepared.await;
-            view.update_in(cx, |app, _, cx| {
+            view.update_in(cx, |app, window, cx| {
                 app.live.playback.connect = None;
                 let playback = &app.live.playback;
                 // Stop, another song or Panic may have withdrawn the request meanwhile.
                 if app.live.generation != document
                     || (playback.want_play.is_none() && !playback.want_mic)
                 {
+                    return;
+                }
+                // Nothing starts behind the arrangement.
+                if !app.live.visible {
+                    app.live.playback.want_play = None;
+                    app.live.playback.want_mic = false;
+                    return;
+                }
+                if app.live.set().is_some_and(|set| *set.talk() != talk) {
+                    app.live_connect(window, cx);
                     return;
                 }
                 let port = prepared.and_then(|talk| match app.live_engine() {
@@ -489,7 +546,7 @@ impl FoilApp {
             self.send_live_mix(cx);
             if self.live.playback.looping {
                 let range = self.live_loop_range();
-                self.live_send(LiveCommand::Loop(range), cx);
+                self.live.playback.looping = self.live_send(LiveCommand::Loop(range), cx);
             }
             if self.live.playback.cursor != Time::default() {
                 self.live_send(LiveCommand::Seek(self.live.playback.cursor), cx);
@@ -524,10 +581,13 @@ impl FoilApp {
         }
     }
 
-    pub(crate) fn live_send_if_streaming(&mut self, command: LiveCommand, cx: &mut Context<Self>) {
-        if self.live.playback.stream {
-            self.live_send(command, cx);
-        }
+    /// False if a running engine did not take `command`.
+    pub(crate) fn live_send_if_streaming(
+        &mut self,
+        command: LiveCommand,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        !self.live.playback.stream || self.live_send(command, cx)
     }
 
     /// The levels of `song`'s current scene with the live switches.
@@ -539,8 +599,15 @@ impl FoilApp {
     }
 
     pub(crate) fn send_live_mix(&mut self, cx: &mut Context<Self>) {
-        if let Some(active) = &self.live.active {
-            let mix = self.live_mix_of(active);
+        // A song on its way to the engine has already replaced the current one there.
+        let song = self
+            .live
+            .playback
+            .incoming
+            .as_ref()
+            .or(self.live.active.as_ref());
+        if let Some(song) = song {
+            let mix = self.live_mix_of(song);
             self.live_send_if_streaming(LiveCommand::Mix(mix), cx);
         }
     }
@@ -549,7 +616,7 @@ impl FoilApp {
     pub(crate) fn sync_live_status(
         &mut self,
         status: Option<LiveStatus>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.live.port.as_ref().is_some_and(|port| !port.is_alive()) {
@@ -576,9 +643,9 @@ impl FoilApp {
                     .filter(|_| previous.is_none_or(|previous| previous.input_error.is_none()))
             })
             .map(|error| format!("{}\n{error}", AUDIO_FAILED.text(cx)));
-        let before = self.live.state();
+        let mut confirmed = false;
         if let Some(song) = status.song {
-            self.acknowledge_live_song(song, status.generation);
+            confirmed = self.acknowledge_live_song(song, status.generation);
             if let Some(reason) = &status.backing_error
                 && let Some(active) = self.live.active.as_mut()
                 && active.generation == status.generation
@@ -586,10 +653,15 @@ impl FoilApp {
             {
                 let problem = SharedString::from(reason.to_string());
                 active.backing = Backing::Failed(problem.clone());
+                if self.live.playback.want_play == Some(status.generation) {
+                    self.live.playback.want_play = None;
+                }
                 self.live.playback.problems.insert(song, problem.clone());
                 self.live_notice(problem, cx);
             }
         }
+        // A song confirmed just now has no earlier state of its own.
+        let before = self.live.state();
         self.live.status = Some(status);
         let after = self.live.state();
         match after {
@@ -608,6 +680,10 @@ impl FoilApp {
         if let Some(error) = error {
             self.live_notice(error, cx);
         }
+        // Play pressed before the engine confirmed the song.
+        if confirmed && self.live.playback.want_play.is_some() {
+            self.live_connect(window, cx);
+        }
         cx.notify();
     }
 
@@ -615,7 +691,7 @@ impl FoilApp {
     fn release_live_port(&mut self, cx: &mut Context<Self>) {
         let lost = self.live.playback.stream;
         if lost {
-            self.abandon_live_cue();
+            self.drop_live_selection(cx);
         }
         if self.live.port.take().is_some()
             && let Some(engine) = self.live_engine()
@@ -625,7 +701,6 @@ impl FoilApp {
         self.live.status = None;
         let playback = &mut self.live.playback;
         playback.connect = None;
-        playback.talk_task = None;
         playback.want_play = None;
         playback.want_mic = false;
         playback.stream = false;
@@ -647,7 +722,7 @@ impl FoilApp {
     /// Panic closed the output gate already; drop everything that could sound later. Nothing is
     /// prepared again until the user asks.
     pub(crate) fn live_panic(&mut self, cx: &mut Context<Self>) {
-        self.abandon_live_cue();
+        self.drop_live_selection(cx);
         self.live_devices_cancel(cx);
         self.live.rack.cancel_editor();
         self.release_live_port(cx);
@@ -655,10 +730,21 @@ impl FoilApp {
 
     /// The output or the microphone choice changed while stopped with the microphone off.
     pub(crate) fn live_devices_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What is in flight was prepared for the old output.
+        let selected = self
+            .live
+            .pending
+            .as_ref()
+            .map(|pending| pending.id)
+            .or(self.live.playback.incoming.as_ref().map(|song| song.id))
+            .or(self.live.playback.blocked)
+            .or(self.live.active.as_ref().map(|active| active.id));
         self.abandon_live_cue();
         self.release_live_port(cx);
         self.unload_live_backing();
-        self.live_reprepare(window, cx);
+        if let Some(id) = selected {
+            self.live_prepare_again(id, window, cx);
+        }
     }
 
     /// Forgets everything about the open document.

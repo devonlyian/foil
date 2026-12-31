@@ -7,8 +7,9 @@ use foil_project::session::routing::SEND_SILENCE_DB;
 
 /// The name field of a new scene, or of the one being renamed.
 pub(super) struct NameEdit {
+    pub(super) song: SongId,
     scene: Option<SceneId>,
-    input: Entity<InputState>,
+    pub(super) input: Entity<InputState>,
     _subscription: Subscription,
 }
 
@@ -25,6 +26,7 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.retire_live_drafts(window, cx);
         let (Some(song), Some(scene)) = (self.live_rack_song().cloned(), self.live_rack_scene())
         else {
             return column().into_any_element();
@@ -96,7 +98,7 @@ impl FoilApp {
                 .into_any_element(),
             );
         let confirm = match self.live.rack.confirm {
-            Some(Confirm::Scene(id)) => Some(
+            Some(Confirm::Scene(id)) if preset.scene(id).is_some() => Some(
                 row()
                     .flex_wrap()
                     .child(caption(copy::DELETE_QUESTION.text(cx), cx))
@@ -120,7 +122,7 @@ impl FoilApp {
                         },
                     )),
             ),
-            Some(Confirm::Slot(_)) | None => None,
+            Some(_) | None => None,
         };
         let name_edit = self.live.rack.name_edit.as_ref().map(|edit| {
             crate::arrange::text_input(&edit.input, cx).aria_label(copy::SCENE_NAME.text(cx))
@@ -150,6 +152,7 @@ impl FoilApp {
         });
         // The panel may show a song other than the one in use.
         let other = (!self.live_rack_is_current(song.id())).then(|| song.name().to_owned());
+        let scope = Scope::Scene(song.id(), scene.id);
         column()
             .child(heading(copy::SCENES.text(cx)))
             .children(other.map(|name| caption(name, cx)))
@@ -161,7 +164,7 @@ impl FoilApp {
             .children(confirm)
             .children(name_edit)
             .child(self.live_fader(
-                Field::Mic,
+                (Field::Mic, scope),
                 copy::MIC_GAIN.text(cx),
                 scene.mic_db,
                 scene.mic_muted,
@@ -169,7 +172,7 @@ impl FoilApp {
                 cx,
             ))
             .child(self.live_fader(
-                Field::Backing,
+                (Field::Backing, scope),
                 copy::BACKING_GAIN.text(cx),
                 scene.backing_db,
                 scene.backing_muted,
@@ -178,6 +181,7 @@ impl FoilApp {
             ))
             .child(self.live_send_control(
                 Field::Reverb,
+                scope,
                 copy::REVERB_SEND.text(cx),
                 scene.reverb_send_db,
                 window,
@@ -185,6 +189,7 @@ impl FoilApp {
             ))
             .child(self.live_send_control(
                 Field::Delay,
+                scope,
                 copy::DELAY_SEND.text(cx),
                 scene.delay_send_db,
                 window,
@@ -195,7 +200,7 @@ impl FoilApp {
 
     fn live_fader(
         &mut self,
-        field: Field,
+        (field, scope): (Field, Scope),
         label: &'static str,
         db: f32,
         muted: bool,
@@ -209,7 +214,7 @@ impl FoilApp {
         };
         row()
             .child(div().flex_1().min_w_0().child(self.live_numeric(
-                field,
+                (field, scope),
                 label,
                 (params::GAIN, db),
                 true,
@@ -239,6 +244,7 @@ impl FoilApp {
     fn live_send_control(
         &mut self,
         field: Field,
+        scope: Scope,
         label: &'static str,
         db: f32,
         window: &mut Window,
@@ -254,7 +260,7 @@ impl FoilApp {
         let shown = if on { db } else { MIN_GAIN_DB };
         row()
             .child(div().flex_1().min_w_0().child(self.live_numeric(
-                field,
+                (field, scope),
                 label,
                 (params::SEND, shown),
                 on,
@@ -381,10 +387,14 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(song) = self.live_rack_song() else {
+            return;
+        };
         let name = scene
-            .and_then(|id| self.live_rack_song()?.preset().scene(id))
+            .and_then(|id| song.preset().scene(id))
             .map(|scene| scene.name.to_string())
             .unwrap_or_default();
+        let song = song.id();
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(copy::SCENE_NAME.text(cx))
@@ -397,6 +407,7 @@ impl FoilApp {
             }
         });
         self.live.rack.name_edit = Some(NameEdit {
+            song,
             scene,
             input,
             _subscription: subscription,
@@ -405,6 +416,7 @@ impl FoilApp {
     }
 
     fn commit_live_scene_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.retire_live_drafts(window, cx);
         let Some(edit) = self.live.rack.name_edit.as_ref() else {
             return;
         };

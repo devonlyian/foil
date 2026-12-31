@@ -93,5 +93,9 @@ copy! {
         "플러그인 창이 열려 있습니다. 재생과 마이크는 꺼진 상태로 유지됩니다.";
     FINISH = "Close window", "창 닫기";
     STAGED = "Plug-in settings changed.", "플러그인 설정이 변경되었습니다.";
+    APPLY_FIRST = "Apply or discard the waiting plug-in settings first.",
+        "대기 중인 플러그인 설정을 먼저 적용하거나 버리세요.";
+    SLOT_CHANGED = "The slot changed since its window was opened. These settings can only be discarded.",
+        "창을 연 뒤 슬롯이 바뀌었습니다. 이 설정은 버릴 수만 있습니다.";
     LATENCY = "Latency", "지연 시간";
 }

@@ -1,7 +1,7 @@
 //! Single-writer Live Set bundles. All filesystem operations run on a document worker.
 use super::{MAX_PROJECT_BYTES, parent_dir};
 use crate::session::live::*;
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
@@ -15,7 +15,8 @@ use std::{
 use uuid::Uuid;
 mod codec;
 mod copies;
-pub use copies::StagedMedia;
+use copies::{MEDIA, hard_link, publish_new, sync_dir};
+pub use copies::{MediaFile, StagedMedia};
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +34,9 @@ pub enum LiveStorageError {
     Conflict,
     #[error("File published but durability could not be confirmed: {0}. Reopen or use Save As.")]
     Unconfirmed(io::Error),
+    /// The save itself succeeded.
+    #[error("Saved, but the old recovery copy could not be removed: {0}")]
+    RecoveryCleanup(io::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
@@ -192,13 +196,18 @@ impl LiveFile {
         if !set.songs().is_empty() {
             return Err(Invalid);
         }
-        Self::new_bundle(chosen, set, None)
+        Self::new_bundle(chosen, set, None, &|| false)
     }
-    pub fn save_as(&self, chosen: &Path, set: &LiveSet) -> Result<Self, LiveStorageError> {
+    pub fn save_as(
+        &self,
+        chosen: &Path,
+        set: &LiveSet,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Self, LiveStorageError> {
         if set.id() != self.id {
             return Err(Invalid);
         }
-        Self::new_bundle(chosen, set, Some(self))
+        Self::new_bundle(chosen, set, Some(self), cancel)
     }
     pub fn writable_copy(&self, set: &LiveSet) -> Result<LiveSet, LiveStorageError> {
         if self.is_read_only() || self.id != set.id() {
@@ -212,6 +221,7 @@ impl LiveFile {
         chosen: &Path,
         set: &LiveSet,
         source: Option<&Self>,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<Self, LiveStorageError> {
         let name = if chosen
             .extension()
@@ -225,32 +235,66 @@ impl LiveFile {
         .filter(|s| safe_name(s))
         .ok_or(Invalid)?;
         let bytes = codec::encode(set)?;
-        let dir = chosen.with_file_name(name);
-        match fs::create_dir(&dir) {
+        let folder = fs::canonicalize(parent_dir(chosen))?;
+        let parent = Dir::open_ambient_dir(&folder, ambient_authority())?;
+        match parent.create_dir(name) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(Conflict),
             Err(e) => return Err(e.into()),
         }
-        let dir = fs::canonicalize(dir)?;
-        let root = Dir::open_ambient_dir(&dir, ambient_authority())?;
-        let lock = Some(lock(&root)?.ok_or(ReadOnly)?);
-        root.create_dir("media")?;
-        let target = Self {
-            path: dir.join(format!("{name}.{EXTENSION}")),
-            root,
-            lock,
-            id: set.id(),
-            digest: Sha256::digest(&bytes).into(),
-            saved_revision: set.revision(),
-        };
+        let manifest = format!("{name}.{EXTENSION}");
+        let result = (|| -> Result<Self, LiveStorageError> {
+            let root = parent.open_dir_nofollow(name)?;
+            let mut made = Made::default();
+            let target = Self {
+                path: folder.join(name).join(&manifest),
+                root: root.try_clone()?,
+                lock: None,
+                id: set.id(),
+                digest: Sha256::digest(&bytes).into(),
+                saved_revision: set.revision(),
+            };
+            let filled = target.fill_bundle(&mut made, set, &bytes, source, cancel);
+            // A manifest that exists, or may exist, keeps everything.
+            if filled.is_err()
+                && matches!(root.symlink_metadata(&manifest), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            {
+                made.remove(&root);
+            }
+            filled
+        })();
+        if result.is_err() {
+            // Removes the folder only if it is empty.
+            parent.remove_dir(name).ok();
+        }
+        let target = result?;
+        sync_dir(&parent).map_err(LiveStorageError::Unconfirmed)?;
+        Ok(target)
+    }
+    fn fill_bundle(
+        mut self,
+        made: &mut Made,
+        set: &LiveSet,
+        bytes: &[u8],
+        source: Option<&Self>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Self, LiveStorageError> {
+        // The folder is new, so its lock file is ours unless someone else already holds it.
+        let lock = lock(&self.root);
+        made.lock = !matches!(lock, Ok(None));
+        self.lock = Some(lock?.ok_or(ReadOnly)?);
+        self.root.create_dir(MEDIA)?;
+        made.media_dir = true;
         if let Some(source) = source {
             for media in set.media() {
-                source.copy_media(&target, media.digest(), media.kind())?;
+                source.copy_media(&self, media.digest(), media.kind(), cancel, &mut made.media)?;
             }
         }
-        target.publish(target.filename()?, &[], &bytes, true)?;
-        super::sync_directory(parent_dir(&dir)).map_err(LiveStorageError::Unconfirmed)?;
-        Ok(target)
+        if cancel() {
+            return Err(LiveStorageError::Cancelled);
+        }
+        self.publish(self.filename()?, &[], bytes, true)?;
+        Ok(self)
     }
     fn check_base(&self) -> Result<(), LiveStorageError> {
         if self.is_read_only() {
@@ -288,10 +332,9 @@ impl LiveFile {
             file.sync_all()?;
             drop(file);
             if new {
-                self.root.hard_link(&temp, &self.root, name)?;
-                self.root
-                    .remove_file(&temp)
-                    .map_err(LiveStorageError::Unconfirmed)?;
+                if !publish_new(&self.root, &temp, name, hard_link)? {
+                    return Err(Conflict);
+                }
             } else {
                 self.check_base()?;
                 self.root.rename(&temp, &self.root, name)?;
@@ -299,10 +342,12 @@ impl LiveFile {
             self.sync().map_err(LiveStorageError::Unconfirmed)
         })();
         if result.is_err() && !matches!(result, Err(LiveStorageError::Unconfirmed(_))) {
-            self.root.remove_file(&temp)?;
+            // The original failure is the one to report.
+            self.root.remove_file(&temp).ok();
         }
         result
     }
+    /// [`LiveStorageError::RecoveryCleanup`] means the set was saved and only cleanup failed.
     pub fn save(&mut self, set: &LiveSet) -> Result<(), LiveStorageError> {
         self.check_base()?;
         if set.id() != self.id || set.revision() < self.saved_revision {
@@ -312,7 +357,10 @@ impl LiveFile {
         self.publish(self.filename()?, &[], &bytes, false)?;
         self.digest = Sha256::digest(bytes).into();
         self.saved_revision = set.revision();
-        self.discard_recovery()
+        self.discard_recovery().map_err(|error| match error {
+            LiveStorageError::Io(error) => LiveStorageError::RecoveryCleanup(error),
+            error => error,
+        })
     }
     pub fn save_recovery(&self, set: &LiveSet) -> Result<(), LiveStorageError> {
         self.check_base()?;
@@ -354,6 +402,30 @@ impl LiveFile {
             Ok(()) => Ok(self.sync()?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// What a new bundle has made so far, so that a failure removes exactly that.
+#[derive(Default)]
+struct Made {
+    lock: bool,
+    media_dir: bool,
+    media: Vec<String>,
+}
+
+impl Made {
+    fn remove(&self, root: &Dir) {
+        if self.media_dir {
+            if let Ok(media) = root.open_dir_nofollow(MEDIA) {
+                for name in &self.media {
+                    media.remove_file(name).ok();
+                }
+            }
+            root.remove_dir(MEDIA).ok();
+        }
+        if self.lock {
+            root.remove_file(LOCK).ok();
         }
     }
 }

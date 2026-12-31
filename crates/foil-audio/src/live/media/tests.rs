@@ -3,7 +3,10 @@ use std::{cell::Cell, f32::consts::TAU, io::Write, path::Path};
 use foil_dsp::wav::RecordingWriter;
 
 use super::*;
-use foil_project::session::live::LiveMedia;
+use foil_project::session::{
+    live::{LiveMedia, LiveSet},
+    storage::live::LiveFile,
+};
 
 const RATE: u32 = 44_100;
 
@@ -31,8 +34,12 @@ fn open(path: &Path) -> File {
 }
 
 fn song(info: &BackingInfo, digest: u8, semitones: i8) -> LiveSong {
+    song_of(info, MediaDigest([digest; 32]), semitones)
+}
+
+fn song_of(info: &BackingInfo, digest: MediaDigest, semitones: i8) -> LiveSong {
     let media = LiveMedia::new(
-        MediaDigest([digest; 32]),
+        digest,
         info.kind,
         info.rate_hz,
         info.frames,
@@ -91,14 +98,72 @@ fn a_mono_file_is_measured_at_its_own_rate_and_rendered_as_stereo() {
     assert_eq!(frames_of(&shifted).len(), 3 * 48_000);
 }
 
+/// A new bundle holding a copy of the WAV file at `path`, whose handles come out verified.
+fn bundle(dir: &Path, path: &Path) -> (LiveFile, MediaDigest) {
+    let set = LiveSet::new("Set").unwrap();
+    let file = LiveFile::create(&dir.join("Set"), &set).unwrap();
+    let staged = file.stage_media(path, &|| false).unwrap();
+    let digest = staged.digest();
+    staged.publish(MediaKind::Wav).unwrap();
+    (file, digest)
+}
+
+fn verified(file: &LiveFile, digest: MediaDigest) -> MediaFile {
+    file.open_media(digest, MediaKind::Wav, &|| false).unwrap()
+}
+
+#[test]
+fn an_unverified_file_cannot_stand_in_for_the_copy_in_the_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("set.wav");
+    let other = dir.path().join("other.wav");
+    let samples = vec![0.25; RATE as usize];
+    write_wav(&path, RATE, 1, &samples);
+    // The same format and length, other audio.
+    write_wav(&other, RATE, 1, &vec![-0.5; RATE as usize]);
+    let info = analyze(open(&path), &|| false).unwrap();
+    let (file, digest) = bundle(dir.path(), &path);
+    let song = song_of(&info, digest, 0);
+    let prepare = |source: MediaFile| prepare_backing(source, &song, RATE, &|| false).unwrap();
+    let left = |backing: &PreparedBacking| frames_of(backing)[0][0];
+
+    let first = prepare(open(&other).into());
+    let set = prepare(verified(&file, digest));
+    let later = prepare(open(&other).into());
+    assert_eq!((left(&first), left(&set), left(&later)), (-0.5, 0.25, -0.5));
+}
+
+#[test]
+fn a_verified_file_is_only_prepared_for_its_own_song() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("set.wav");
+    write_wav(&path, RATE, 1, &vec![0.125; RATE as usize]);
+    let info = analyze(open(&path), &|| false).unwrap();
+    let (file, digest) = bundle(dir.path(), &path);
+    // The render of the named song is cached, yet the handle holds another file.
+    let named = dir.path().join("named.wav");
+    write_wav(&named, RATE, 1, &vec![0.375; RATE as usize]);
+    let staged = file.stage_media(&named, &|| false).unwrap();
+    let other = staged.digest();
+    staged.publish(MediaKind::Wav).unwrap();
+    let song = song_of(&info, other, 0);
+    let _held = prepare_backing(verified(&file, other), &song, RATE, &|| false).unwrap();
+    assert!(matches!(
+        prepare_backing(verified(&file, digest), &song, RATE, &|| false),
+        Err(LiveAudioError::Message(_))
+    ));
+}
+
 #[test]
 fn a_render_is_shared_while_in_use_and_keyed_by_transposition() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chord.wav");
     write_wav(&path, RATE, 1, &chord(1));
     let info = analyze(open(&path), &|| false).unwrap();
+    let (file, digest) = bundle(dir.path(), &path);
     let prepare = |semitones| {
-        prepare_backing(open(&path), &song(&info, 2, semitones), RATE, &|| false).unwrap()
+        let song = song_of(&info, digest, semitones);
+        prepare_backing(verified(&file, digest), &song, RATE, &|| false).unwrap()
     };
     let first = prepare(0);
     let again = prepare(0);

@@ -36,6 +36,8 @@ catalog! { "live":
     pub(crate) const PREPARING = "Preparing {name}", "{name} 준비 중";
     pub(crate) const VOCAL_IN_USE = "Vocal preset in use: {name}", "사용 중인 보컬 프리셋: {name}";
     pub(crate) const READY = "Ready · Press Play", "준비됨 · 시작을 누르세요";
+    pub(crate) const WAIT_TO_EDIT = "Change not applied. Wait for preparation to finish.", "변경을 적용하지 않았습니다. 준비가 끝난 뒤 다시 시도하세요.";
+    pub(crate) const STOPPING = "Stopping…", "정지 중…";
     pub(crate) const RETRY_BACKING = "Backing unavailable · Press Play to retry preparation", "반주 사용 불가 · 시작을 눌러 다시 준비하세요";
     pub(crate) const ENDED =
         "Ended · Press Play to replay",
@@ -49,3 +51,7 @@ catalog! { "live":
 
 pub(crate) const PANIC: Message = Message::new("Panic", "긴급 음소거");
 pub(crate) const MONITOR_ONLY: Message = Message::new("Monitor only", "모니터 전용");
+pub(crate) const TALK_HELD: Message = Message::new(
+    "Talk stays on: vocal preset unavailable. Turn off the mic to mute.",
+    "보컬 프리셋으로 복귀할 수 없어 토크 유지 중 · 음소거하려면 마이크를 끄세요.",
+);

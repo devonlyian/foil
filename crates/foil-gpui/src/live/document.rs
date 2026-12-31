@@ -59,6 +59,18 @@ const RECOVERY_FAILED: Message = Message::new(
     "The recovery copy could not be written. Save the Live Set.",
     "복구 사본을 쓰지 못했습니다. 라이브 세트를 저장하세요.",
 );
+const CLEANUP_FAILED: Message = Message::new(
+    "Saved, but the old recovery copy could not be removed. Check the set folder.",
+    "저장했지만 이전 복구 사본을 지우지 못했습니다. 세트 폴더를 확인하세요.",
+);
+const DISCARD_FAILED: Message = Message::new(
+    "The old recovery copy could not be removed. It may be offered again.",
+    "이전 복구 사본을 지우지 못해 다시 복구 안내가 표시될 수 있습니다.",
+);
+const SAVE_AS_CANCELED: Message = Message::new(
+    "Save As canceled. The current set is still open.",
+    "다른 이름으로 저장을 취소했습니다. 현재 세트는 그대로 열려 있습니다.",
+);
 const DEFAULT_NAME: &str = "Live Set";
 const UNTITLED_SONG: &str = "Untitled";
 const OPEN_PICKER: Message = Message::new("Open Live Set", "라이브 세트 열기");
@@ -163,6 +175,7 @@ enum Step {
     Creating,
     Opening,
     Saving,
+    SavingAs,
     Adding {
         done: usize,
         total: usize,
@@ -209,6 +222,9 @@ fn storage_text(error: &LiveStorageError, locale: Locale) -> String {
         LiveStorageError::Invalid => INVALID.in_locale(locale).into(),
         LiveStorageError::ReadOnly => READ_ONLY.in_locale(locale).into(),
         LiveStorageError::Conflict => CONFLICT.in_locale(locale).into(),
+        LiveStorageError::RecoveryCleanup(error) => {
+            format!("{}\n{error}", CLEANUP_FAILED.in_locale(locale))
+        }
         LiveStorageError::Unconfirmed(error) => {
             format!("{}\n{error}", UNCONFIRMED.in_locale(locale))
         }
@@ -231,8 +247,10 @@ impl FileTasks {
     }
 
     pub(crate) fn cancellable(&self) -> bool {
-        matches!(self.step, Some(Step::Adding { .. } | Step::Relinking))
-            && !self.canceled.load(Ordering::Relaxed)
+        matches!(
+            self.step,
+            Some(Step::Adding { .. } | Step::Relinking | Step::SavingAs)
+        ) && !self.canceled.load(Ordering::Relaxed)
     }
 
     pub(crate) fn status(&self, cx: &App) -> Option<SharedString> {
@@ -244,7 +262,7 @@ impl FileTasks {
             Step::Choosing => return None,
             Step::Creating => CREATING.text(cx).into(),
             Step::Opening => OPENING.text(cx).into(),
-            Step::Saving => SAVING.text(cx).into(),
+            Step::Saving | Step::SavingAs => SAVING.text(cx).into(),
             Step::Adding { done, total } => {
                 format!("{} {}/{total}", ADDING.text(cx), done + 1).into()
             }
@@ -297,12 +315,12 @@ fn import(
     let digest = staged.digest();
     let media = match known.iter().find(|media| media.digest() == digest) {
         Some(media) => {
-            staged.publish(media.kind())?;
+            staged.publish_unless(media.kind(), &cancel)?;
             LiveMedia::clone(media)
         }
         None => {
             let info = analyze(staged.reader()?, &cancel)?;
-            staged.publish(info.kind)?;
+            staged.publish_unless(info.kind, &cancel)?;
             LiveMedia::new(digest, info.kind, info.rate_hz, info.frames, info.analysis)?
         }
     };
@@ -326,7 +344,7 @@ fn relink(
     if staged.digest() != digest {
         return Ok(Relink::DifferentFile);
     }
-    match staged.publish(kind) {
+    match staged.publish_unless(kind, &|| canceled.load(Ordering::Relaxed)) {
         Ok(()) => Ok(Relink::Restored),
         Err(LiveStorageError::Conflict) => {
             let copy = format!("media/{digest}.{}", kind.extension());
@@ -343,8 +361,21 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.live.busy() && !matches!(action, LiveFileAction::Quit) || self.live.files.busy() {
+        if self.live.pending.is_some() && !matches!(action, LiveFileAction::Quit)
+            || self.live.applying_edit()
+        {
+            self.live_notice(crate::messages::live::WAIT_TO_EDIT.text(cx), cx);
+            return;
+        }
+        if self.live.files.busy()
+            || self.live.rack.busy() && !matches!(action, LiveFileAction::Quit)
+        {
             self.live_notice(BUSY.text(cx), cx);
+            return;
+        }
+        if !matches!(action, LiveFileAction::Add | LiveFileAction::Relink(_))
+            && self.live_plugin_decision_pending(window, cx)
+        {
             return;
         }
         match action {
@@ -583,17 +614,38 @@ impl FoilApp {
     }
 
     fn discard_replaced_recovery(&self, cx: &mut Context<Self>) {
-        if let Some(document) = &self.live.document {
-            let file = Arc::clone(&document.file);
-            cx.background_spawn(async move {
-                let file = lock(&file);
-                // A leftover copy is offered again the next time the set opens.
-                if !file.is_read_only() {
-                    file.discard_recovery().ok();
-                }
-            })
-            .detach();
-        }
+        let Some(document) = &self.live.document else {
+            return;
+        };
+        let file = Arc::clone(&document.file);
+        let path = document.path.clone();
+        let generation = self.live.generation + 1;
+        let cleanup = cx.background_spawn(async move {
+            let file = lock(&file);
+            if file.is_read_only() {
+                Ok(())
+            } else {
+                file.discard_recovery()
+            }
+        });
+        cx.spawn(async move |view, cx| {
+            if let Err(error) = cleanup.await {
+                view.update(cx, |app, cx| {
+                    if app.live.generation == generation {
+                        app.live_notice(
+                            format!(
+                                "{} {}: {error}",
+                                DISCARD_FAILED.text(cx),
+                                display_path(&path)
+                            ),
+                            cx,
+                        );
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     fn new_live_set(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -782,23 +834,26 @@ impl FoilApp {
         self.live.files.step = Some(Step::Choosing);
         self.live.files.task = Some(cx.spawn_in(window, async move |view, cx| {
             let answer = response.await;
+            let (file, cleanup) = if matches!(answer, Ok(1)) && !file.is_read_only() {
+                cx.background_spawn(async move {
+                    let cleanup = file.discard_recovery();
+                    (file, cleanup)
+                })
+                .await
+            } else {
+                (file, Ok(()))
+            };
             view.update_in(cx, |app, window, cx| {
                 app.finish_live_task(cx);
+                if let Err(error) = cleanup {
+                    app.live_notice(format!("{} {error}", DISCARD_FAILED.text(cx)), cx);
+                    return;
+                }
                 let document = match answer {
                     Ok(0) => LiveDocument::new(file, recovery.draft, NEVER_SAVED),
                     Ok(1) => {
                         let revision = set.revision();
-                        let document = LiveDocument::new(file, set, revision);
-                        let file = Arc::clone(&document.file);
-                        cx.background_spawn(async move {
-                            let file = lock(&file);
-                            // A leftover copy is offered again the next time the set opens.
-                            if !file.is_read_only() {
-                                file.discard_recovery().ok();
-                            }
-                        })
-                        .detach();
-                        document
+                        LiveDocument::new(file, set, revision)
                     }
                     _ => return,
                 };
@@ -841,11 +896,16 @@ impl FoilApp {
                     return;
                 }
                 match saved {
-                    Ok(()) => {
+                    Ok(()) | Err(LiveStorageError::RecoveryCleanup(_)) => {
                         if let Some(document) = &mut app.live.document {
                             document.saved_revision = revision;
                         }
-                        app.after_live_save(next, window, cx);
+                        if let Err(warning) = saved {
+                            app.live_storage_notice(&warning, cx);
+                            app.live_changed(window, cx);
+                        } else {
+                            app.after_live_save(next, window, cx);
+                        }
                     }
                     Err(error) => {
                         app.live_storage_notice(&error, cx);
@@ -879,6 +939,7 @@ impl FoilApp {
         let name = name_from(&document.path, DEFAULT_NAME);
         let selection = cx.prompt_for_new_path(&folder, Some(&name));
         self.live.files.start(Step::Choosing);
+        let canceled = Arc::clone(&self.live.files.canceled);
         self.live.files.task = Some(cx.spawn_in(window, async move |view, cx| {
             let path = match selection.await {
                 Ok(Ok(path)) => Ok(path),
@@ -896,7 +957,7 @@ impl FoilApp {
             };
             // Read the set now, so edits made while the dialog was open are included.
             let Ok(Some(set)) = view.update(cx, |app, cx| {
-                app.live.files.step = Some(Step::Saving);
+                app.live.files.step = Some(Step::SavingAs);
                 app.live.files.recovery = None;
                 cx.notify();
                 app.live
@@ -913,17 +974,19 @@ impl FoilApp {
             let saved = cx
                 .background_spawn(async move {
                     let source = lock(&source);
-                    let target = source.save_as(&path, &set)?;
+                    let target =
+                        source.save_as(&path, &set, &|| canceled.load(Ordering::Relaxed))?;
                     let writable = if set.is_read_only() {
                         Some(target.writable_copy(&set)?)
                     } else {
                         None
                     };
-                    // The changes now live in the new set. A leftover copy is only offered again.
-                    if !source.is_read_only() {
-                        source.discard_recovery().ok();
-                    }
-                    Ok::<_, LiveStorageError>((target, writable))
+                    let cleanup = if source.is_read_only() {
+                        Ok(())
+                    } else {
+                        source.discard_recovery()
+                    };
+                    Ok::<_, LiveStorageError>((target, writable, cleanup))
                 })
                 .await;
             view.update_in(cx, |app, window, cx| {
@@ -932,7 +995,7 @@ impl FoilApp {
                     return;
                 }
                 match saved {
-                    Ok((target, writable)) => {
+                    Ok((target, writable, cleanup)) => {
                         if let Some(document) = &mut app.live.document {
                             document.path = target.path().to_owned();
                             document.file = Arc::new(Mutex::new(target));
@@ -941,7 +1004,16 @@ impl FoilApp {
                                 document.set = set;
                             }
                         }
-                        app.after_live_save(next, window, cx);
+                        if let Err(error) = cleanup {
+                            app.live_notice(format!("{} {error}", CLEANUP_FAILED.text(cx)), cx);
+                            app.live_changed(window, cx);
+                        } else {
+                            app.after_live_save(next, window, cx);
+                        }
+                    }
+                    Err(LiveStorageError::Cancelled) => {
+                        app.live_notice(SAVE_AS_CANCELED.text(cx), cx);
+                        app.schedule_live_recovery(window, cx);
                     }
                     Err(error) => {
                         app.live_storage_notice(&error, cx);

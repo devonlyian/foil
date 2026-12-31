@@ -14,6 +14,10 @@ use gpui_kit::{
 
 use super::*;
 
+mod grid;
+mod playback;
+mod rack;
+
 const RATE: u32 = 48_000;
 const BLOCK: usize = 128;
 /// Enough blocks for a new rack to warm up and every gain ramp to finish.
@@ -193,7 +197,7 @@ impl Rig {
     fn change(&mut self, cx: &mut TestAppContext, change: LiveChange) {
         let view = self.view.clone();
         act(cx, self.h, |window, cx| {
-            view.update(cx, |app, cx| app.apply_live_change(change, window, cx));
+            view.update(cx, |app, cx| app.live_change(change, window, cx));
         });
         self.settle(cx);
     }
@@ -281,6 +285,69 @@ async fn live_denial_and_first_grant_never_open_capture(cx: &mut TestAppContext)
         assert_eq!(rig.output.output_starts(), 0);
         assert!(!rig.read(cx, |app, _| app.live.mic_on()));
     }
+}
+
+#[gpui_kit::test]
+async fn live_dismissed_permission_cannot_turn_on_the_mic(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(cx).await;
+    rig.create_set(cx, dir.path().join("Speech")).await;
+    for escape in [false, true] {
+        let (send, receive) = async_channel::bounded(1);
+        cx.update(|cx| {
+            rig.view.update(cx, |app, _| {
+                app.live.devices.access = Some(Box::new(move || receive.clone()));
+            })
+        });
+        rig.request_mic(cx);
+        assert!(rig.read(cx, |app, _| app.live.devices.visible));
+        if escape {
+            rig.key(cx, "escape");
+        } else {
+            rig.click(cx, "live-devices-close");
+        }
+        assert!(!rig.read(cx, |app, _| app.live.devices.visible));
+        // Even if permission becomes ready before the next turn of the executor.
+        send.try_send(Ok(InputAccess::Ready)).ok();
+        rig.run(cx, 8);
+        assert_eq!(rig.output.input_starts(), 0);
+        assert_eq!(rig.output.output_starts(), 0);
+        assert!(!rig.read(cx, |app, _| app.live.mic_on()));
+    }
+}
+
+#[gpui_kit::test]
+async fn live_quit_during_first_play_cancels_connection_before_arrange_prompt(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(cx).await;
+    rig.click(cx, "workspace-arrange");
+    act(cx, rig.h, mute_master);
+    rig.click(cx, "workspace-live");
+    let (song, _) = rig.two_songs(cx, dir.path()).await;
+    rig.key(cx, SECONDARY_S);
+    cx.wait_for(rig.h, TIMEOUT, |_, cx| !rig.view.read(cx).live.busy())
+        .await;
+    rig.cue(cx, song);
+    let starts = rig.output.output_starts();
+    let view = rig.view.clone();
+    act(cx, rig.h, |w, cx| {
+        w.click("live-play", cx);
+        view.update(cx, |app, cx| {
+            assert!(app.live.playing() && app.live.port.is_none());
+            assert!(!app.should_close(w, cx));
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+    rig.run(cx, 16);
+    assert!(rig.read(cx, |app, _| app.session.dirty()
+        && !app.live.visible
+        && app.live.port.is_none()));
+    assert_eq!(rig.output.output_starts(), starts);
+    assert_eq!(rig.output.input_starts(), 0);
 }
 
 #[gpui_kit::test]
@@ -410,6 +477,10 @@ async fn live_preparing_never_queues_play_and_the_last_selection_wins(cx: &mut T
     assert!(rig.read(cx, |app, cx| {
         app.live.pending.is_some() && app.live_play_blocked(cx).is_some()
     }));
+    act(cx, rig.h, |window, _| {
+        assert!(label(window, "live-current").contains("Preparing A"));
+        assert!(window.try_find("live-status").is_none());
+    });
     rig.key(cx, "space");
     rig.wait_cued(cx, a);
     rig.hears(cx, 0.);
@@ -537,6 +608,11 @@ async fn live_keys_respect_composition_repeat_and_escape_order(cx: &mut TestAppC
     };
     rig.row_action(cx, a, "Rename…");
     act(cx, rig.h, |w, cx| {
+        let Some(AnyInputState::Input(input)) = w.focused_input(cx) else {
+            panic!("rename must own focused text input");
+        };
+        w.input("t test", cx);
+        assert!(input.read(cx).value().contains("t test"));
         compose(w, cx);
         w.press("space", cx);
         w.press("t", cx);
@@ -676,6 +752,14 @@ async fn live_close_asks_about_unsaved_changes_and_reopening_starts_nothing(
         (0, 0)
     );
 
+    rig.mic_on(cx);
+    for (id, gain) in [(b, VOICE_B), (a, VOICE_A)] {
+        rig.cue(cx, id);
+        rig.hears(cx, gain);
+    }
+    rig.click(cx, "live-mic");
+    rig.hears(cx, 0.);
+
     // Quitting with unsaved changes asks too, and Cancel keeps the window.
     rig.row_action(cx, a, "Move up");
     let mut visual = VisualTestContext::from_window(rig.h, cx);
@@ -690,6 +774,48 @@ async fn live_close_asks_about_unsaved_changes_and_reopening_starts_nothing(
         cx.update_window(rig.h, |_, _, _| ()).is_err(),
         "the window closed"
     );
+}
+
+#[gpui_kit::test]
+async fn live_cue_during_import_keeps_the_selection_and_the_import(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(cx).await;
+    let (a, b) = rig.two_songs(cx, dir.path()).await;
+    rig.cue(cx, a);
+    rig.click(cx, "live-add");
+    let third = wav(dir.path(), "C.wav", RATE, RATE);
+    cx.simulate_path_prompt_response(|_| Some(vec![third]));
+    rig.select(cx, b);
+    rig.key(cx, "space");
+    rig.wait_cued(cx, b);
+    cx.wait_for(rig.h, TIMEOUT, |_, cx| !rig.view.read(cx).live.busy())
+        .await;
+    assert_eq!(rig.songs(cx).len(), 3);
+    assert_eq!(rig.active(cx), Some(b));
+    assert_eq!(rig.output.output_starts(), 0);
+    rig.click(cx, "live-play");
+    rig.hears(cx, BACKING_B);
+}
+
+#[gpui_kit::test]
+async fn live_cleanup_warning_does_not_mark_a_saved_revision_dirty(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(cx).await;
+    rig.create_set(cx, dir.path().join("Friday")).await;
+    let folder = dir.path().join("Friday");
+    std::fs::create_dir(folder.join("Friday.foil-live-recovery")).unwrap();
+    rig.change(cx, LiveChange::Rename("Saturday".to_owned()));
+    rig.key(cx, SECONDARY_S);
+    cx.wait_for(rig.h, TIMEOUT, |_, cx| !rig.view.read(cx).live.busy())
+        .await;
+    assert!(!rig.read(cx, |app, _| app.live.dirty()));
+    act(cx, rig.h, |w, _| {
+        assert!(label(w, "live-notice").contains("Saved, but the old recovery copy"));
+    });
+    let (_, saved) =
+        foil_project::session::storage::live::LiveFile::open(&folder.join("Friday.foil-live"))
+            .unwrap();
+    assert_eq!(saved.name(), "Saturday");
 }
 
 #[gpui_kit::test]

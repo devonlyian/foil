@@ -20,6 +20,25 @@ pub(super) enum Field {
     Param(&'static str, u64),
 }
 
+/// What a control edits. A control made for another scope is replaced, with what was typed in it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    Talk,
+    Scene(SongId, SceneId),
+    Param(Owner, ParamTarget),
+}
+
+fn value_id(field: Field) -> ElementId {
+    match field {
+        Field::Mic => "live-value-mic".into(),
+        Field::Backing => "live-value-backing".into(),
+        Field::Reverb => "live-value-reverb".into(),
+        Field::Delay => "live-value-delay".into(),
+        Field::Talk => "live-value-talk".into(),
+        Field::Param(_, address) => ("live-value-param", address).into(),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Bounds {
     min: f32,
@@ -43,9 +62,12 @@ pub(super) const SEND: Bounds = Bounds {
 
 pub(super) struct Numeric {
     slider: Entity<SliderState>,
-    input: Entity<InputState>,
+    pub(super) input: Entity<InputState>,
     /// The value both controls show.
     shown: f32,
+    /// The text last written to or committed from the field. Anything else was typed.
+    text: SharedString,
+    pub(super) scope: Scope,
     bounds: Bounds,
     _subscriptions: [Subscription; 2],
 }
@@ -53,6 +75,7 @@ pub(super) struct Numeric {
 impl Numeric {
     fn new(
         field: Field,
+        scope: Scope,
         bounds: Bounds,
         value: f32,
         window: &mut Window,
@@ -70,45 +93,53 @@ impl Numeric {
             };
             state.default_value(value)
         });
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(number(value)));
+        let text = SharedString::from(number(value));
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(text.clone()));
         let subscriptions = [
             cx.subscribe_in(&slider, window, move |app, _, event, window, cx| {
                 let (value, commit) = match event {
                     SliderEvent::Change(value) => (value, false),
                     SliderEvent::Release(value) => (value, true),
                 };
-                if let SliderValue::Single(value) = value {
+                if let SliderValue::Single(value) = value
+                    && app.live_field_scope(field) == Some(scope)
+                {
                     app.live_rack_value(field, *value, commit, window, cx);
                 }
             }),
             cx.subscribe_in(&input, window, move |app, input, event, window, cx| {
-                if !matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                // A blur can arrive after the panel moved on to another song or scene.
+                if !matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
+                    || app.live_field_scope(field) != Some(scope)
+                {
                     return;
                 }
-                let typed = input.read(cx).value().trim().parse::<f32>().ok();
+                let typed = input.read(cx).value();
                 let Some(control) = app.live.rack.numeric.get_mut(&field) else {
                     return;
                 };
-                let shown = control.shown;
-                let Some(value) = typed
-                    .filter(|value| value.is_finite())
-                    .map(|value| value.clamp(bounds.min, bounds.max))
-                else {
-                    input.update(cx, |input, cx| input.set_value(number(shown), window, cx));
+                // Untouched text may be older than the value and is never committed.
+                if typed == control.text {
                     return;
-                };
-                // Unchanged text must not commit again when the field loses focus.
-                if number(value) != number(shown) {
-                    control.shown = f32::NAN;
+                }
+                // The next frame writes the accepted value back, also over rejected text.
+                control.text = typed.clone();
+                control.shown = f32::NAN;
+                if let Ok(value) = typed.trim().parse::<f32>()
+                    && value.is_finite()
+                {
+                    let value = value.clamp(bounds.min, bounds.max);
                     app.live_rack_value(field, value, true, window, cx);
                 }
-                input.update(cx, |input, cx| input.set_value(number(value), window, cx));
+                cx.notify();
             }),
         ];
         Self {
             slider,
             input,
             shown: value,
+            text,
+            scope,
             bounds,
             _subscriptions: subscriptions,
         }
@@ -128,6 +159,7 @@ fn number(value: f32) -> String {
 
 /// The settings of one built-in effect, applied together.
 pub(super) struct ParamDraft {
+    pub(super) owner: Owner,
     target: ParamTarget,
     plugin: PluginState,
 }
@@ -166,10 +198,26 @@ fn fixed(parameter: EffectParameter) -> bool {
 }
 
 impl FoilApp {
+    /// What `field` edits now, or `None` when the panel has nothing for it.
+    pub(super) fn live_field_scope(&self, field: Field) -> Option<Scope> {
+        match field {
+            Field::Talk => Some(Scope::Talk),
+            Field::Param(..) => {
+                let draft = self.live.rack.params.as_ref()?;
+                (Some(draft.owner) == self.live_rack_owner())
+                    .then_some(Scope::Param(draft.owner, draft.target))
+            }
+            Field::Mic | Field::Backing | Field::Reverb | Field::Delay => Some(Scope::Scene(
+                self.live_rack_song()?.id(),
+                self.live_rack_scene_ref()?.id,
+            )),
+        }
+    }
+
     /// A labelled slider with a field for typing the value.
     pub(super) fn live_numeric(
         &mut self,
-        field: Field,
+        (field, scope): (Field, Scope),
         label: impl Into<SharedString>,
         (bounds, value): (Bounds, f32),
         enabled: bool,
@@ -182,17 +230,23 @@ impl FoilApp {
             .rack
             .numeric
             .entry(field)
-            .or_insert_with(|| Numeric::new(field, bounds, value, window, cx));
+            .or_insert_with(|| Numeric::new(field, scope, bounds, value, window, cx));
+        debug_assert!(control.scope == scope);
         debug_assert!(control.bounds.min == bounds.min && control.bounds.max == bounds.max);
         if control.shown != value {
             control.shown = value;
             control
                 .slider
                 .update(cx, |slider, cx| slider.set_value(value, window, cx));
-            if !control.input.focus_handle(cx).is_focused(window) {
+            // Text being typed stays; untouched text follows the value even while focused.
+            if !control.input.focus_handle(cx).is_focused(window)
+                || control.input.read(cx).value() == control.text
+            {
+                control.text = number(value).into();
+                let text = control.text.clone();
                 control
                     .input
-                    .update(cx, |input, cx| input.set_value(number(value), window, cx));
+                    .update(cx, |input, cx| input.set_value(text, window, cx));
             }
         }
         crate::arrange::column()
@@ -208,7 +262,7 @@ impl FoilApp {
                             .min_w_0(),
                     )
                     .child(
-                        div().w_16().child(
+                        div().id(value_id(field)).test_support().w_16().child(
                             crate::arrange::text_input(&control.input, cx)
                                 .aria_label(label)
                                 .disabled(!enabled),
@@ -290,21 +344,31 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(plugin) = self.live_param_source(target) else {
+        let (Some(owner), Some(plugin)) = (self.live_rack_owner(), self.live_param_source(target))
+        else {
             return;
         };
         self.live.rack.return_focus = window.focused(cx);
         self.live.rack.picker = None;
-        self.live.rack.params = Some(ParamDraft { target, plugin });
+        self.live.rack.params = Some(ParamDraft {
+            owner,
+            target,
+            plugin,
+        });
         cx.notify();
     }
 
     fn apply_live_params(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.retire_live_drafts(window, cx);
         let Some(draft) = self.live.rack.params.take() else {
             return;
         };
-        let ParamDraft { target, plugin } = draft;
-        if self.live.rack.target == Target::Talk {
+        let ParamDraft {
+            owner,
+            target,
+            plugin,
+        } = draft;
+        if owner == Owner::Talk {
             if let ParamTarget::Slot(id) = target {
                 self.change_live_talk(
                     |inserts, _| {
@@ -342,11 +406,12 @@ impl FoilApp {
     ) -> Option<Div> {
         let draft = self.live.rack.params.as_ref()?;
         let (target, plugin) = (draft.target, draft.plugin.clone());
+        let scope = Scope::Param(draft.owner, target);
         let Some(effect) = self
             .live_param_source(target)
             .and_then(|_| plugin.key().built_in())
         else {
-            // Another song or preset is shown now.
+            // The edited slot is gone.
             self.live.rack.params = None;
             return None;
         };
@@ -359,7 +424,8 @@ impl FoilApp {
         )));
         for parameter in effect.parameters().filter(|p| p.band().is_none()) {
             if !fixed(parameter) {
-                panel = panel.child(self.live_parameter(parameter, &plugin, can_edit, window, cx));
+                panel = panel
+                    .child(self.live_parameter(parameter, scope, &plugin, can_edit, window, cx));
             }
         }
         if effect == BuiltInEffect::Equalizer {
@@ -400,8 +466,9 @@ impl FoilApp {
                     .parameters()
                     .filter(|p| p.band() == Some(band) && p.address() % 32 != 0)
                 {
-                    panel =
-                        panel.child(self.live_parameter(parameter, &plugin, can_edit, window, cx));
+                    panel = panel.child(
+                        self.live_parameter(parameter, scope, &plugin, can_edit, window, cx),
+                    );
                 }
             }
             let free = states.into_iter().find(|&p| value_of(&plugin, p) == 0.);
@@ -456,6 +523,7 @@ impl FoilApp {
     fn live_parameter(
         &mut self,
         parameter: EffectParameter,
+        scope: Scope,
         plugin: &PluginState,
         enabled: bool,
         window: &mut Window,
@@ -509,7 +577,10 @@ impl FoilApp {
             logarithmic,
         };
         self.live_numeric(
-            Field::Param(parameter.effect().id(), parameter.address()),
+            (
+                Field::Param(parameter.effect().id(), parameter.address()),
+                scope,
+            ),
             label,
             (bounds, value),
             enabled,

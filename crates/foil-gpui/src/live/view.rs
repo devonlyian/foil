@@ -69,8 +69,10 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", LivePlayPause, LIVE),
         KeyBinding::new("space", NoAction, Some("FoilLive > PopupMenu")),
         KeyBinding::new("space", NoAction, Some("FoilLive > Input")),
+        KeyBinding::new("space", NoAction, Some("FoilLiveEditor > Input")),
         KeyBinding::new("t", LiveTalk, LIVE),
         KeyBinding::new("t", NoAction, Some("FoilLive > Input")),
+        KeyBinding::new("t", NoAction, Some("FoilLiveEditor > Input")),
         KeyBinding::new("t", NoAction, Some("FoilLive > PopupMenu")),
         KeyBinding::new("escape", LiveDismiss, LIVE),
         KeyBinding::new("escape", LiveDismiss, LIST),
@@ -298,7 +300,7 @@ impl FoilApp {
 
     fn live_toolbar(&mut self, l: LiveLayout, p: Palette, cx: &mut Context<Self>) -> Div {
         let open = self.live.document.is_some();
-        let busy = self.live.files.busy();
+        let busy = self.live.busy();
         let status = self.live.files.status(cx);
         let cancellable = self.live.files.cancellable();
         let devices_text = SharedString::from(self.live_devices_toolbar_text(cx));
@@ -476,7 +478,13 @@ impl FoilApp {
             set.and_then(|set| set.song(id))
                 .map(|song| song.name().to_owned())
         };
-        let current = self.live.current_song().and_then(song_name);
+        let current = self
+            .live
+            .active
+            .as_ref()
+            .and_then(|active| song_name(active.id));
+        let talk = self.live.status.as_ref().map_or(self.live.talk, |s| s.talk);
+        let held = self.live.status.as_ref().is_some_and(|s| s.talk_held);
         let pending = self
             .live
             .pending
@@ -486,7 +494,9 @@ impl FoilApp {
         let (title, status): (SharedString, Option<SharedString>) = if let Some(name) = pending {
             (
                 m::sentence!(locale, text::PREPARING, name).into(),
-                current.map(|name| m::sentence!(locale, text::VOCAL_IN_USE, name).into()),
+                current
+                    .filter(|_| !talk)
+                    .map(|name| m::sentence!(locale, text::VOCAL_IN_USE, name).into()),
             )
         } else {
             let status = if !has_current {
@@ -498,6 +508,8 @@ impl FoilApp {
                 .is_some_and(|active| matches!(active.backing, Backing::Failed(_)))
             {
                 Some(text::RETRY_BACKING.text(cx).into())
+            } else if self.live.stopping() {
+                Some(text::STOPPING.text(cx).into())
             } else if self.live.ended() {
                 Some(text::ENDED.text(cx).into())
             } else if let Some(reason) = self.live_play_blocked(cx) {
@@ -511,6 +523,11 @@ impl FoilApp {
                 current.map_or_else(|| text::NO_SONG.text(cx).into(), SharedString::from),
                 status,
             )
+        };
+        let status = if held {
+            Some(text::TALK_HELD.text(cx).into())
+        } else {
+            status
         };
         let full = title.clone();
         column()
@@ -540,7 +557,7 @@ impl FoilApp {
                     .role(Role::Status)
                     .test_support()
                     .min_w_0()
-                    .text_color(p.secondary)
+                    .text_color(if held { p.warn } else { p.secondary })
                     .aria_label(status.clone())
                     .child(status)
             }))
@@ -793,8 +810,8 @@ impl FoilApp {
     fn live_footer(&mut self, l: LiveLayout, p: Palette, cx: &mut Context<Self>) -> Div {
         let open = self.live.document.is_some();
         let (has_previous, has_next) = self.live_neighbors();
-        let running = self.live.running();
-        let can_play = running || self.live_play_blocked(cx).is_none();
+        let running = self.live.running() && !self.live.stopping();
+        let can_play = !self.live.stopping() && (running || self.live_play_blocked(cx).is_none());
         let selected = self.live.current_song().is_some() || self.live.pending.is_some();
         let looping = self.live.looping();
         let click = self.live.click();

@@ -17,7 +17,7 @@ const BACKING_FAILED: Message = Message::new(
     "The preset is ready, but the backing track is not",
     "프리셋은 준비됐지만 반주를 준비하지 못했습니다",
 );
-const NEEDS_APPROVAL: Message = Message::new(
+pub(super) const NEEDS_APPROVAL: Message = Message::new(
     "Approve this song’s plug-ins before it can be prepared",
     "이 곡의 플러그인을 승인해야 준비할 수 있습니다",
 );
@@ -28,6 +28,22 @@ pub(crate) const NO_OUTPUT: Message = Message::new(
 const STOP_TO_EDIT: Message = Message::new(
     "Stop the backing track before changing this",
     "바꾸려면 먼저 반주를 정지하세요",
+);
+pub(super) const NOT_PREPARED: Message = Message::new(
+    "The selected song is not prepared. Choose it again, or choose another song",
+    "선택한 곡이 준비되지 않았습니다. 다시 선택하거나 다른 곡을 선택하세요",
+);
+const WAIT_FOR_SONG: Message = Message::new(
+    "Wait for the song to finish preparing before changing its sound",
+    "곡 준비가 끝난 뒤에 소리 설정을 바꾸세요",
+);
+const WAIT_FOR_CHANGE: Message = Message::new(
+    "Wait for the previous change to finish preparing",
+    "이전 변경의 준비가 끝난 뒤에 다시 바꾸세요",
+);
+const CHANGE_NOT_SAVED: Message = Message::new(
+    "The change was not saved",
+    "변경 내용을 저장하지 않았습니다",
 );
 
 /// Stops the workers of one cue request. Never cancel `host` once its rack has arrived: that
@@ -52,6 +68,8 @@ pub(crate) struct CueRequest {
     generation: u64,
     /// The backing has finished; only the engine's acknowledgement is missing.
     finished: bool,
+    /// The edit that enters the document once its rack exists.
+    change: Option<LiveChange>,
     cancel: Cancel,
     _task: Task<()>,
 }
@@ -76,6 +94,26 @@ pub(crate) struct ActiveSong {
     pub(crate) generation: u64,
 }
 
+/// Whether the rack or backing prepared for `old` no longer fits `new`.
+fn needs_prepare(old: &LiveSong, new: &LiveSong) -> bool {
+    old.semitones() != new.semitones()
+        || old.media().analysis() != new.media().analysis()
+        || old.preset().inserts() != new.preset().inserts()
+        || old.preset().reverb() != new.preset().reverb()
+        || old.preset().delay() != new.preset().delay()
+}
+
+impl LiveState {
+    /// A preset change is still being prepared and has not reached the document.
+    pub(crate) fn applying_edit(&self) -> bool {
+        self.playback.talk_task.is_some()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.change.is_some())
+    }
+}
+
 fn scene_for(preset: &SongPreset, kept: Option<Scene>) -> Scene {
     kept.filter(|scene| preset.scene(scene.id).is_some())
         .or_else(|| preset.scene(preset.initial_scene()).cloned())
@@ -90,12 +128,9 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.live.files.busy() {
+        if self.live.set().and_then(|set| set.song(id)).is_none() {
             return;
         }
-        let Some(song) = self.live.set().and_then(|set| set.song(id)).cloned() else {
-            return;
-        };
         self.live.focused = Some(id);
         cx.notify();
         if self
@@ -107,18 +142,24 @@ impl FoilApp {
             return;
         }
         if self.live.playback.incoming.is_none()
-            && self
-                .live
-                .active
-                .as_ref()
-                .is_some_and(|active| active.id == id)
+            && let Some(active) = &self.live.active
+            && active.id == id
         {
+            // Choosing the song in use withdraws the other request. It is prepared again only
+            // if its engine took the rack away.
+            let unloaded = matches!(active.backing, Backing::Unloaded);
             self.abandon_live_cue();
             self.live.playback.blocked = None;
+            self.live.notice.clear();
+            if unloaded {
+                self.live_reload_current(window, cx);
+            }
             return;
         }
         self.live.rack.cancel_editor();
-        self.prepare_live_song(song, None, None, window, cx);
+        if let Some(song) = self.live.set().and_then(|set| set.song(id)).cloned() {
+            self.prepare_live_song(song, None, None, window, cx);
+        }
     }
 
     pub(crate) fn live_neighbor(
@@ -148,20 +189,73 @@ impl FoilApp {
 
     /// Prepares the blocked or current song again, keeping its scene.
     pub(crate) fn live_reprepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.live.active.as_ref();
-        let Some(id) = self
+        let target = self.live.playback.blocked.or(self
             .live
-            .playback
-            .blocked
-            .or(active.map(|active| active.id))
-        else {
+            .active
+            .as_ref()
+            .map(|active| active.id));
+        if let Some(id) = target {
+            self.live_prepare_again(id, window, cx);
+        }
+    }
+
+    /// Prepares the song in use again, keeping its scene. A refused selection of another song
+    /// still keeps Play off.
+    pub(crate) fn live_reload_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active) = &self.live.active else {
             return;
         };
-        let scene = active
-            .filter(|active| active.id == id)
-            .map(|active| active.scene.clone());
+        let (id, scene) = (active.id, active.scene.clone());
+        let blocked = self.live.playback.blocked.filter(|blocked| *blocked != id);
         if let Some(song) = self.live.set().and_then(|set| set.song(id)).cloned() {
-            self.prepare_live_song(song, scene, None, window, cx);
+            self.prepare_live_song(song, Some(scene), None, window, cx);
+            self.live.playback.blocked = self.live.playback.blocked.or(blocked);
+        }
+    }
+
+    pub(super) fn live_prepare_again(
+        &mut self,
+        id: SongId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .live
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == id)
+        {
+            self.live_reload_current(window, cx);
+            return;
+        }
+        if let Some(song) = self.live.set().and_then(|set| set.song(id)).cloned() {
+            self.prepare_live_song(song, None, None, window, cx);
+        }
+    }
+
+    /// Drops the preparation made for an engine that is going away. An edit still being
+    /// prepared is not saved, and a selection that never took effect keeps Play off.
+    pub(super) fn drop_live_selection(&mut self, cx: &mut Context<Self>) {
+        let pending = self.live.pending.as_ref();
+        let edit = pending.is_some_and(|pending| pending.change.is_some());
+        let selected = pending.map(|pending| pending.id).or(self
+            .live
+            .playback
+            .incoming
+            .as_ref()
+            .map(|song| song.id));
+        self.abandon_live_cue();
+        if edit {
+            self.live_notice(CHANGE_NOT_SAVED.text(cx), cx);
+        }
+        if let Some(id) = selected
+            && self
+                .live
+                .active
+                .as_ref()
+                .is_none_or(|active| active.id != id)
+        {
+            self.live.playback.blocked = Some(id);
         }
     }
 
@@ -195,6 +289,16 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) {
         let id = song.id();
+        // An edit is saved only once its rack is prepared, so nothing replaces its request.
+        if self
+            .live
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.change.is_some())
+        {
+            self.live_notice(WAIT_FOR_CHANGE.text(cx), cx);
+            return;
+        }
         self.abandon_live_cue();
         self.stop_live_backing(cx);
         self.live.playback.generation += 1;
@@ -267,7 +371,9 @@ impl FoilApp {
                 let source = file
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .open_media(media.digest(), media.kind())
+                    .open_media(media.digest(), media.kind(), &|| {
+                        cancel.load(Ordering::Relaxed)
+                    })
                     .map_err(|error| error.to_string())?;
                 prepare_backing(source, &song, rate_hz, &|| cancel.load(Ordering::Relaxed))
                     .map_err(|error| error.to_string())
@@ -282,11 +388,7 @@ impl FoilApp {
                 let prepared = match rack {
                     Ok(prepared) => prepared,
                     Err(error) => {
-                        app.live.pending = None;
-                        let problem: SharedString =
-                            format!("{}\n{error}", PREPARE_FAILED.text(cx)).into();
-                        app.live.playback.problems.insert(id, problem.clone());
-                        app.live_notice(problem, cx);
+                        app.fail_live_preparation(id, error.to_string(), cx);
                         return false;
                     }
                 };
@@ -295,9 +397,14 @@ impl FoilApp {
                     && app.live.set().and_then(|set| set.song(id)) != Some(original)
                 {
                     let current = app.live.set().and_then(|set| set.song(id)).cloned();
+                    let wanted = app.live.playback.want_play.is_some();
                     app.live.pending = None;
                     if let Some(current) = current {
                         app.prepare_live_song(current, Some(next.scene.clone()), None, window, cx);
+                        if wanted {
+                            app.live.playback.want_play =
+                                app.live.pending.as_ref().map(|pending| pending.generation);
+                        }
                     }
                     return false;
                 }
@@ -305,9 +412,15 @@ impl FoilApp {
                     pending.cancel.host = None;
                 }
                 if !app.hand_over_live_song(Box::new(prepared), next, cx) {
-                    app.abandon_live_cue();
+                    let reason = app.live.notice.clone();
+                    app.fail_live_preparation(id, reason, cx);
                     return false;
                 }
+                let change = app
+                    .live
+                    .pending
+                    .as_mut()
+                    .and_then(|pending| pending.change.take());
                 if let Some(change) = change {
                     app.commit_live_change(change, window, cx);
                 }
@@ -328,6 +441,7 @@ impl FoilApp {
             id,
             generation,
             finished: false,
+            change,
             cancel: Cancel {
                 host: Some(host),
                 backing: backing_cancel,
@@ -345,6 +459,30 @@ impl FoilApp {
                 .is_some_and(|pending| pending.generation == generation)
     }
 
+    /// The request in flight gave no rack: an edit is not saved and the old rack stays, and a
+    /// cued song keeps Play off so the previous one does not start in its place.
+    fn fail_live_preparation(&mut self, id: SongId, reason: String, cx: &mut Context<Self>) {
+        let edit = self
+            .live
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.change.is_some());
+        // Nothing is left to hand over; dropping the request must not cancel a live rack.
+        self.live.pending = None;
+        self.live.playback.want_play = None;
+        let headline = if edit {
+            CHANGE_NOT_SAVED
+        } else {
+            PREPARE_FAILED
+        };
+        let problem: SharedString = format!("{}\n{reason}", headline.text(cx)).into();
+        if !edit {
+            self.live.playback.blocked = Some(id);
+            self.live.playback.problems.insert(id, problem.clone());
+        }
+        self.live_notice(problem, cx);
+    }
+
     /// Gives the new rack to a running engine, or keeps it until Play or the microphone.
     fn hand_over_live_song(
         &mut self,
@@ -356,9 +494,8 @@ impl FoilApp {
             if !self.live_send(LiveCommand::Cue(prepared), cx) {
                 return false;
             }
-            let mix = self.live_mix_of(&next);
             self.live.playback.incoming = Some(next);
-            self.live_send(LiveCommand::Mix(mix), cx);
+            self.send_live_mix(cx);
         } else {
             self.live.playback.held = Some(prepared);
             self.live.playback.incoming = None;
@@ -393,7 +530,7 @@ impl FoilApp {
                 ) {
                     Ok(())
                 } else {
-                    Err(String::new())
+                    Err(self.live.notice.clone())
                 };
                 match attached {
                     Ok(()) => Backing::Ready,
@@ -440,15 +577,15 @@ impl FoilApp {
         }
     }
 
-    /// The engine confirmed the cued song at a block boundary.
-    pub(crate) fn acknowledge_live_song(&mut self, song: SongId, generation: u64) {
-        if self
+    /// The engine confirmed the cued song at a block boundary. Returns whether it became current.
+    pub(crate) fn acknowledge_live_song(&mut self, song: SongId, generation: u64) -> bool {
+        let confirmed = self
             .live
             .playback
             .incoming
             .as_ref()
-            .is_some_and(|next| next.id == song && next.generation == generation)
-        {
+            .is_some_and(|next| next.id == song && next.generation == generation);
+        if confirmed {
             self.live.active = self.live.playback.incoming.take();
             if self
                 .live
@@ -459,6 +596,7 @@ impl FoilApp {
                 self.live.pending = None;
             }
         }
+        confirmed
     }
 
     /// Replaces the current scene without touching the document.
@@ -478,7 +616,7 @@ impl FoilApp {
 
     /// Applies a document change, preparing the current song or the talk rack first if it
     /// depends on the change. A failed preparation leaves both as they were.
-    pub(crate) fn apply_live_change(
+    pub(crate) fn live_change(
         &mut self,
         change: LiveChange,
         window: &mut Window,
@@ -492,6 +630,10 @@ impl FoilApp {
             return;
         }
         if next.revision() == set.revision() {
+            return;
+        }
+        if let Some(reason) = self.live_change_wait(&change, set, &next) {
+            self.live_notice(reason.text(cx), cx);
             return;
         }
         let active = self.live.active.as_ref().map(|active| active.id);
@@ -514,7 +656,7 @@ impl FoilApp {
                     .is_some_and(|song| song.id == id)
                     || active == Some(id)
                 {
-                    self.clear_live_song(cx);
+                    self.clear_live_song(id, cx);
                 }
                 if self.live.playback.blocked == Some(id) {
                     self.live.playback.blocked = None;
@@ -524,12 +666,7 @@ impl FoilApp {
             LiveChange::ReplaceSong(_) | LiveChange::SetAnalysis { .. } => {
                 let changed = active.and_then(|id| {
                     let (old, new) = (set.song(id)?, next.song(id)?);
-                    (old.semitones() != new.semitones()
-                        || old.media().analysis() != new.media().analysis()
-                        || old.preset().inserts() != new.preset().inserts()
-                        || old.preset().reverb() != new.preset().reverb()
-                        || old.preset().delay() != new.preset().delay())
-                    .then(|| new.clone())
+                    needs_prepare(old, new).then(|| new.clone())
                 });
                 if let Some(song) = changed {
                     if !self.live.editable() {
@@ -561,6 +698,44 @@ impl FoilApp {
         self.commit_live_change(change, window, cx);
     }
 
+    /// Why `change`, which turns `set` into `next`, has to wait for what is being prepared.
+    fn live_change_wait(
+        &self,
+        change: &LiveChange,
+        set: &LiveSet,
+        next: &LiveSet,
+    ) -> Option<Message> {
+        let touches = |id: SongId| match change {
+            LiveChange::ReplaceSong(song) => song.id() == id,
+            LiveChange::SetAnalysis { media, .. } => set
+                .song(id)
+                .is_some_and(|song| song.media().digest() == *media),
+            _ => false,
+        };
+        // An edit in flight replaces its whole song, and Talk is replaced as a whole too.
+        if self
+            .live
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.change.is_some() && touches(pending.id))
+            || (matches!(change, LiveChange::SetTalk(_)) && self.live.playback.talk_task.is_some())
+        {
+            return Some(WAIT_FOR_CHANGE);
+        }
+        // Preparing the current song again would drop the selection in flight, and a rack
+        // already on its way to the engine would be out of date.
+        let stale = |id: SongId| {
+            set.song(id)
+                .zip(next.song(id))
+                .is_some_and(|(old, new)| needs_prepare(old, new))
+        };
+        let incoming = self.live.playback.incoming.as_ref().map(|song| song.id);
+        let selecting = self.live.pending.is_some() || incoming.is_some();
+        let current = self.live.active.as_ref().map(|active| active.id);
+        (selecting && current.is_some_and(stale) || incoming.is_some_and(stale))
+            .then_some(WAIT_FOR_SONG)
+    }
+
     fn replace_live_talk(
         &mut self,
         talk: VocalPreset,
@@ -581,13 +756,25 @@ impl FoilApp {
                 if app.live.generation != document {
                     return;
                 }
-                match prepared {
-                    Ok(prepared) => {
-                        if app.live_send(LiveCommand::ReplaceTalk(Box::new(prepared)), cx) {
-                            app.commit_live_change(change, window, cx);
+                // This runs inside the task being dropped; it has no further await.
+                app.live.playback.talk_task = None;
+                // With the engine gone there is no rack to replace: the next one is built
+                // from the document.
+                let replaced = prepared
+                    .map_err(|error| error.to_string())
+                    .and_then(|prepared| {
+                        let alive = app.live.port.as_ref().is_some_and(LiveHandle::is_alive);
+                        let command = LiveCommand::ReplaceTalk(Box::new(prepared));
+                        if alive && !app.live_send(command, cx) {
+                            return Err(app.live.notice.clone());
                         }
+                        Ok(())
+                    });
+                match replaced {
+                    Ok(()) => app.commit_live_change(change, window, cx),
+                    Err(reason) => {
+                        app.live_notice(format!("{}\n{reason}", CHANGE_NOT_SAVED.text(cx)), cx)
                     }
-                    Err(error) => app.live_notice(error, cx),
                 }
             })
             .ok();
@@ -628,14 +815,23 @@ impl FoilApp {
         }
     }
 
-    /// Removes the current song: the backing stops and the microphone goes off first.
-    fn clear_live_song(&mut self, cx: &mut Context<Self>) {
+    /// Removes the current song: the backing stops and the microphone goes off first. Another
+    /// song already on its way to the engine stays selected.
+    fn clear_live_song(&mut self, removed: SongId, cx: &mut Context<Self>) {
         self.stop_live_backing(cx);
         self.live_mic_off(cx);
-        self.live_send_if_streaming(LiveCommand::ClearSong, cx);
+        if self
+            .live
+            .playback
+            .incoming
+            .as_ref()
+            .is_none_or(|song| song.id == removed)
+        {
+            self.live_send_if_streaming(LiveCommand::ClearSong, cx);
+            self.live.playback.incoming = None;
+        }
         self.live.active = None;
         self.live.playback.held = None;
-        self.live.playback.incoming = None;
         self.live.playback.looping = false;
     }
 

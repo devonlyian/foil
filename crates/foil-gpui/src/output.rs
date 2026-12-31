@@ -519,7 +519,8 @@ impl FoilApp {
     }
 
     pub(crate) fn audio_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.live.visible {
+        // Reports belong to whoever holds the output, not to the screen that is showing.
+        if self.live.port.is_some() {
             if let Some(audio) = &mut self.audio
                 && let Some(engine) = &mut audio.engine
             {
@@ -606,13 +607,11 @@ impl FoilApp {
             }
             audio.status.panic_latched = true;
             audio.status.state = PlaybackState::Stopped;
-            if self.live.visible {
-                self.live_panic(cx);
-                cx.notify();
-                return;
-            }
-            self.transport.playing = false;
             let same_window = audio.window.window_id() == window.window_handle().window_id();
+            // Both screens stop. Live lets go of the output and its pending work first, so the
+            // arrangement cleanup below reaches an engine that accepts it.
+            self.live_panic(cx);
+            self.transport.playing = false;
             if same_window {
                 self.dismiss_monitor_confirmation(window, cx);
             }

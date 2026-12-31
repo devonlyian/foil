@@ -177,9 +177,14 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.live.backing.grid.take().is_none() {
+        if self.live.backing.grid.is_none() {
             return false;
         }
+        // Escape does nothing to a draft being applied; it must not fall through to Panic.
+        if self.live.applying_edit() {
+            return true;
+        }
+        self.live.backing.grid = None;
         self.live.focus.focus(window, cx);
         cx.notify();
         true
@@ -212,7 +217,7 @@ impl FoilApp {
             || state
                 .grid
                 .as_ref()
-                .is_some_and(|draft| draft.media != song.media().digest())
+                .is_some_and(|draft| !draft.edits(song.media()))
     }
 
     /// Follows the current song. Runs after a frame that found the panel out of date.
@@ -221,7 +226,7 @@ impl FoilApp {
             return;
         };
         let (id, range) = (song.id(), song.loop_range());
-        let digest = song.media().digest();
+        let media = Arc::clone(song.media());
         if self.live.backing.fields.is_none() {
             let seek = cx.new(|cx| InputState::new(window, cx));
             let entered = cx.subscribe_in(&seek, window, |app, _, event, window, cx| {
@@ -259,7 +264,7 @@ impl FoilApp {
         if state
             .grid
             .as_ref()
-            .is_some_and(|draft| draft.media != digest)
+            .is_some_and(|draft| !draft.edits(&media))
         {
             state.grid = None;
         }
@@ -362,18 +367,30 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(draft) = &mut self.live.backing.grid {
+        let Some(song) = self.current_live_song() else {
+            return;
+        };
+        let media = Arc::clone(song.media());
+        if self.live.applying_edit() {
+            return;
+        }
+        if let Some(draft) = &mut self.live.backing.grid
+            && draft.edits(&media)
+        {
             draft.analysis.key = key;
             cx.notify();
             return;
         }
-        let Some(song) = self.current_live_song() else {
-            return;
-        };
-        let media = song.media().digest();
-        let mut analysis = song.media().analysis().clone();
+        let mut analysis = media.analysis().clone();
         analysis.key = key;
-        self.live_change(LiveChange::SetAnalysis { media, analysis }, window, cx);
+        self.live_change(
+            LiveChange::SetAnalysis {
+                media: media.digest(),
+                analysis,
+            },
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn render_live_backing(
@@ -414,7 +431,7 @@ impl FoilApp {
                 "live-grid",
                 BEAT_GRID.text(cx),
                 self.live.backing.grid.is_some(),
-                true,
+                !self.live.applying_edit(),
                 Self::toggle_live_grid,
                 cx,
             )))
@@ -434,7 +451,7 @@ impl FoilApp {
             .backing
             .grid
             .as_ref()
-            .filter(|draft| draft.media == song.media().digest())
+            .filter(|draft| draft.edits(song.media()))
             .map_or(song.media().analysis(), |draft| &draft.analysis);
         let key = analysis.key;
         let mut label = key_name(key, cx);
@@ -485,7 +502,7 @@ impl FoilApp {
                 button("live-key", label.clone()),
                 format!("{}: {label}", KEY.text(cx)),
                 choices,
-                !editable && self.live.backing.grid.is_none(),
+                self.live.applying_edit() || !editable && self.live.backing.grid.is_none(),
                 Self::choose_live_key,
                 cx,
             ))

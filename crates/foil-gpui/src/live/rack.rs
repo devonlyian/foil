@@ -19,7 +19,7 @@ use crate::theme::{self, palette};
 
 use editor::{EditorSession, Staged};
 use inserts::Scan;
-use params::{Field, Numeric, ParamDraft};
+use params::{Field, Numeric, ParamDraft, Scope};
 
 /// What the panel shows and edits.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -30,6 +30,13 @@ enum Target {
     /// Another song's preset, edited without loading it.
     Song(SongId),
     Talk,
+}
+
+/// The preset a draft was made for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Talk,
+    Song(SongId),
 }
 
 /// Why a preset can't be prepared yet.
@@ -79,10 +86,10 @@ impl RackState {
         self.target == Target::Talk
     }
 
-    /// Drops a plug-in window and anything it captured; the slot keeps its saved settings.
+    /// Drops an open plug-in window and what it has not reported; the slot keeps its saved
+    /// settings. Settings a closed window left still wait to be applied.
     pub(crate) fn cancel_editor(&mut self) {
         self.editor = None;
-        self.staged = None;
     }
 
     /// The preset to prepare: without the slots left out this time, and only once every plug-in in it
@@ -162,6 +169,24 @@ fn row() -> Div {
 }
 
 impl FoilApp {
+    /// A plug-in window's result is not part of the saved set until Apply succeeds.
+    pub(super) fn live_plugin_decision_pending(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.live.rack.staged.is_none() {
+            return false;
+        }
+        if self.live.rack.target == Target::Talk {
+            self.show_live_rack_target(Target::Current, window, cx);
+        } else {
+            self.live_show_rack(window, cx);
+        }
+        self.live_notice(copy::APPLY_FIRST.text(cx), cx);
+        true
+    }
+
     pub(crate) fn open_live_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_live_rack_target(Target::Talk, window, cx);
     }
@@ -241,13 +266,26 @@ impl FoilApp {
             .is_some_and(|active| active.id == song)
     }
 
+    /// Whose inserts and settings the panel shows.
+    fn live_rack_owner(&self) -> Option<Owner> {
+        if self.live.rack.target == Target::Talk {
+            Some(Owner::Talk)
+        } else {
+            self.live_rack_song().map(|song| Owner::Song(song.id()))
+        }
+    }
+
     /// The scene the faders show: the one playing, or a draft for a song that is not loaded.
     fn live_rack_scene(&self) -> Option<Scene> {
+        self.live_rack_scene_ref().cloned()
+    }
+
+    fn live_rack_scene_ref(&self) -> Option<&Scene> {
         let song = self.live_rack_song()?;
         if let Some(active) = self.live.active.as_ref()
             && active.id == song.id()
         {
-            return Some(active.scene.clone());
+            return Some(&active.scene);
         }
         let preset = song.preset();
         self.live
@@ -256,7 +294,47 @@ impl FoilApp {
             .as_ref()
             .filter(|draft| preset.scene(draft.id).is_some())
             .or_else(|| preset.scene(preset.initial_scene()))
-            .cloned()
+    }
+
+    /// Drops what was typed or chosen for a preset or scene the panel no longer shows, so that
+    /// none of it can reach another one.
+    fn retire_live_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stale: Vec<Field> = self
+            .live
+            .rack
+            .numeric
+            .iter()
+            .filter(|(field, control)| self.live_field_scope(**field) != Some(control.scope))
+            .map(|(field, _)| *field)
+            .collect();
+        let owner = self.live_rack_owner();
+        let song = self.live_rack_song().map(LiveSong::id);
+        let rack = &mut self.live.rack;
+        let mut refocus = false;
+        for field in stale {
+            if let Some(control) = rack.numeric.remove(&field) {
+                refocus |= control.input.focus_handle(cx).is_focused(window);
+            }
+        }
+        if rack
+            .params
+            .as_ref()
+            .is_some_and(|draft| Some(draft.owner) != owner)
+        {
+            rack.params = None;
+            rack.return_focus = None;
+        }
+        if let Some(picker) = rack.picker.take_if(|picker| Some(picker.owner) != owner) {
+            refocus |= picker.filter.focus_handle(cx).is_focused(window);
+            rack.return_focus = None;
+        }
+        if let Some(edit) = rack.name_edit.take_if(|edit| Some(edit.song) != song) {
+            refocus |= edit.input.focus_handle(cx).is_focused(window);
+        }
+        // The focused field is gone with its draft.
+        if refocus {
+            self.live.focus.focus(window, cx);
+        }
     }
 
     /// Recalls or changes levels and switches without touching the document.
@@ -282,6 +360,16 @@ impl FoilApp {
         let Some(song) = self.live_rack_song().cloned() else {
             return;
         };
+        self.change_live_song_preset(song, change, window, cx);
+    }
+
+    fn change_live_song_preset(
+        &mut self,
+        song: LiveSong,
+        change: impl FnOnce(&mut Parts),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let preset = song.preset();
         let mut parts = Parts {
             inserts: preset.inserts().to_vec(),
@@ -346,6 +434,7 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.retire_live_drafts(window, cx);
         if self.live.rack.target == Target::Talk {
             return self.render_live_talk(window, cx);
         }
@@ -360,6 +449,7 @@ impl FoilApp {
             // The edited song left the set.
             self.live.rack.target = Target::Current;
             return column()
+                .children(self.render_live_editor_state(cx))
                 .children(approval)
                 .child(caption(copy::NO_SONG.text(cx), cx))
                 .child(row().child(element(
@@ -453,7 +543,7 @@ impl FoilApp {
                 panel.child(caption(copy::STOP_TO_EDIT.text(cx), cx))
             })
             .child(self.live_numeric(
-                Field::Talk,
+                (Field::Talk, Scope::Talk),
                 copy::MIC_GAIN.text(cx),
                 (params::GAIN, mic_db),
                 can_edit,

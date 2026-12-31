@@ -90,7 +90,7 @@ impl LiveState {
         self.document.as_ref().is_some_and(LiveDocument::dirty)
     }
     pub(crate) fn busy(&self) -> bool {
-        self.files.busy() || self.pending.is_some() || self.rack.busy()
+        self.files.busy() || self.pending.is_some() || self.applying_edit() || self.rack.busy()
     }
 }
 impl FoilApp {
@@ -110,12 +110,8 @@ impl FoilApp {
         self.live.notice = text.to_string();
         cx.notify();
     }
-    fn live_change(&mut self, change: LiveChange, window: &mut Window, cx: &mut Context<Self>) {
-        if self.live.pending.is_none() {
-            self.apply_live_change(change, window, cx);
-        }
-    }
     fn live_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle_live_staged();
         self.refresh_live_list(window, cx);
         self.sync_title(window, cx);
         self.schedule_live_recovery(window, cx);

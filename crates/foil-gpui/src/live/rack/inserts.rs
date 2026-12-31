@@ -31,8 +31,9 @@ pub(super) struct Found {
 
 /// The list of installed effects, to add one or to put one in the place of a slot.
 pub(super) struct Picker {
+    pub(super) owner: Owner,
     replace: Option<SlotId>,
-    filter: Entity<InputState>,
+    pub(super) filter: Entity<InputState>,
     _subscription: Subscription,
 }
 
@@ -42,7 +43,7 @@ enum RowChoice {
     Down(SlotId),
     Remove(SlotId),
     Replace(SlotId),
-    Without(SlotId),
+    Without(SongId, SlotId),
 }
 
 const BUILT_IN: [BuiltInEffect; 4] = [
@@ -200,13 +201,14 @@ impl FoilApp {
                     |app, window, cx| app.open_live_picker(None, window, cx),
                 ))
                 .when(inserts.iter().any(RackSlot::is_external), |actions| {
+                    let id = song.id();
                     actions.child(element(
                         "live-rack-retry",
                         copy::RETRY.text(cx),
                         false,
-                        self.live_rack_is_prepared(song.id()),
+                        self.live_rack_is_prepared(id) && can_edit,
                         cx,
-                        |app, window, cx| app.live_reprepare(window, cx),
+                        move |app, window, cx| app.reprepare_live_rack(id, window, cx),
                     ))
                 }),
         );
@@ -347,7 +349,9 @@ impl FoilApp {
                 can_edit.then_some(RowChoice::Remove(id)),
             ),
         ];
-        if slot.is_external() {
+        if slot.is_external()
+            && let Some(song) = self.live_rack_song().map(LiveSong::id)
+        {
             let excluded = self.live.rack.excluded.contains(&id);
             choices.push((
                 copy::REPLACE.text(cx).to_owned(),
@@ -362,7 +366,8 @@ impl FoilApp {
             choices.push((
                 without.text(cx).to_owned(),
                 excluded,
-                Some(RowChoice::Without(id)),
+                self.live_rack_may_change_chain(song)
+                    .then_some(RowChoice::Without(song, id)),
             ));
         }
         let label = format!("{}: {}", copy::MORE.text(cx), slot.plugin.name());
@@ -383,27 +388,53 @@ impl FoilApp {
             RowChoice::Down(id) => self.move_live_slot(id, true, window, cx),
             RowChoice::Remove(id) => self.live.rack.confirm = Some(Confirm::Slot(id)),
             RowChoice::Replace(id) => self.open_live_picker(Some(id), window, cx),
-            RowChoice::Without(id) => self.toggle_live_exclusion(id, window, cx),
+            RowChoice::Without(song, id) => self.toggle_live_exclusion(song, id, window, cx),
         }
         cx.notify();
     }
 
-    fn toggle_live_exclusion(&mut self, id: SlotId, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_live_exclusion(
+        &mut self,
+        song: SongId,
+        id: SlotId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Playback may have started since the control was drawn.
+        if !self.live_rack_may_change_chain(song) {
+            self.live_notice(copy::STOP_TO_EDIT.text(cx), cx);
+            return;
+        }
         if !self.live.rack.excluded.remove(&id) {
             self.live.rack.excluded.insert(id);
         }
-        let prepared = self.live.playback.blocked().is_some()
-            || self
-                .live_rack_song()
-                .is_some_and(|song| self.live_rack_is_current(song.id()));
-        if prepared {
-            self.live_reprepare(window, cx);
-        }
+        self.reprepare_live_rack(song, window, cx);
     }
 
-    /// Whether preparing again acts on `song`: the one in use or the one waiting for approval.
+    /// Whether `song`'s chain is in use, on its way or refused and waiting.
     fn live_rack_is_prepared(&self, song: SongId) -> bool {
-        self.live_rack_is_current(song) || self.live.playback.blocked() == Some(song)
+        self.live_rack_is_current(song)
+            || self.live.playback.blocked() == Some(song)
+            || self
+                .live
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.id == song)
+    }
+
+    /// Rebuilding that chain stops the backing, so it waits until nothing plays or prepares.
+    fn live_rack_may_change_chain(&self, song: SongId) -> bool {
+        !self.live_rack_is_prepared(song) || self.live_can_edit()
+    }
+
+    /// Builds `song`'s chain again if it is the refused or the current one.
+    fn reprepare_live_rack(&mut self, song: SongId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live.playback.blocked() == Some(song) {
+            self.live_reprepare(window, cx);
+        } else if self.live_rack_is_current(song) {
+            // Keeps another song's refusal, unlike preparing whatever is blocked.
+            self.live_reload_current(window, cx);
+        }
     }
 
     fn move_live_slot(
@@ -440,11 +471,10 @@ impl FoilApp {
                 "live-slot-remove",
                 copy::REMOVE_CONFIRM.text(cx),
                 false,
-                true,
+                self.live_can_edit(),
                 cx,
                 move |app, window, cx| {
                     app.live.rack.confirm = None;
-                    app.live.rack.excluded.remove(&id);
                     if app.live.rack.target == Target::Talk {
                         app.change_live_talk(
                             |inserts, _| inserts.retain(|slot| slot.id != id),
@@ -521,6 +551,10 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(owner) = self.live_rack_owner() else {
+            return;
+        };
+        self.live.rack.return_focus = window.focused(cx);
         let filter =
             cx.new(|cx| InputState::new(window, cx).placeholder(copy::SEARCH_FILTER.text(cx)));
         let subscription = cx.subscribe_in(&filter, window, |_, _, event, _, cx| {
@@ -529,9 +563,9 @@ impl FoilApp {
             }
         });
         filter.update(cx, |filter, cx| filter.focus(window, cx));
-        self.live.rack.return_focus = window.focused(cx);
         self.live.rack.params = None;
         self.live.rack.picker = Some(Picker {
+            owner,
             replace,
             filter,
             _subscription: subscription,
@@ -543,6 +577,7 @@ impl FoilApp {
     }
 
     fn pick_live_plugin(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.retire_live_drafts(window, cx);
         let Some(info) = self
             .live
             .rack
@@ -720,9 +755,13 @@ impl FoilApp {
         }
         let checked = self.live.rack.catalogue.is_some();
         let id = song.id();
+        let may_change = self.live_rack_may_change_chain(id);
         let mut panel = column()
             .child(heading(copy::APPROVAL_TITLE.text(cx)))
-            .child(caption(song.name().to_owned(), cx));
+            .child(caption(song.name().to_owned(), cx))
+            .when(!may_change, |panel| {
+                panel.child(caption(copy::STOP_TO_EDIT.text(cx), cx))
+            });
         let mut blocked = false;
         for slot in &pending {
             let note = self.installation_note(slot.plugin.key());
@@ -740,10 +779,10 @@ impl FoilApp {
                 SharedString::from(format!("live-approval-without-{}", slot_id.0)),
                 copy::WITHOUT.text(cx),
                 false,
-                true,
+                may_change,
                 cx,
                 move |app, window, cx| {
-                    app.toggle_live_exclusion(slot_id, window, cx);
+                    app.toggle_live_exclusion(id, slot_id, window, cx);
                     cx.notify();
                 },
             )));
@@ -762,15 +801,17 @@ impl FoilApp {
             "live-approve",
             copy::APPROVAL_LOAD.text(cx),
             false,
-            checked && !blocked,
+            checked && !blocked && may_change,
             cx,
             move |app, window, cx| {
+                if !app.live_rack_may_change_chain(id) {
+                    app.live_notice(copy::STOP_TO_EDIT.text(cx), cx);
+                    return;
+                }
                 for key in &keys {
                     app.live.rack.approve(key);
                 }
-                if app.live_rack_is_prepared(id) {
-                    app.live_reprepare(window, cx);
-                }
+                app.reprepare_live_rack(id, window, cx);
                 cx.notify();
             },
         ));

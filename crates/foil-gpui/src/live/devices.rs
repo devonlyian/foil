@@ -388,8 +388,7 @@ impl FoilApp {
     }
 
     fn close_live_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.live.devices.consent = None;
-        self.live.devices.consent_focus = None;
+        self.live_devices_cancel(cx);
         self.live.devices.visible = false;
         match self.live.devices.restore.take() {
             Some(focus) => focus.focus(window, cx),
@@ -489,7 +488,10 @@ impl FoilApp {
     }
 
     fn live_devices_locked(&self) -> bool {
-        self.live.playing() || self.live_mic_on() || self.live.devices.request.is_some()
+        self.live.playing()
+            || self.live.applying_edit()
+            || self.live_mic_on()
+            || self.live.devices.request.is_some()
     }
 
     /// Records a device change and lets playback drop what was prepared for the old one.

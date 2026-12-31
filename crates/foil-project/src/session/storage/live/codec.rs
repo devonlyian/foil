@@ -595,14 +595,26 @@ mod tests {
             vec![scene],
         )
         .unwrap();
-        let song = |name, semitones, range| {
+        let other = {
+            let mut scene = Scene::new("Chorus").unwrap();
+            scene.mic_db = 2.;
+            SongPreset::new(
+                vec![RackSlot::built_in(BuiltInEffect::DeEsser).unwrap()],
+                BuiltInEffect::Reverb.unit(),
+                BuiltInEffect::Delay.unit(),
+                scene.id,
+                vec![scene],
+            )
+            .unwrap()
+        };
+        let song = |name, semitones, range, preset| {
             LiveSong::restore(
                 SongId::new(),
                 name,
                 Arc::clone(&media),
                 semitones,
                 range,
-                preset.clone(),
+                preset,
             )
             .unwrap()
         };
@@ -616,7 +628,10 @@ mod tests {
             Uuid::new_v4(),
             "Friday",
             VocalPreset::Talk(talk),
-            vec![song("A", -6, Some(range)), song("B", 0, None)],
+            vec![
+                song("A", -6, Some(range), preset),
+                song("B", 0, None, other),
+            ],
         )
         .unwrap()
     }

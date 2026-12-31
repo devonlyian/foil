@@ -1,8 +1,7 @@
 //! Backing tracks outside the audio callback: analysis of a file, and the output-rate PCM that
 //! is played, transposed to the song's key.
 //!
-//! Both read the handle that was verified by the caller, so a later change of the path is never
-//! heard.
+//! Both read an open handle, so a later change of the path is never heard.
 
 use std::{
     fs::File,
@@ -20,9 +19,12 @@ use foil_dsp::{
     wav::{SAMPLE_RATES_HZ, SampleFormat, WavReader, WavSpec, WavWriter},
 };
 use foil_project::{
-    session::live::{
-        self, Analysis, BeatMap, LiveSong, MAX_MEDIA_SECONDS, MediaDigest, MediaKind, Meter,
-        SongId, SongKey,
+    session::{
+        live::{
+            self, Analysis, BeatMap, LiveSong, MAX_MEDIA_SECONDS, MediaDigest, MediaKind, Meter,
+            SongId, SongKey,
+        },
+        storage::live::MediaFile,
     },
     time::Time,
 };
@@ -93,13 +95,17 @@ struct CacheKey {
     algorithm: u32,
 }
 
-/// Renders that are still in use. It owns none of them, so nothing outlives the songs that play it.
+/// Renders of verified files that are still in use. It owns none of them, so nothing outlives the
+/// songs that play it.
 static CACHE: Mutex<Vec<(CacheKey, Weak<Pcm>)>> = Mutex::new(Vec::new());
 
 /// Measures a copied backing file. Reads all of it; an analysis without a key or beats is not an
 /// error.
-pub fn analyze(file: File, cancel: &dyn Fn() -> bool) -> Result<BackingInfo, LiveAudioError> {
-    let source = Source::open(file, cancel)?;
+pub fn analyze(
+    file: impl Into<MediaFile>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<BackingInfo, LiveAudioError> {
+    let source = Source::open(file.into().into_file(), cancel)?;
     let (kind, rate_hz, frames) = (source.kind, source.rate_hz, source.frames);
     let duration = Time::from_frames(frames, rate_hz).map_err(message)?;
     let mut reader = RateReader::new(source.wav, ANALYSIS_RATE_HZ).map_err(message)?;
@@ -132,10 +138,12 @@ pub fn analyze(file: File, cancel: &dyn Fn() -> bool) -> Result<BackingInfo, Liv
     })
 }
 
-/// Renders a song's backing track at `rate_hz`, or shares the render another holder of the same
-/// file, rate and transposition still uses. Fails if the file is not what the set says it is.
+/// Renders a song's backing track at `rate_hz`. A file whose bytes were verified against the
+/// song's digest shares the render another holder of the same file, rate and transposition still
+/// uses; an unverified file is rendered for its caller alone. Fails if the file is not what the
+/// set says it is.
 pub fn prepare_backing(
-    file: File,
+    file: impl Into<MediaFile>,
     song: &LiveSong,
     rate_hz: u32,
     cancel: &dyn Fn() -> bool,
@@ -154,13 +162,20 @@ pub fn prepare_backing(
         semitones: song.semitones(),
         algorithm: ALGORITHM_VERSION,
     };
-    let pcm = match cached(&key) {
+    let file = file.into();
+    let verified = match file.verified() {
+        Some(digest) if digest != key.digest => return Err(mismatch()),
+        verified => verified.is_some(),
+    };
+    let pcm = match verified.then(|| cached(&key)).flatten() {
         Some(pcm) => pcm,
         None => {
-            let pcm = Arc::new(render(file, &key, cancel)?);
-            let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-            cache.retain(|(_, pcm)| pcm.strong_count() > 0);
-            cache.push((key, Arc::downgrade(&pcm)));
+            let pcm = Arc::new(render(file.into_file(), &key, cancel)?);
+            if verified {
+                let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                cache.retain(|(_, pcm)| pcm.strong_count() > 0);
+                cache.push((key, Arc::downgrade(&pcm)));
+            }
             pcm
         }
     };
@@ -187,9 +202,7 @@ fn render(file: File, key: &CacheKey, cancel: &dyn Fn() -> bool) -> Result<Pcm, 
     if (source.kind, source.rate_hz, source.frames)
         != (key.kind, key.source_rate_hz, key.source_frames)
     {
-        return Err(LiveAudioError::Message(
-            "The backing track does not match the live set.".into(),
-        ));
+        return Err(mismatch());
     }
     let mut reader = RateReader::new(source.wav, key.rate_hz).map_err(message)?;
     let frames = reader.output_frame_count();
@@ -382,6 +395,10 @@ fn check(cancel: &dyn Fn() -> bool) -> Result<(), LiveAudioError> {
     } else {
         Ok(())
     }
+}
+
+fn mismatch() -> LiveAudioError {
+    LiveAudioError::Message("The backing track does not match the live set.".into())
 }
 
 fn message(error: impl std::fmt::Display) -> LiveAudioError {

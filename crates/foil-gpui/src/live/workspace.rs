@@ -92,9 +92,10 @@ impl FoilApp {
                 self.live_notice(text, cx);
                 return;
             }
-            if self.live.port.is_some() {
-                self.live_release_port(cx);
+            if self.live_plugin_decision_pending(window, cx) {
+                return;
             }
+            self.live_release_port(cx);
             self.live.visible = false;
             // A handle that left the tree is caught by the focus-lost subscription.
             self.live
@@ -163,8 +164,10 @@ impl FoilApp {
             Some(MIC_OFF)
         } else if self.live.rack.editor_open() {
             Some(CLOSE_EDITOR)
-        } else if self.live.pending.is_some() {
+        } else if self.live.pending.is_some() || self.live.applying_edit() {
             Some(WAIT_FOR_SONG)
+        } else if self.live.files.busy() {
+            Some(CLOSE_AFTER_FILE)
         } else {
             None
         }
@@ -188,6 +191,25 @@ impl FoilApp {
     /// Resolves the Live document before the window may close. `false` while its save
     /// question or a file task is still open.
     pub(crate) fn close_live_first(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.live.visible {
+            if self.live.applying_edit() {
+                self.live_notice(WAIT_FOR_SONG.text(cx), cx);
+                return false;
+            }
+            if self.live.rack.editor_open() {
+                self.live_notice(CLOSE_EDITOR.text(cx), cx);
+                return false;
+            }
+            if self.live_plugin_decision_pending(window, cx) {
+                return false;
+            }
+            // A picker or save question can outlive a pending mic grant or first Play.
+            if self.live.port.is_none() {
+                self.live_release_port(cx);
+            } else {
+                self.live_devices_cancel(cx);
+            }
+        }
         if self.live.dirty() || self.live.files.busy() {
             if !self.live.visible && self.live.files.busy() {
                 self.document.status = Some(CLOSE_AFTER_FILE.into());
@@ -204,9 +226,8 @@ impl FoilApp {
         if !self.live.visible {
             return;
         }
-        if self.live.port.is_some() {
-            self.live_release_port(cx);
-        }
+        self.abandon_live_cue();
+        self.live_release_port(cx);
         self.live.visible = false;
         self.live.arrange_focus = None;
         self.focus.focus(window, cx);

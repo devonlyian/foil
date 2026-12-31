@@ -27,7 +27,10 @@ impl FoilApp {
             .filter(|(media, _)| *media == digest)
             .map(|(_, peaks)| peaks);
         let unprepared = peaks.is_none();
-        let draft = state.grid.as_ref().filter(|draft| draft.media == digest);
+        let draft = state
+            .grid
+            .as_ref()
+            .filter(|draft| draft.edits(song.media()));
         let drawing = Drawing {
             peaks,
             duration: song.media().duration(),

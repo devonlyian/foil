@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::effects::BuiltInEffect;
 
 #[test]
 fn reopening_preserves_the_writer_until_the_candidate_is_accepted() {
@@ -29,7 +30,7 @@ fn empty_bundle_lock_and_portable_copy() {
     );
     assert!(matches!(second.save_recovery(&locked), Err(ReadOnly)));
     let copy = second
-        .save_as(&dir.path().join("Saturday"), &locked)
+        .save_as(&dir.path().join("Saturday"), &locked, &|| false)
         .unwrap();
     let mut editable = copy.writable_copy(&locked).unwrap();
     editable
@@ -72,6 +73,107 @@ fn external_edit_preserves_draft_and_disk() {
     );
     assert_eq!(recovery.draft.name(), "Draft");
 }
+/// A preset that differs from every other one by its only insert and its scene level.
+fn preset(effect: BuiltInEffect, mic_db: f32) -> SongPreset {
+    let mut scene = Scene::new("Scene").unwrap();
+    scene.mic_db = mic_db;
+    SongPreset::new(
+        vec![RackSlot::built_in(effect).unwrap()],
+        BuiltInEffect::Reverb.unit(),
+        BuiltInEffect::Delay.unit(),
+        scene.id,
+        vec![scene],
+    )
+    .unwrap()
+}
+
+/// A song whose backing file was never copied into any bundle.
+fn song(name: &str) -> LiveSong {
+    let media = LiveMedia::new(
+        MediaDigest([7; 32]),
+        MediaKind::Wav,
+        48_000,
+        48_000,
+        Analysis::default(),
+    )
+    .unwrap();
+    LiveSong::new(name, media).unwrap()
+}
+
+#[test]
+fn editing_one_song_preset_leaves_the_others_and_talk_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut set = LiveSet::new("Set").unwrap();
+    let mut file = LiveFile::create(&dir.path().join("Set"), &set).unwrap();
+    let first = song("A").with_preset(preset(BuiltInEffect::Compressor, -3.));
+    let second = song("B").with_preset(preset(BuiltInEffect::Gate, -6.));
+    set.execute(LiveChange::Add(vec![first.clone(), second.clone()]))
+        .unwrap();
+    file.save(&set).unwrap();
+    let path = file.path().to_owned();
+    drop(file);
+    let (mut file, mut read) = LiveFile::open(&path).unwrap();
+    assert_eq!(read.songs()[0].preset(), first.preset());
+    assert_eq!(read.songs()[1].preset(), second.preset());
+    let talk = read.talk().clone();
+    let edited = preset(BuiltInEffect::DeEsser, 1.);
+    read.execute(LiveChange::ReplaceSong(
+        read.songs()[0].clone().with_preset(edited.clone()),
+    ))
+    .unwrap();
+    file.save(&read).unwrap();
+    drop(file);
+    let read = LiveFile::open(&path).unwrap().1;
+    assert_eq!(read.songs()[0].preset(), &edited);
+    assert_eq!(read.songs()[1].preset(), second.preset());
+    assert_eq!(read.talk(), &talk);
+}
+
+#[test]
+fn failed_save_as_leaves_the_name_free_for_a_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut set = LiveSet::new("Set").unwrap();
+    let file = LiveFile::create(&dir.path().join("Set"), &set).unwrap();
+    set.execute(LiveChange::Add(vec![song("A")])).unwrap();
+    let copy = dir.path().join("Copy");
+    // The backing file is missing, so the copy fails after the folder was made.
+    assert!(matches!(
+        file.save_as(&copy, &set, &|| false),
+        Err(LiveStorageError::Io(_))
+    ));
+    assert!(!copy.exists());
+    set.execute(LiveChange::Remove(set.songs()[0].id()))
+        .unwrap();
+    assert!(matches!(
+        file.save_as(&copy, &set, &|| true),
+        Err(LiveStorageError::Cancelled)
+    ));
+    assert!(!copy.exists());
+    file.save_as(&copy, &set, &|| false).unwrap();
+}
+
+#[test]
+fn a_save_that_cannot_remove_the_recovery_copy_still_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut set = LiveSet::new("Set").unwrap();
+    let mut file = LiveFile::create(&dir.path().join("Set"), &set).unwrap();
+    // A folder in the recovery copy's place cannot be removed as a file.
+    fs::create_dir(file.path().with_file_name("Set.foil-live-recovery")).unwrap();
+    set.execute(LiveChange::Rename("Draft".into())).unwrap();
+    assert!(matches!(
+        file.save(&set),
+        Err(LiveStorageError::RecoveryCleanup(_))
+    ));
+    assert_eq!(LiveFile::open(file.path()).unwrap().1.name(), "Draft");
+    // The saved bytes are the new base, so the next save is not a conflict.
+    set.execute(LiveChange::Rename("Final".into())).unwrap();
+    assert!(matches!(
+        file.save(&set),
+        Err(LiveStorageError::RecoveryCleanup(_))
+    ));
+    assert_eq!(LiveFile::open(file.path()).unwrap().1.name(), "Final");
+}
+
 #[test]
 fn save_retires_recovery_and_late_work() {
     let dir = tempfile::tempdir().unwrap();

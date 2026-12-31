@@ -26,6 +26,10 @@ const UNMEASURABLE: Message = Message::new(
     "박자를 분석하지 못했습니다. BPM과 첫 강박을 입력하세요.",
 );
 const AFFECTED: Message = Message::new("Songs sharing this grid", "이 박자를 함께 쓰는 곡");
+const KEPT_EDITS: Message = Message::new(
+    "Beat changes made during the analysis were kept.",
+    "분석 중에 바꾼 박자 설정을 유지했습니다.",
+);
 const APPLY: Message = Message::new("Apply", "적용");
 const CANCEL: Message = Message::new("Cancel", "취소");
 const INVALID_BPM: Message =
@@ -48,7 +52,8 @@ const METERS: [Meter; 4] = [
 const LIST_HEIGHT: f32 = 160.;
 
 pub(super) struct GridDraft {
-    pub(super) media: MediaDigest,
+    /// The stored media the draft was opened from, shared by every song using the file.
+    source: Arc<LiveMedia>,
     pub(super) analysis: Analysis,
     /// Index into the draft's beats.
     pub(super) selected: usize,
@@ -63,9 +68,20 @@ pub(super) struct GridDraft {
     reanalysis: Option<Job>,
 }
 
+impl GridDraft {
+    /// Whether the set still holds what this draft was opened from. Applying it, or removing
+    /// the file and adding it again, replaces that.
+    pub(super) fn edits(&self, media: &Arc<LiveMedia>) -> bool {
+        Arc::ptr_eq(&self.source, media)
+    }
+}
+
 /// A running analysis, cancelled when the draft drops it.
 struct Job {
     cancel: Arc<AtomicBool>,
+    /// The draft when the analysis started. What differs from it later was changed by hand.
+    base: Analysis,
+    meter: Meter,
     _task: Task<()>,
 }
 
@@ -80,7 +96,18 @@ fn meter_name(meter: Meter) -> String {
 }
 
 impl FoilApp {
+    /// The open draft while it can be changed: not between Apply and its commit or failure.
+    fn live_grid_draft(&mut self) -> Option<&mut GridDraft> {
+        if self.live.applying_edit() {
+            return None;
+        }
+        self.live.backing.grid.as_mut()
+    }
+
     pub(super) fn toggle_live_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live.applying_edit() {
+            return;
+        }
         if self.live.backing.grid.take().is_some() {
             cx.notify();
             return;
@@ -99,7 +126,6 @@ impl FoilApp {
             cx.new(|cx| InputState::new(window, cx).default_value(value.unwrap_or_default()))
         };
         self.live.backing.grid = Some(GridDraft {
-            media: media.digest(),
             selected,
             meter,
             duration: media.duration(),
@@ -110,6 +136,7 @@ impl FoilApp {
             analysis,
             list: UniformListScrollHandle::new(),
             reanalysis: None,
+            source: media,
         });
         cx.notify();
     }
@@ -171,7 +198,7 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(draft) = &mut self.live.backing.grid else {
+        let Some(draft) = self.live_grid_draft() else {
             return;
         };
         let Some(beats) = &draft.analysis.beats else {
@@ -229,7 +256,7 @@ impl FoilApp {
     }
 
     fn make_live_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(draft) = &mut self.live.backing.grid else {
+        let Some(draft) = self.live_grid_draft() else {
             return;
         };
         let bpm = draft.bpm.read(cx).value().trim().parse::<f64>().ok();
@@ -254,7 +281,7 @@ impl FoilApp {
     }
 
     fn choose_live_meter(&mut self, meter: Meter, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(draft) = &mut self.live.backing.grid else {
+        let Some(draft) = self.live_grid_draft() else {
             return;
         };
         if draft.analysis.beats.is_none() {
@@ -294,50 +321,49 @@ impl FoilApp {
 
     /// Decodes and analyzes the stored file off the foreground.
     fn reanalyze_live_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(song) = self.current_live_song() else {
+        if self.live.applying_edit() {
+            return;
+        }
+        let (Some(draft), Some(document)) = (&mut self.live.backing.grid, &self.live.document)
+        else {
             return;
         };
-        let (media, kind) = (song.media().digest(), song.media().kind());
-        let Some(document) = &self.live.document else {
-            return;
-        };
+        let (media, kind) = (draft.source.digest(), draft.source.kind());
         let file = Arc::clone(&document.file);
-        let generation = self.live.generation;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
         let work = cx.background_spawn(async move {
+            let cancelled = || cancelled.load(Ordering::Relaxed);
             let handle = file
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .open_media(media, kind)
+                .open_media(media, kind, &cancelled)
                 .map_err(|error| error.to_string())?;
-            analyze(handle, &|| cancelled.load(Ordering::Relaxed))
-                .map_err(|error| error.to_string())
+            analyze(handle, &cancelled).map_err(|error| error.to_string())
         });
+        // The job lives in the draft, so a closed or replaced draft never hears from it.
         let task = cx.spawn_in(window, async move |app, cx| {
             let result = work.await;
             // The window may have closed, which leaves nothing to report to.
             app.update_in(cx, |app, window, cx| {
-                if app.live.generation == generation {
-                    app.finish_live_reanalysis(media, result, window, cx);
-                }
+                app.finish_live_reanalysis(result, window, cx);
             })
             .ok();
         });
-        if let Some(draft) = &mut self.live.backing.grid {
-            draft.reanalysis = Some(Job {
-                cancel,
-                _task: task,
-            });
-            draft.error = None;
-            cx.notify();
-        }
+        draft.reanalysis = Some(Job {
+            cancel,
+            base: draft.analysis.clone(),
+            meter: draft.meter,
+            _task: task,
+        });
+        draft.error = None;
+        cx.notify();
     }
 
-    /// Puts the new estimate into the draft. A key the user chose stays.
+    /// Puts the new estimate into the draft. A key the user chose, and whatever was changed
+    /// while the file was read, stays.
     fn finish_live_reanalysis(
         &mut self,
-        media: MediaDigest,
         result: Result<BackingInfo, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -345,15 +371,19 @@ impl FoilApp {
         let Some(draft) = &mut self.live.backing.grid else {
             return;
         };
-        if draft.media != media || draft.reanalysis.take().is_none() {
+        let Some(job) = draft.reanalysis.take() else {
             return;
-        }
+        };
         match result {
             Ok(info) => {
-                if draft.analysis.key.is_none_or(|key| key.estimated) {
+                if draft.analysis.key == job.base.key
+                    && draft.analysis.key.is_none_or(|key| key.estimated)
+                {
                     draft.analysis.key = info.analysis.key;
                 }
-                if let Some(beats) = info.analysis.beats {
+                if draft.analysis.beats != job.base.beats || draft.meter != job.meter {
+                    draft.error = Some(KEPT_EDITS.text(cx).into());
+                } else if let Some(beats) = info.analysis.beats {
                     let downbeat = beats.first_downbeat();
                     draft.meter = beats.meter();
                     draft.analysis.beats = Some(beats);
@@ -371,24 +401,21 @@ impl FoilApp {
         let Some(draft) = &self.live.backing.grid else {
             return;
         };
-        let (media, analysis) = (draft.media, draft.analysis.clone());
+        if draft.analysis == *draft.source.analysis() {
+            self.live.backing.grid = None;
+            cx.notify();
+            return;
+        }
+        // The draft closes once the change is stored, which may first need the current song
+        // prepared again. A refused or failed change keeps it.
         self.live_change(
             LiveChange::SetAnalysis {
-                media,
-                analysis: analysis.clone(),
+                media: draft.source.digest(),
+                analysis: draft.analysis.clone(),
             },
             window,
             cx,
         );
-        // A refused change keeps the draft.
-        let applied = self.live.set().is_some_and(|set| {
-            set.media()
-                .any(|stored| stored.digest() == media && *stored.analysis() == analysis)
-        });
-        if applied {
-            self.live.backing.grid = None;
-        }
-        cx.notify();
     }
 
     pub(super) fn live_grid_editor(
@@ -399,17 +426,18 @@ impl FoilApp {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let draft = self.live.backing.grid.as_ref()?;
-        if draft.media != song.media().digest() {
+        if !draft.edits(song.media()) {
             return None;
         }
         let shared = self.live.set().map_or(0, |set| {
             set.songs()
                 .iter()
-                .filter(|song| song.media().digest() == draft.media)
+                .filter(|song| draft.edits(song.media()))
                 .count()
         });
         let beats = draft.analysis.beats.as_ref();
         let has_beats = beats.is_some();
+        let locked = self.live.applying_edit();
         let meters = METERS
             .map(|meter| (meter_name(meter), meter == draft.meter, Some(meter)))
             .to_vec();
@@ -417,7 +445,7 @@ impl FoilApp {
             |id: &'static str,
              label: Message,
              click: fn(&mut FoilApp, &mut Window, &mut Context<FoilApp>)| {
-                live_button(id, label.text(cx), false, has_beats, click, cx)
+                live_button(id, label.text(cx), false, has_beats && !locked, click, cx)
             };
         let edits = row()
             .flex_wrap()
@@ -511,7 +539,7 @@ impl FoilApp {
                             button("live-meter", meter_name(draft.meter)),
                             format!("{}: {}", METER.text(cx), meter_name(draft.meter)),
                             meters,
-                            false,
+                            locked,
                             Self::choose_live_meter,
                             cx,
                         ))
@@ -521,7 +549,7 @@ impl FoilApp {
                             "live-grid-make",
                             MAKE_GRID.text(cx),
                             false,
-                            true,
+                            !locked,
                             Self::make_live_grid,
                             cx,
                         )),
@@ -543,6 +571,7 @@ impl FoilApp {
                     div()
                         .id("live-grid-error")
                         .role(Role::Alert)
+                        .test_support()
                         .aria_label(error.clone())
                         .child(error)
                 }))
@@ -563,7 +592,7 @@ impl FoilApp {
                                 REANALYZE.text(cx)
                             },
                             false,
-                            draft.reanalysis.is_none(),
+                            !locked && draft.reanalysis.is_none(),
                             Self::reanalyze_live_media,
                             cx,
                         ))
@@ -571,7 +600,7 @@ impl FoilApp {
                             "live-grid-apply",
                             APPLY.text(cx),
                             false,
-                            editable && draft.reanalysis.is_none(),
+                            editable && !locked && draft.reanalysis.is_none(),
                             Self::apply_live_grid,
                             cx,
                         ))
@@ -579,7 +608,7 @@ impl FoilApp {
                             "live-grid-cancel",
                             CANCEL.text(cx),
                             false,
-                            true,
+                            !locked,
                             Self::toggle_live_grid,
                             cx,
                         )),

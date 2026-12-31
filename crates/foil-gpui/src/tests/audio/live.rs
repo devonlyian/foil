@@ -14,6 +14,7 @@ use gpui_kit::{
 
 use super::*;
 
+mod consent;
 mod grid;
 mod playback;
 mod rack;

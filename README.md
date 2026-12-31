@@ -34,7 +34,11 @@ Choose **View → Live Set** or **Live** in the title bar. Create a set, then ad
 
 **Before a show**, select a song, connect headphones, turn on the mic and open **Devices → Soundcheck**. Play a loud section, loop it if needed and sing at performance level. Run the 10-second check or the 10-minute check. Neither starts playback or records audio. Changing the setup invalidates the result.
 
-**Performance** shows audio CPU (render time relative to the output block duration), missed deadlines, dropouts and mic-to-output latency. Latency uses the device timestamps, buffering and processing delay, not an analog loopback measurement. Missing timestamps leave the result unconfirmed. Five external effects must fit the same 30 ms processing budget as any other chain.
+Check both the mic and the processed vocal. A plug-in can silence the vocal while the backing still plays. If either part goes quiet for three seconds, repeat with a continuous passage.
+
+**Performance** shows DSP load (output render time relative to the block duration, not total CPU), external plug-in response time, missed deadlines and dropouts. The toolbar keeps the gap count but stops highlighting past incidents after three seconds of clean audio. Mic-to-output latency uses device timestamps, not analog loopback. Missing or discontinuous timestamps leave the result unconfirmed.
+
+**Five external effects:** start at 48 kHz / 128 frames. The hosts and limiter use 1,387 of the 1,440 frames allowed by the 30 ms processing budget. That leaves 53 frames for additional delays across the chain. Five inserts exceed the budget at 44.1 kHz / 128 frames and at 48 kHz / 256 frames. If the rack is refused, choose a smaller buffer or fewer effects and check again.
 
 If the mic disconnects, the backing keeps playing. Turn the mic on again explicitly after reconnecting. If the output disconnects, refresh the device list, select an output again and restart playback or the mic when ready. Foil never switches to another output on its own.
 

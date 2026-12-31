@@ -105,10 +105,18 @@ const TIMING_NOTE: Message = Message::new(
     "Mic → output uses device timestamps, monitor buffering and processing delay. Not an analog loopback test.",
     "마이크 → 출력은 장치 시각, 모니터 버퍼와 처리 지연을 반영합니다. 아날로그 루프백 측정값은 아닙니다.",
 );
-const AUDIO_LOAD: Message = Message::new("Audio CPU (now / peak)", "오디오 CPU (현재 / 최대)");
+const AUDIO_LOAD: Message = Message::new("DSP load (now / peak)", "DSP 부하 (현재 / 최대)");
 const LOAD_NOTE: Message = Message::new(
-    "Audio CPU is the share of each output block’s time spent rendering. Over 100% means a missed deadline.",
-    "오디오 CPU는 출력 블록 시간 중 처리에 쓴 비율입니다. 100%를 넘으면 마감 시간을 놓친 것입니다.",
+    "DSP load is output rendering time, not total CPU use. Over 100% means a missed deadline. External plug-ins run separately.",
+    "DSP 부하는 전체 CPU 사용률이 아니라 출력 처리에 쓴 시간 비율입니다. 100%를 넘으면 마감을 놓친 것입니다. 외부 플러그인은 별도로 실행됩니다.",
+);
+const HOST_TIME: Message = Message::new(
+    "Slowest plug-in reply (recent / peak / deadline)",
+    "가장 느린 플러그인 응답 (최근 / 최대 / 마감)",
+);
+const HOST_BUSY: Message = Message::new(
+    "Plug-in response reached 75% of its time limit. Consider fewer effects before dropouts occur.",
+    "플러그인 응답 시간이 한도의 75%에 도달했습니다. 끊김이 생기기 전에 이펙트 수를 줄여 보세요.",
 );
 const DEADLINES: Message = Message::new("Missed deadlines", "처리 시간 초과");
 const BLOCK_CHANGES: Message = Message::new("Unexpected output blocks", "출력 블록 크기 불일치");
@@ -239,9 +247,19 @@ fn milliseconds(duration: Duration) -> String {
 }
 
 impl FoilApp {
+    /// What the engine reports for the streams it still holds open.
+    fn live_open_streams(&self) -> Option<&LiveStatus> {
+        self.live
+            .port
+            .as_ref()
+            .filter(|port| port.is_alive())
+            .and(self.live.status.as_ref())
+    }
+
     /// The output Live opens: the explicit choice, or the arrangement's selected output, with a
     /// fixed buffer. A missing device is never replaced by the system default, and a lost output
-    /// is not used again until the user picks it.
+    /// is not used again until the user picks it. While the selected output is open it stays
+    /// usable, whatever a later device list says.
     pub(crate) fn live_output_choice(&self) -> Option<OutputChoice> {
         if self.live_needs_output() {
             return None;
@@ -253,7 +271,19 @@ impl FoilApp {
             .output
             .clone()
             .or_else(|| status.selected.clone())?;
-        with_fixed_buffer(&status.catalog, choice)
+        let open = self
+            .live_open_streams()
+            .and_then(|live| live.output.as_ref())
+            .map(|output| &output.choice)
+            .filter(|open| {
+                open.id == choice.id
+                    && open.rate_hz == choice.rate_hz
+                    && (choice.buffer == BufferChoice::Default || choice.buffer == open.buffer)
+            });
+        match open {
+            Some(open) => Some(open.clone()),
+            None => with_fixed_buffer(&status.catalog, choice),
+        }
     }
 
     /// The microphone and channels the user picked, if they still resolve against the output.
@@ -261,8 +291,14 @@ impl FoilApp {
         let choice = self.live.devices.input.clone()?;
         let route = self.live.devices.route?;
         let rate_hz = self.live_output_choice()?.rate_hz;
-        let catalog = &self.audio.as_ref()?.status.input_catalog;
-        resolve_input(catalog, &choice, rate_hz).ok()?;
+        let open = self
+            .live_open_streams()
+            .and_then(|live| live.input.as_ref())
+            .is_some_and(|input| input.choice() == &choice && input.rate_hz() == rate_hz);
+        if !open {
+            let catalog = &self.audio.as_ref()?.status.input_catalog;
+            resolve_input(catalog, &choice, rate_hz).ok()?;
+        }
         let last = match route {
             InputRoute::Mono(first) => first,
             InputRoute::Stereo(_, second) => second,
@@ -604,6 +640,12 @@ impl FoilApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // A refreshed catalog can drop the input or output a consent names. The consent would
+        // then have nothing to show but still lock the tabs and ignore the Mic button.
+        if self.live.devices.consent.is_some() && self.live_input().is_none() {
+            self.live_devices_cancel(cx);
+            self.live_notice(NEEDS_INPUT.text(cx), cx);
+        }
         let p = palette(cx);
         let locked = self.live_devices_locked();
         let page = self.live.devices.page;
@@ -671,6 +713,7 @@ impl FoilApp {
                         DevicePage::Check => "live-check-scroll",
                         DevicePage::Performance => "live-performance-scroll",
                     })
+                    .test_support()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -703,9 +746,9 @@ impl FoilApp {
         // The group holds focus when it opens, so Enter cancels unless a button was chosen.
         let body = column()
             .id("live-mic-consent")
-            .track_focus(&focus)
             .role(Role::Group)
             .test_support()
+            .track_focus(&focus)
             .aria_label(CONSENT_TITLE.text(cx))
             .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "enter"
@@ -1124,6 +1167,10 @@ impl FoilApp {
             })
             .unwrap_or_else(|| UNMEASURED.text(cx).to_owned());
         let gaps = status.map(LiveStatus::interruptions);
+        let hosts = status
+            .into_iter()
+            .flat_map(|s| s.slots.iter())
+            .filter_map(|(_, slot)| slot.turnaround);
         let latency = |value: Option<Duration>, limit: Duration, over: Message| {
             value.map_or_else(
                 || UNMEASURED.text(cx).to_owned(),
@@ -1204,6 +1251,30 @@ impl FoilApp {
                     .whitespace_normal()
                     .child(LOAD_NOTE.text(cx)),
             )
+            .when_some(hosts.clone().next(), |group, host| {
+                let recent = hosts.clone().filter_map(|h| h.recent).max();
+                let peak = hosts.clone().filter_map(|h| h.peak).max();
+                group
+                    .child(settings_readout(
+                        "live-plugin-response",
+                        HOST_TIME.text(cx),
+                        format!(
+                            "{} / {} / {}",
+                            driver(recent),
+                            driver(peak),
+                            milliseconds(host.budget)
+                        ),
+                        p,
+                    ))
+                    .when(hosts.clone().any(|h| h.near_deadline()), |group| {
+                        group.child(
+                            div()
+                                .text_color(p.warn)
+                                .whitespace_normal()
+                                .child(HOST_BUSY.text(cx)),
+                        )
+                    })
+            })
             .when_some(gaps, |group, gaps| {
                 group
                     .child(settings_readout(

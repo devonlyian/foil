@@ -393,12 +393,17 @@ impl FoilApp {
                         .health
                         .load_percent
                         .map_or_else(|| "—".to_owned(), |v| format!("{v:.0}%"));
-                    let summary = format!("CPU {load} · {} {gaps}", text::GAPS.text(cx));
-                    let warning = gaps != 0 || counts.overruns != 0 || status.vocal_failed;
+                    let summary = format!("DSP {load} · {} {gaps}", text::GAPS.text(cx));
+                    let warning = status.health.recent_interruption
+                        || status.vocal_failed
+                        || status
+                            .slots
+                            .iter()
+                            .any(|(_, slot)| slot.turnaround.is_some_and(|h| h.near_deadline()));
                     bar.child(
                         div()
                             .id("live-health")
-                            .role(Role::Status)
+                            .role(Role::Label)
                             .test_support()
                             .font(theme::numeric_font())
                             .text_size(theme::LABEL_SIZE)

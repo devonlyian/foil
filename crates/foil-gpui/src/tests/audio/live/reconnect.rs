@@ -1,5 +1,7 @@
 //! Devices that go away and come back: what keeps sounding, and what waits for the user.
 
+use foil_audio::DeviceCatalog;
+
 use super::*;
 
 impl Rig {
@@ -20,10 +22,68 @@ impl Rig {
     fn starts(&self) -> (usize, usize) {
         (self.output.output_starts(), self.output.input_starts())
     }
+
+    fn refresh_devices(&mut self, cx: &mut TestAppContext) {
+        self.click(cx, "live-devices");
+        self.click(cx, "live-devices-refresh");
+        self.click(cx, "live-devices-close");
+        self.settle(cx);
+    }
 }
 
-/// Loses the output while playing, by a stream error or only by the refreshed device list.
-async fn lose_output_and_pick_again(cx: &mut TestAppContext, stream_error: bool) {
+#[gpui_kit::test]
+async fn live_unhelpful_device_lists_leave_open_streams_usable(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(cx).await;
+    let (a, b) = rig.two_songs(cx, dir.path()).await;
+    rig.mic_on(cx);
+    rig.cue(cx, a);
+    rig.click(cx, "live-play");
+    rig.hears(cx, BACKING_A + VOICE_A);
+    let starts = rig.starts();
+
+    // The open output is left out and the input enumeration fails.
+    let mut outputs = rig.read(cx, |app, _| {
+        DeviceCatalog::clone(&app.audio.as_ref().unwrap().status.catalog)
+    });
+    outputs.devices.remove(0);
+    outputs.default_id = None;
+    rig.output.set_output_listing(Some(outputs));
+    rig.output.set_input_listing(Some(DeviceCatalog {
+        enumeration_error: Some("The device list is unavailable.".into()),
+        ..DeviceCatalog::default()
+    }));
+    rig.refresh_devices(cx);
+
+    rig.click(cx, "live-play");
+    rig.hears(cx, VOICE_A);
+    rig.click(cx, "live-play");
+    rig.hears(cx, BACKING_A + VOICE_A);
+    rig.click(cx, "live-stop");
+    rig.hears(cx, VOICE_A);
+    rig.cue(cx, b);
+    rig.click(cx, "live-play");
+    rig.hears(cx, BACKING_B + VOICE_B);
+    assert!(rig.read(cx, |app, _| {
+        app.live.playing() && app.live.mic_on() && !app.live_needs_output()
+    }));
+    assert_eq!(rig.starts(), starts);
+
+    // A microphone that was closed needs a list that has it; the open output does not.
+    rig.click(cx, "live-mic");
+    rig.hears(cx, BACKING_B);
+    rig.output.set_input_listing(None);
+    rig.refresh_devices(cx);
+    rig.click(cx, "live-stop");
+    rig.confirm_mic(cx);
+    rig.click(cx, "live-devices-close");
+    rig.click(cx, "live-play");
+    rig.hears(cx, BACKING_B + VOICE_B);
+    assert_eq!(rig.starts(), (starts.0, starts.1 + 1));
+}
+
+#[gpui_kit::test]
+async fn live_failed_output_keeps_song_and_scene_and_waits_for_a_new_pick(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = rig(cx).await;
     let (a, _) = rig.two_songs(cx, dir.path()).await;
@@ -41,15 +101,12 @@ async fn lose_output_and_pick_again(cx: &mut TestAppContext, stream_error: bool)
     let output = rig.output_label(cx);
     let starts = rig.starts();
 
-    if stream_error {
-        rig.output.disconnect_output();
-    } else {
-        rig.output.set_output_plugged(false);
-        rig.click(cx, "live-devices");
-        rig.click(cx, "live-devices-refresh");
-        rig.click(cx, "live-devices-close");
-    }
+    rig.output.set_output_plugged(false);
+    rig.output.disconnect_output();
     rig.hears(cx, 0.);
+    act(cx, rig.h, |w, _| {
+        assert!(label(w, "live-notice").contains("disconnected"));
+    });
     assert!(rig.read(cx, |app, cx| {
         app.live.port.is_none()
             && !app.live.playing()
@@ -60,9 +117,7 @@ async fn lose_output_and_pick_again(cx: &mut TestAppContext, stream_error: bool)
 
     // The same device coming back is not used until it is picked.
     rig.output.set_output_plugged(true);
-    rig.click(cx, "live-devices");
-    rig.click(cx, "live-devices-refresh");
-    rig.click(cx, "live-devices-close");
+    rig.refresh_devices(cx);
     rig.click(cx, "live-play");
     rig.key(cx, "space");
     rig.hears(cx, 0.);
@@ -80,18 +135,6 @@ async fn lose_output_and_pick_again(cx: &mut TestAppContext, stream_error: bool)
     rig.confirm_mic(cx);
     rig.hears(cx, BACKING_A + VOICE_TALK);
     assert_eq!(rig.starts(), (starts.0 + 1, starts.1 + 1));
-}
-
-#[gpui_kit::test]
-async fn live_failed_output_keeps_song_and_scene_and_waits_for_a_new_pick(cx: &mut TestAppContext) {
-    lose_output_and_pick_again(cx, true).await;
-}
-
-#[gpui_kit::test]
-async fn live_unlisted_output_keeps_song_and_scene_and_waits_for_a_new_pick(
-    cx: &mut TestAppContext,
-) {
-    lose_output_and_pick_again(cx, false).await;
 }
 
 #[gpui_kit::test]

@@ -111,12 +111,48 @@ async fn live_soundcheck_cancels_and_never_passes_unmeasured_timing(cx: &mut Tes
     let verdict = text(&rig, cx, "live-soundcheck-state");
     assert!(verdict.starts_with("Problems found"), "{verdict}");
     assert!(shown(&rig, cx, "live-soundcheck-issue-timing"));
+    assert!(shown(&rig, cx, "live-soundcheck-issue-backing-gap"));
+    assert!(!shown(&rig, cx, "live-soundcheck-issue-voice-gap"));
+    assert!(!shown(&rig, cx, "live-soundcheck-issue-output-gap"));
     for heard in ["mic-quiet", "backing-silent", "output-silent"] {
         let id = SharedString::from(format!("live-soundcheck-issue-{heard}"));
         act(cx, rig.h, |w, _| {
             assert!(w.try_find(id).is_none(), "{heard}")
         });
     }
+}
+
+#[gpui_kit::test]
+async fn live_soundcheck_hears_a_loud_mic_but_almost_no_processed_vocal(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(cx).await;
+    let (id, _) = rig.two_songs(cx, dir.path()).await;
+    let song = rig.read(cx, |app, _| {
+        app.live.set().unwrap().song(id).unwrap().clone()
+    });
+    let preset = song.preset();
+    let mut scene = Scene::new("Quiet return").unwrap();
+    scene.mic_db = -48.;
+    let quiet = SongPreset::new(
+        Vec::new(),
+        preset.reverb().clone(),
+        preset.delay().clone(),
+        scene.id,
+        vec![scene],
+    )
+    .unwrap();
+    rig.change(cx, LiveChange::ReplaceSong(song.with_preset(quiet)));
+    rig.mic_on(cx);
+    rig.cue(cx, id);
+    rig.click(cx, "live-play");
+    rig.run(cx, SETTLE);
+    open_panel(&mut rig, cx);
+    rig.click(cx, QUICK);
+    perform_ten_seconds(&mut rig, cx);
+    assert!(shown(&rig, cx, "live-soundcheck-issue-voice-silent"));
+    assert!(!shown(&rig, cx, "live-soundcheck-issue-mic-quiet"));
+    assert!(!shown(&rig, cx, "live-soundcheck-issue-backing-silent"));
+    assert!(shown(&rig, cx, "live-soundcheck-issue-output-gap"));
 }
 
 #[gpui_kit::test]

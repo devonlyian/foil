@@ -66,8 +66,7 @@ const OUTDATED: Message = Message::new(
 
 /// Below about -40 dBFS a sung peak is too low to have exercised the chain.
 const MIC_QUIET: f32 = 0.01;
-/// About -50 dBFS.
-const SILENT: f32 = 0.003;
+const SILENT: f32 = Soundcheck::SILENT;
 const FULL_SCALE: f32 = 0.99;
 
 fn clock(duration: Duration) -> String {
@@ -85,11 +84,8 @@ fn level(peak: f32) -> String {
 
 /// What `report` found, each with what to do about it. Levels are judged only once the whole
 /// run was heard.
-fn issues(
-    locale: Locale,
-    report: &Soundcheck,
-    processing: Option<Duration>,
-) -> Vec<(&'static str, String)> {
+fn issues(locale: Locale, report: &Soundcheck) -> Vec<(&'static str, String)> {
+    let processing = report.processing_latency;
     let mut found = Vec::new();
     let lost = report.interruptions;
     macro_rules! issue {
@@ -175,8 +171,32 @@ fn issues(
         "Round-trip time was not measured throughout, so the 50 ms target is unconfirmed. Try other devices or drivers.",
         "왕복 지연을 계속 측정하지 못해 50 ms 목표를 확인할 수 없습니다. 다른 장치나 드라이버를 사용해 보세요."
     );
-    // A run stops gathering when interrupted, so a complete one was heard in full.
     let heard = report.complete();
+    let long_rest = Duration::from_secs(3);
+    issue!(
+        heard && report.mic_peak >= MIC_QUIET && report.voice_peak < SILENT,
+        "voice-silent",
+        "Mic input was present but the vocal was silent after effects. Check plug-in gain and the vocal level.",
+        "마이크 입력은 있지만 이펙트 처리 후 보컬이 들리지 않습니다. 플러그인 게인과 보컬 레벨을 확인하세요."
+    );
+    issue!(
+        heard && report.voice_peak >= SILENT && report.voice_quiet >= long_rest,
+        "voice-gap",
+        "The processed vocal went quiet for at least 3 seconds. Check the vocal chain and repeat with continuous singing.",
+        "처리된 보컬이 3초 이상 들리지 않았습니다. 보컬 체인을 확인하고 쉬지 않고 노래하며 다시 점검하세요."
+    );
+    issue!(
+        heard && report.backing_peak >= SILENT && report.backing_quiet >= long_rest,
+        "backing-gap",
+        "The backing went quiet for at least 3 seconds. Loop a loud section throughout the check.",
+        "반주가 3초 이상 들리지 않았습니다. 음량이 큰 구간을 점검이 끝날 때까지 반복하세요."
+    );
+    issue!(
+        heard && report.output_peak >= SILENT && report.output_quiet >= long_rest,
+        "output-gap",
+        "The output went quiet for at least 3 seconds. Check scene levels and repeat.",
+        "출력이 3초 이상 들리지 않았습니다. 씬 레벨을 확인한 뒤 다시 점검하세요."
+    );
     issue!(
         heard && report.mic_peak < MIC_QUIET,
         "mic-quiet",
@@ -265,16 +285,12 @@ impl FoilApp {
         {
             return Some(AUDIO_FAULT);
         }
-        let same_input = status.input.as_ref().map(|input| input.choice().id())
-            == self.live_input().as_ref().map(|(choice, _)| choice.id());
-        let same_output = status
-            .output
-            .as_ref()
-            .map(|output| (&output.choice.id, output.choice.rate_hz))
-            == self
-                .live_output_choice()
-                .as_ref()
-                .map(|choice| (&choice.id, choice.rate_hz));
+        let same_input = self.live_input().is_some_and(|(choice, route)| {
+            status.input.as_ref().map(|input| input.choice()) == Some(&choice)
+                && status.input_route == Some(route)
+        });
+        let same_output = self.live_output_choice().as_ref()
+            == status.output.as_ref().map(|output| &output.choice);
         (!same_input || !same_output || !status.can_check()).then_some(NOT_RUNNING)
     }
 
@@ -321,7 +337,11 @@ impl FoilApp {
         let line = |id: &'static str, text: String, color: Hsla| {
             div()
                 .id(id)
-                .role(Role::Status)
+                .role(if id == "live-soundcheck-state" && !running {
+                    Role::Status
+                } else {
+                    Role::Label
+                })
                 .test_support()
                 .aria_label(text.clone())
                 .whitespace_normal()
@@ -353,11 +373,7 @@ impl FoilApp {
         let Some(report) = report else {
             return group;
         };
-        let found = issues(
-            locale,
-            &report,
-            status.and_then(LiveStatus::processing_latency),
-        );
+        let found = issues(locale, &report);
         let total = Duration::from_secs(report.length.seconds());
         let (verdict, color) = if running {
             (
@@ -372,6 +388,8 @@ impl FoilApp {
             )
         } else if !report.complete() {
             (INTERRUPTED.text(cx).to_owned(), p.warn)
+        } else if report.interrupted || blocked.is_some() {
+            (OUTDATED.text(cx).to_owned(), p.warn)
         } else if !found.is_empty() {
             (
                 messages::sentence!(
@@ -383,8 +401,6 @@ impl FoilApp {
                 ),
                 p.warn,
             )
-        } else if report.interrupted || blocked.is_some() {
-            (OUTDATED.text(cx).to_owned(), p.warn)
         } else {
             (
                 messages::sentence!(
@@ -398,10 +414,11 @@ impl FoilApp {
         };
         let summary = messages::sentence!(
             locale,
-            "{} external effects · peaks: mic {}, backing {}, output {} · highest load {:.0}% · longest round trip {}",
-            "외부 이펙트 {}개 · 피크: 마이크 {}, 반주 {}, 출력 {} · 최대 부하 {:.0}% · 최장 왕복 지연 {}",
+            "{} external effects · peaks: mic {}, processed vocal {}, backing {}, output {} · peak render load {:.0}% · longest round trip {}",
+            "외부 이펙트 {}개 · 피크: 마이크 {}, 처리 후 보컬 {}, 반주 {}, 출력 {} · 최대 렌더 부하 {:.0}% · 최장 왕복 지연 {}",
             report.external_slots,
             level(report.mic_peak),
+            level(report.voice_peak),
             level(report.backing_peak),
             level(report.output_peak),
             report.peak_percent,

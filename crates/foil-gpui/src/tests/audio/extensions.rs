@@ -433,6 +433,19 @@ async fn extension_consent_defaults_to_cancel_and_denials_never_start_a_run(
 }
 
 #[gpui_kit::test]
+async fn extension_menu_finds_a_command_by_typing_its_name(cx: &mut TestAppContext) {
+    let app = ToolApp::open(cx).await;
+    let _child = app.host(cx);
+    act(cx, app.handle, |w, cx| {
+        w.click("piano-extension-menu", cx);
+        w.press("u", cx);
+        w.press("enter", cx);
+    });
+    cx.run_until_parked();
+    assert!(app.shows(cx, "extension-consent"));
+}
+
+#[gpui_kit::test]
 async fn extension_without_selected_notes_does_not_run(cx: &mut TestAppContext) {
     let app = ToolApp::open(cx).await;
     let _child = app.host(cx);

@@ -178,7 +178,8 @@ impl<K: Copy + Eq> MaskingMeter<K> {
 
     /// In the order of the channels.
     pub fn finish(self) -> Vec<Masking<K>> {
-        let percent = |(weight, masked): (f64, f64)| (weight > 0.).then(|| 100. * masked / weight);
+        let percent =
+            |(weight, masked): (f64, f64)| (weight > 0.).then_some(100. * masked / weight);
         self.tallies
             .iter()
             .map(|tally| {

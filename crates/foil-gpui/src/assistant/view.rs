@@ -47,9 +47,45 @@ pub(super) fn caption(text: impl Into<SharedString>, p: Palette) -> Div {
         .child(text.into())
 }
 
-/// Ends every line with a hard break: Markdown would join lines that a model only wrapped.
+/// Ends lines with a hard break: Markdown would join lines that a model only wrapped. Fenced
+/// code stays as written, because spaces after a `\` break a copied command.
 pub(super) fn markdown_lines(text: &str) -> SharedString {
-    text.lines().collect::<Vec<_>>().join("  \n").into()
+    let mut out = String::with_capacity(text.len());
+    let mut fence = None;
+    for line in text.lines() {
+        let code = fence.is_some();
+        fence = match fence {
+            // A block can start on the line of its list item.
+            None => fence_run(line, " \t>-*+.)0123456789")
+                .filter(|&(mark, _, info)| mark == '~' || !info.contains('`'))
+                .map(|(mark, len, _)| (mark, len)),
+            Some((mark, len)) => fence.filter(|_| {
+                !fence_run(line, " \t>").is_some_and(|(end, end_len, rest)| {
+                    end == mark && end_len >= len && rest.trim().is_empty()
+                })
+            }),
+        };
+        out.push_str(line);
+        out.push_str(if code || fence.is_some() {
+            "\n"
+        } else {
+            "  \n"
+        });
+    }
+    out.truncate(out.trim_end().len());
+    out.into()
+}
+
+/// The code fence that starts `line` after `prefix` characters: its mark, length and the rest.
+fn fence_run<'a>(line: &'a str, prefix: &str) -> Option<(char, usize, &'a str)> {
+    let line = line.trim_start_matches(|c| prefix.contains(c));
+    let mark = line
+        .chars()
+        .next()
+        .filter(|mark| matches!(mark, '`' | '~'))?;
+    let rest = line.trim_start_matches(mark);
+    let len = line.len() - rest.len();
+    (len >= 3).then_some((mark, len, rest))
 }
 
 fn is_web(url: &str) -> bool {

@@ -837,6 +837,55 @@ async fn assistant_replies_load_no_images_and_open_only_web_links(cx: &mut TestA
     assert_eq!(fetched.load(Ordering::Relaxed), 0);
 }
 
+#[test]
+fn only_lines_outside_fenced_code_end_with_a_hard_break() {
+    for (text, expected) in [
+        ("a\nb", "a  \nb"),
+        ("```\na \\\n```\nb\nc", "```\na \\\n```\nb  \nc"),
+        (
+            "1. ```sh\n   a\n   ```\nb\nc",
+            "1. ```sh\n   a\n   ```\nb  \nc",
+        ),
+        ("> ~~~\n> ```\n> ~~~\nb\nc", "> ~~~\n> ```\n> ~~~\nb  \nc"),
+        ("````\n```\na\n````\nb\nc", "````\n```\na\n````\nb  \nc"),
+        ("```a``` b\nc", "```a``` b  \nc"),
+        ("```\na", "```\na"),
+    ] {
+        assert_eq!(super::view::markdown_lines(text), expected, "{text:?}");
+    }
+}
+
+#[gpui_kit::test]
+async fn assistant_replies_copy_code_as_written(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::start();
+    fixture.configure(dir.path(), cx);
+    let (handle, view, _) = open(cx).await;
+    add_fixture_tracks(cx, handle, &view);
+    let ask = foil_ai::tools::PermissionMode::Ask as usize;
+    disclose(cx, handle, &view, ask, "How do I convert it?");
+    send(cx, handle);
+    let code = "ffmpeg -i in.wav \\\n  -ar 48000 \\\n  out.wav";
+    fixture.receive(cx, handle).await.reply(json!({
+        "role": "assistant",
+        "content": format!("Run this:\n\n```sh\n{code}\n```"),
+    }));
+    wait_for_status(cx, handle, "Ready").await;
+
+    let reply = ElementId::from(("assistant-reply", 0_usize));
+    act(cx, handle, |w, cx| {
+        reveal(w, reply.clone(), cx);
+        w.click_at(reply, point(px(8.), px(8.)), cx);
+        w.press("secondary-a", cx);
+        w.press("secondary-c", cx);
+    });
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert!(
+        copied.as_deref().is_some_and(|text| text.contains(code)),
+        "{copied:?}"
+    );
+}
+
 #[gpui_kit::test]
 async fn assistant_never_calls_a_provider_when_the_before_agent_checkpoint_cannot_publish(
     cx: &mut TestAppContext,

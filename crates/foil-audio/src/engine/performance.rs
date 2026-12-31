@@ -6,7 +6,7 @@ use std::{
     ops::Range,
     sync::{
         Arc, Mutex, MutexGuard, TryLockError,
-        atomic::{AtomicBool, AtomicU64},
+        atomic::{AtomicBool, AtomicU64, fence},
     },
 };
 
@@ -65,8 +65,10 @@ pub(super) struct LivePort {
     quantum: usize,
     switches: Arc<LiveSwitches>,
     queue: Mutex<VecDeque<Queued>>,
+    /// Replaced rather than queued, so a full queue cannot leave a cue at other levels than
+    /// asked.
+    mix: MixCell,
     talk: Mutex<Option<PreparedTalk>>,
-    stops: AtomicU64,
     mics: AtomicU64,
     mask: Arc<MonitorMask>,
     underruns: Arc<AtomicU64>,
@@ -77,11 +79,6 @@ impl LivePort {
     pub(super) fn kill(&self) {
         self.dead.store(true, SeqCst);
         self.mask.set([0; 2]);
-        self.stop();
-    }
-
-    fn stop(&self) {
-        self.stops.fetch_add(1, SeqCst);
         self.switches.stop();
     }
 
@@ -103,10 +100,75 @@ impl LivePort {
     }
 }
 
+/// The newest levels, from the one sender to the control thread. Neither side ever waits.
+#[derive(Default)]
+struct MixCell {
+    /// Odd while being written; zero before the first write.
+    version: AtomicU64,
+    words: [AtomicU64; 4],
+}
+
+impl MixCell {
+    /// Only [`LiveHandle`] writes.
+    fn write(&self, mix: &LiveMix) {
+        let pair = |low: f32, high: f32| u64::from(low.to_bits()) | u64::from(high.to_bits()) << 32;
+        let switches = u64::from(mix.mic_muted)
+            | u64::from(mix.backing_muted) << 1
+            | u64::from(mix.fx) << 2
+            | u64::from(mix.click) << 3
+            | u64::from(mix.bypass) << 8;
+        let words = [
+            mix.generation,
+            pair(mix.mic_db, mix.backing_db),
+            pair(mix.reverb_send_db, mix.delay_send_db),
+            switches,
+        ];
+        let version = self.version.load(Relaxed);
+        self.version.store(version + 1, Relaxed);
+        fence(Release);
+        for (slot, word) in self.words.iter().zip(words) {
+            slot.store(word, Relaxed);
+        }
+        self.version.store(version + 2, Release);
+    }
+
+    /// Levels newer than `seen`. None during a write; the writer wakes the reader afterwards.
+    fn read(&self, seen: &mut u64) -> Option<LiveMix> {
+        let version = self.version.load(Acquire);
+        if version == *seen || version % 2 != 0 {
+            return None;
+        }
+        let [generation, gains, sends, switches] =
+            std::array::from_fn(|index| self.words[index].load(Relaxed));
+        fence(Acquire);
+        if self.version.load(Relaxed) != version {
+            return None;
+        }
+        *seen = version;
+        let low = |word: u64| f32::from_bits(word as u32);
+        let high = |word: u64| f32::from_bits((word >> 32) as u32);
+        let on = |bit: u32| switches & 1 << bit != 0;
+        Some(LiveMix {
+            generation,
+            mic_db: low(gains),
+            mic_muted: on(0),
+            backing_db: high(gains),
+            backing_muted: on(1),
+            reverb_send_db: low(sends),
+            delay_send_db: high(sends),
+            bypass: (switches >> 8) as u8,
+            fx: on(2),
+            click: on(3),
+        })
+    }
+}
+
 /// The only command sender of one Live session. No method blocks on audio.
 pub struct LiveHandle {
     port: Arc<LivePort>,
     mailbox: Arc<Mailbox<Request>>,
+    /// The generation of the newest Cue taken.
+    cued: Option<u64>,
 }
 
 impl LiveHandle {
@@ -115,6 +177,8 @@ impl LiveHandle {
         !self.port.is_dead()
     }
 
+    /// A Cue must have a newer generation than every Cue taken before it. Stop, Mic off and
+    /// Mix are never refused for a busy queue.
     pub fn submit(&mut self, command: LiveCommand) -> Result<(), LiveAudioError> {
         let port = &self.port;
         if port.is_dead() {
@@ -122,22 +186,35 @@ impl LiveHandle {
                 "The Live output closed. Start it again.".into(),
             ));
         }
+        let mut cue = None;
         match &command {
-            LiveCommand::Cue(song)
-                if song.rate_hz() != port.output.rate_hz || song.quantum() != port.quantum =>
-            {
-                return Err(LiveAudioError::Invalid);
+            LiveCommand::Cue(song) => {
+                if song.rate_hz() != port.output.rate_hz
+                    || song.quantum() != port.quantum
+                    || self.cued.is_some_and(|cued| song.generation() <= cued)
+                {
+                    return Err(LiveAudioError::Invalid);
+                }
+                cue = Some(song.generation());
             }
             LiveCommand::ReplaceTalk(talk)
                 if talk.rate_hz() != port.output.rate_hz || talk.quantum() != port.quantum =>
             {
                 return Err(LiveAudioError::Invalid);
             }
-            LiveCommand::Mix(mix) if !valid_mix(mix) => {
-                return Err(LiveAudioError::Invalid);
+            LiveCommand::Mix(mix) => {
+                if !valid_mix(mix) {
+                    return Err(LiveAudioError::Invalid);
+                }
+                // Levels of a superseded cue must not replace those still waiting for a newer one.
+                if self.cued.is_none_or(|cued| mix.generation >= cued) {
+                    port.mix.write(mix);
+                    self.mailbox.wake();
+                }
+                return Ok(());
             }
             LiveCommand::Stop => {
-                port.stop();
+                port.switches.stop();
                 self.mailbox.wake();
                 return Ok(());
             }
@@ -155,11 +232,12 @@ impl LiveHandle {
             ));
         };
         queue.push_back(Queued {
-            stops: port.stops.load(SeqCst),
+            stops: port.switches.stops(),
             mics: port.mics.load(SeqCst),
             command,
         });
         drop(queue);
+        self.cued = cue.or(self.cued);
         self.mailbox.wake();
         Ok(())
     }
@@ -222,7 +300,9 @@ pub(super) struct LiveControl {
     /// Commands the callback queue had no room for, in order.
     outbox: VecDeque<RenderCommand>,
     song: Option<u64>,
-    stops: u64,
+    /// Levels read for a cue that has not been processed yet.
+    mix: Option<LiveMix>,
+    mix_seen: u64,
     mics: u64,
     mic: bool,
     closed: bool,
@@ -246,13 +326,30 @@ impl LiveControl {
         while let Some(command) = self.outbox.pop_front() {
             if let Err(command) = self.link.send(command) {
                 self.outbox.push_front(command);
-                let Some(render) = &mut self.render else {
-                    break;
-                };
-                // No output runs yet, so nothing else would empty the callback queue.
-                render.take_commands();
-                self.link.poll();
+                break;
             }
+            self.idle();
+        }
+    }
+
+    /// Until the output opens, commands are applied here, so the status shows them.
+    fn idle(&mut self) {
+        if let Some(render) = &mut self.render {
+            render.idle();
+            self.link.poll();
+        }
+    }
+
+    /// Sends the levels waiting for the current cue. Call only with an empty outbox, so a slow
+    /// callback cannot pile them up.
+    fn send_mix(&mut self) {
+        if let Some(mix) = self.port.mix.read(&mut self.mix_seen) {
+            self.mix = Some(mix);
+        }
+        let song = self.song;
+        if let Some(mix) = self.mix.take_if(|mix| Some(mix.generation) == song) {
+            self.outbox.push_back(RenderCommand::Mix(mix));
+            self.flush();
         }
     }
 
@@ -342,8 +439,8 @@ impl AudioEngine {
             quantum,
             switches: Arc::default(),
             queue: Mutex::new(VecDeque::with_capacity(LIVE_COMMANDS)),
+            mix: MixCell::default(),
             talk: Mutex::new(Some(talk)),
-            stops: AtomicU64::new(0),
             mics: AtomicU64::new(0),
             mask: Arc::default(),
             underruns: Arc::default(),
@@ -351,14 +448,13 @@ impl AudioEngine {
         });
         self.client.cancel_preview();
         let anchor = self.client.close_at_position();
-        self.client.request.input = None;
-        self.client.request.input_generation += 1;
         self.client.request.live = Some(Arc::clone(&port));
         self.client.change(anchor, false);
         self.publish();
         Ok(LiveHandle {
             port,
             mailbox: Arc::clone(&self.mailbox),
+            cued: None,
         })
     }
 
@@ -446,7 +542,8 @@ impl<B: OutputBackend + InputBackend> Control<B> {
             link,
             outbox: VecDeque::new(),
             song: None,
-            stops: 0,
+            mix: None,
+            mix_seen: 0,
             mics: 0,
             mic: false,
             closed: false,
@@ -487,11 +584,6 @@ impl<B: OutputBackend + InputBackend> Control<B> {
     }
 
     fn run_live(&mut self, request: &Request, live: &mut LiveControl) {
-        let stops = live.port.stops.load(SeqCst);
-        if std::mem::replace(&mut live.stops, stops) != stops {
-            live.outbox
-                .retain(|command| !matches!(command, RenderCommand::Play { .. }));
-        }
         let mics = live.port.mics.load(SeqCst);
         if std::mem::replace(&mut live.mics, mics) != mics {
             self.close_input();
@@ -501,10 +593,13 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         let frame = |at: Time| frame_at(at.ticks(), rate_hz);
         live.flush();
         // While the callback queue is full, commands stay in the bounded port queue.
-        while !live.closed
-            && live.outbox.is_empty()
-            && let Some(queued) = live.port.take()
-        {
+        while !live.closed && live.outbox.is_empty() {
+            let queued = live.port.take();
+            // Read after taking, so levels submitted before the command go ahead of it.
+            live.send_mix();
+            let Some(queued) = queued else {
+                break;
+            };
             let command = match queued.command {
                 LiveCommand::Cue(song) => {
                     live.song = Some(song.generation());
@@ -525,21 +620,25 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                 }
                 LiveCommand::Play => live
                     .song
-                    .filter(|_| queued.stops == live.port.stops.load(SeqCst))
+                    // A cancelled Play opens no device.
+                    .filter(|_| queued.stops == live.port.switches.stops())
                     .filter(|_| self.open_live_output(request, live))
-                    .map(|generation| RenderCommand::Play { generation }),
+                    .map(|generation| RenderCommand::Play {
+                        generation,
+                        stops: queued.stops,
+                    }),
                 LiveCommand::Pause => live
                     .song
                     .map(|generation| RenderCommand::Pause { generation }),
                 LiveCommand::Seek(at) => live.song.map(|generation| RenderCommand::Seek {
                     generation,
                     frame: frame(at),
+                    stops: queued.stops,
                 }),
                 LiveCommand::Loop(range) => live.song.map(|generation| RenderCommand::Loop {
                     generation,
                     frames: range.map(|range| frame(range.start)..frame(range.end)),
                 }),
-                LiveCommand::Mix(mix) => Some(RenderCommand::Mix(mix)),
                 LiveCommand::ReplaceTalk(talk) => Some(RenderCommand::Talk(talk)),
                 LiveCommand::SetMic(Some((choice, route))) => {
                     if queued.mics == live.port.mics.load(SeqCst) {
@@ -548,16 +647,12 @@ impl<B: OutputBackend + InputBackend> Control<B> {
                     None
                 }
                 // Applied by the handle, without waiting in the queue.
-                LiveCommand::Stop | LiveCommand::SetMic(None) => None,
+                LiveCommand::Mix(_) | LiveCommand::Stop | LiveCommand::SetMic(None) => None,
             };
             if let Some(command) = command {
                 live.outbox.push_back(command);
                 live.flush();
             }
-        }
-        // A Stop that arrived during this turn also discards a Play sent just above.
-        if live.port.stops.load(SeqCst) != stops {
-            live.port.switches.stop();
         }
     }
 
@@ -697,6 +792,8 @@ impl<B: OutputBackend + InputBackend> Control<B> {
         }
         if !live.closed {
             live.flush();
+            // Talk may have been switched while no output runs.
+            live.idle();
             let mut status = live.status();
             if let Some(active) = &self.active {
                 let telemetry = &active.device.telemetry;

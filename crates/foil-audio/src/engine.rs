@@ -4729,6 +4729,10 @@ mod midi_record_tests;
 mod note_preview_tests;
 
 #[cfg(test)]
+#[path = "engine/performance/input_tests.rs"]
+mod performance_input_tests;
+
+#[cfg(test)]
 mod record_tests;
 
 #[cfg(test)]

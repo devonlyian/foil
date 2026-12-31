@@ -78,9 +78,14 @@ impl LiveSwitches {
         self.talk.store(on, Release);
     }
 
-    /// Stops the backing, and any Play sent before this call.
+    /// Stops the backing, and any Play or Seek sent before this call.
     pub(crate) fn stop(&self) {
         self.stops.fetch_add(1, SeqCst);
+    }
+
+    /// Stops asked for so far. A Play or Seek carries the count from when it was asked for.
+    pub(crate) fn stops(&self) -> u64 {
+        self.stops.load(SeqCst)
     }
 
     pub(crate) fn set_mic_gain(&self, db: f32) {
@@ -410,8 +415,10 @@ pub(crate) enum RenderCommand {
         backing: Box<PreparedBacking>,
     },
     ClearSong,
+    /// Dropped if a Stop was asked for since `stops`, however long it waited in a queue.
     Play {
         generation: u64,
+        stops: u64,
     },
     Pause {
         generation: u64,
@@ -419,6 +426,7 @@ pub(crate) enum RenderCommand {
     Seek {
         generation: u64,
         frame: u64,
+        stops: u64,
     },
     Loop {
         generation: u64,
@@ -435,11 +443,6 @@ enum Op {
     Command(RenderCommand),
     Cue(Box<PreparedSong>, Option<Box<Deck>>),
     Attach(Box<Deck>),
-    /// A Play with the number of Stops asked for before it.
-    Play {
-        generation: u64,
-        stops: u64,
-    },
 }
 
 /// Objects on their way back to the control thread to be dropped.
@@ -483,6 +486,7 @@ pub struct LiveStatus {
     /// Talk was released but the song's voice path is not usable yet.
     pub talk_held: bool,
     pub fx: bool,
+    /// The scene mutes the voice now heard; never set while Talk is.
     pub mic_muted: bool,
     /// The song's voice is muted because a plug-in failed.
     pub vocal_failed: bool,
@@ -661,7 +665,6 @@ impl LiveRender {
         let mut limiter = Limiter::new(rate_hz);
         limiter.set(0.0, CEILING_DBTP, RELEASE_MS);
         let port = RenderPort {
-            switches: Arc::clone(&switches),
             status: LiveStatus::default(),
             commands,
             returned,
@@ -669,10 +672,11 @@ impl LiveRender {
             rate_hz,
             manual: talk.talk().manual,
             faults: Vec::new(),
+            cued: None,
             backing_error: None,
         };
         let render = LiveRender {
-            stops_seen: switches.stops.load(SeqCst),
+            stops_seen: switches.stops(),
             switches,
             rate_hz,
             commands: received,
@@ -720,8 +724,15 @@ impl LiveRender {
 /// Each external slot of a rack with the state of its host.
 type SlotFaults = Vec<(SlotId, Arc<Fault>)>;
 
+/// The newest cue sent to the callback.
+struct Cued {
+    generation: u64,
+    song: SongId,
+    /// Its backing was sent, with the cue or after it.
+    backed: bool,
+}
+
 pub(crate) struct RenderPort {
-    switches: Arc<LiveSwitches>,
     status: LiveStatus,
     commands: Producer<Op>,
     returned: Consumer<Retired>,
@@ -730,7 +741,9 @@ pub(crate) struct RenderPort {
     manual: bool,
     /// The plug-in slots of every cue not yet superseded.
     faults: Vec<(u64, SlotFaults)>,
-    backing_error: Option<Arc<str>>,
+    cued: Option<Cued>,
+    /// Why the backing of a cue could not be used, with that cue's generation.
+    backing_error: Option<(u64, Arc<str>)>,
 }
 
 impl RenderPort {
@@ -748,27 +761,50 @@ impl RenderPort {
                 let backing = body.backing.take();
                 self.backing_error = None;
                 let deck = backing.and_then(|backing| self.open(generation, &backing, manual));
+                self.cued = Some(Cued {
+                    generation,
+                    song: body.id,
+                    backed: deck.is_some(),
+                });
                 Op::Cue(song, deck)
             }
-            RenderCommand::Play { generation } => Op::Play {
-                generation,
-                stops: self.switches.stops.load(SeqCst),
-            },
+            RenderCommand::ClearSong => {
+                self.cued = None;
+                Op::Command(RenderCommand::ClearSong)
+            }
             RenderCommand::Attach {
                 generation,
                 backing,
-            } => {
-                self.backing_error = None;
-                match self.open(generation, &backing, self.manual) {
-                    Some(deck) => Op::Attach(deck),
-                    None => return Ok(()),
-                }
-            }
+            } => match self.attach(generation, &backing) {
+                Some(deck) => Op::Attach(deck),
+                None => return Ok(()),
+            },
             command => Op::Command(command),
         };
         // Checked above, and this is the only producer.
         self.commands.push(op).ok();
         Ok(())
+    }
+
+    /// A deck for a late backing, only for the current cue while it has none: a late or
+    /// repeated result must not replace, stop or blame what is there.
+    fn attach(&mut self, generation: u64, backing: &PreparedBacking) -> Option<Box<Deck>> {
+        let song = self
+            .cued
+            .as_ref()
+            .filter(|cued| cued.generation == generation && !cued.backed)?
+            .song;
+        if backing.song() != song {
+            let reason = LiveAudioError::Invalid.to_string();
+            self.backing_error = Some((generation, reason.into()));
+            return None;
+        }
+        self.backing_error = None;
+        let deck = self.open(generation, backing, self.manual);
+        if let Some(cued) = &mut self.cued {
+            cued.backed = deck.is_some();
+        }
+        deck
     }
 
     fn open(
@@ -783,8 +819,18 @@ impl RenderPort {
             Err(LiveAudioError::Invalid)
         };
         opened
-            .map_err(|error| self.backing_error = Some(error.to_string().into()))
+            .map_err(|error| {
+                self.backing_error = Some((generation, error.to_string().into()));
+            })
             .ok()
+    }
+
+    /// The failure of the cue `generation`, never one of a cue still on its way.
+    fn backing_error(&self, generation: u64) -> Option<Arc<str>> {
+        self.backing_error
+            .as_ref()
+            .filter(|(failed, _)| *failed == generation)
+            .map(|(_, reason)| Arc::clone(reason))
     }
 
     /// Drops what the callback retired and returns the newest state. Peaks cover every block
@@ -793,7 +839,7 @@ impl RenderPort {
         while self.returned.pop().is_ok() {}
         let Ok(mut latest) = self.published.pop() else {
             let mut status = self.status.clone();
-            status.backing_error.clone_from(&self.backing_error);
+            status.backing_error = self.backing_error(status.generation);
             return status;
         };
         while let Ok(mut next) = self.published.pop() {
@@ -839,7 +885,7 @@ impl RenderPort {
             underruns: latest.underruns,
             non_finite: latest.non_finite,
             slots,
-            backing_error: self.backing_error.clone(),
+            backing_error: self.backing_error(latest.generation),
             ..LiveStatus::default()
         };
         self.status.clone()
@@ -874,13 +920,28 @@ impl LiveRender {
         }
     }
 
-    /// Applies queued commands in order. The control thread also calls this while no output
-    /// runs, so they cannot fill the queue.
-    pub(crate) fn take_commands(&mut self) {
+    /// Stands in for the callback while no output runs. Nothing is sounding, so what was sent
+    /// is installed without waiting for any fade, and reported.
+    pub(crate) fn idle(&mut self) {
+        self.take_commands();
+        if self.incoming.is_some() {
+            self.song_out = Ramp::at(0.0);
+        }
+        self.swap();
+        if let Some(deck) = &mut self.deck {
+            deck.render.receive();
+        }
+        self.publish(self.switches.talk.load(Acquire), false);
+    }
+
+    /// Applies queued commands in order.
+    fn take_commands(&mut self) {
         self.follow_stop();
         while self.retired.slots() >= RETIRE_MARGIN {
             let play = match self.commands.peek() {
-                Ok(&Op::Play { generation, stops }) => Some((generation, stops)),
+                Ok(&Op::Command(RenderCommand::Play { generation, stops })) => {
+                    Some((generation, stops))
+                }
                 _ => None,
             };
             if let Some((generation, stops)) = play
@@ -924,7 +985,7 @@ impl LiveRender {
             .reduction_db
             .max(self.limiter.take_reduction_db());
         self.sample += frames as u64;
-        self.publish();
+        self.publish(self.talking, self.talk_held);
     }
 
     /// Runs the workers a manual output drives itself.
@@ -946,10 +1007,10 @@ impl LiveRender {
     }
 
     fn follow_stop(&mut self) {
-        let stops = self.switches.stops.load(SeqCst);
+        let stops = self.switches.stops();
         if stops != self.stops_seen {
             self.stops_seen = stops;
-            if let Some(deck) = &mut self.deck {
+            for deck in [&mut self.deck, &mut self.next_deck].into_iter().flatten() {
                 deck.render.stop();
             }
         }
@@ -967,18 +1028,23 @@ impl LiveRender {
                     self.retire(Retired::Song(old));
                 }
             }
-            Op::Attach(deck) => self.attach(deck),
-            Op::Play { generation, stops } => {
-                // A Stop may have arrived since this block began.
-                self.follow_stop();
-                if stops == self.stops_seen
-                    && let Some(deck) = self.current_deck(generation)
-                {
-                    deck.retry();
-                    deck.play();
+            // `RenderPort::attach` sends one only for the latest cue.
+            Op::Attach(deck) => {
+                if let Some(old) = self.next_deck.replace(deck) {
+                    self.retire(Retired::Deck(old));
                 }
             }
             Op::Command(command) => match command {
+                RenderCommand::Play { generation, stops } => {
+                    // A Stop may have arrived since this block began.
+                    self.follow_stop();
+                    if stops == self.stops_seen
+                        && let Some(deck) = self.current_deck(generation)
+                    {
+                        deck.retry();
+                        deck.play();
+                    }
+                }
                 RenderCommand::ClearSong => {
                     self.leave_deck();
                     if let Some(old) = self.next_deck.take() {
@@ -993,8 +1059,15 @@ impl LiveRender {
                         deck.pause();
                     }
                 }
-                RenderCommand::Seek { generation, frame } => {
-                    if let Some(deck) = self.current_deck(generation) {
+                RenderCommand::Seek {
+                    generation,
+                    frame,
+                    stops,
+                } => {
+                    self.follow_stop();
+                    if stops == self.stops_seen
+                        && let Some(deck) = self.current_deck(generation)
+                    {
                         deck.seek(frame);
                     }
                 }
@@ -1016,56 +1089,38 @@ impl LiveRender {
                 }
                 // `RenderPort::send` turns these into the other operations.
                 RenderCommand::Cue(song) => self.retire(Retired::Song(song)),
-                RenderCommand::Attach { .. } | RenderCommand::Play { .. } => {
-                    unreachable!("converted before queuing")
-                }
+                RenderCommand::Attach { .. } => unreachable!("converted before queuing"),
             },
         }
     }
 
     /// Whether a Play is for a backing that arrived but is not installed yet.
     fn awaits_deck(&self, generation: u64, stops: u64) -> bool {
-        stops == self.switches.stops.load(SeqCst)
+        stops == self.switches.stops()
             && self
                 .next_deck
                 .as_ref()
                 .is_some_and(|deck| deck.render.generation() == generation)
     }
 
-    /// The deck commands act on: not one that is on its way out.
+    /// The deck of cue `generation`, installed or still waiting for its song.
     fn current_deck(&mut self, generation: u64) -> Option<&mut DeckRender> {
-        if self.leaving {
-            return None;
-        }
-        self.deck
-            .as_mut()
+        let installed = if self.leaving {
+            None
+        } else {
+            self.deck.as_mut()
+        };
+        [self.next_deck.as_mut(), installed]
+            .into_iter()
+            .flatten()
             .map(|deck| &mut deck.render)
-            .filter(|deck| deck.generation() == generation)
+            .find(|deck| deck.generation() == generation)
     }
 
     fn leave_deck(&mut self) {
         if let Some(deck) = &mut self.deck {
             deck.render.stop();
             self.leaving = true;
-        }
-    }
-
-    fn attach(&mut self, deck: Box<Deck>) {
-        let generation = deck.render.generation();
-        let cued = match &self.incoming {
-            Some(Incoming::Song(song)) => song.generation() == generation,
-            Some(Incoming::Clear) => false,
-            None => self
-                .song
-                .as_ref()
-                .is_some_and(|song| song.generation() == generation),
-        };
-        if cued {
-            if let Some(old) = self.next_deck.replace(deck) {
-                self.retire(Retired::Deck(old));
-            }
-        } else {
-            self.retire(Retired::Deck(deck));
         }
     }
 
@@ -1135,12 +1190,6 @@ impl LiveRender {
             self.backing_gain = Ramp::at(song.mix().backing_gain());
             self.faulted = false;
             self.deck = self.next_deck.take();
-        } else if !self.leaving
-            && let (Some(deck), Some(next)) = (&self.deck, &self.next_deck)
-            && deck.render.generation() == next.render.generation()
-        {
-            // The same backing prepared again replaces a resting one.
-            self.leave_deck();
         }
 
         if self.next_talk.is_some() {
@@ -1358,7 +1407,7 @@ impl LiveRender {
         }
     }
 
-    fn publish(&mut self) {
+    fn publish(&mut self, talk: bool, talk_held: bool) {
         if self.snapshots.is_full() {
             return;
         }
@@ -1390,10 +1439,11 @@ impl LiveRender {
                 looping: deck
                     .and_then(DeckRender::loop_range)
                     .map(|range| [range.start, range.end]),
-                talk: self.talking,
-                talk_held: self.talk_held,
+                talk,
+                talk_held,
                 fx: song.is_none_or(|song| song.mix.fx),
-                mic_muted: song.is_some_and(|song| song.mix.mic_muted),
+                // Talk replaces the song's voice path, scene mute included.
+                mic_muted: !talk && song.is_some_and(|song| song.mix.mic_muted),
                 vocal_failed: song.is_some_and(|song| song.rack.failed()),
                 peaks: std::mem::take(&mut self.peaks),
                 latency: self.limiter.latency() + song.map_or(0, |song| song.rack.latency_frames()),

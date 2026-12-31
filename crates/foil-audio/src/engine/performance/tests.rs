@@ -386,18 +386,31 @@ fn live_talk_survives_a_selection_and_releases_to_the_new_preset() {
     rig.run(SETTLE);
     rig.expect_playing(-1.0, VOICE_TALK);
     rig.handle.set_talk(false);
-    // The first song's voice must not reappear on the way.
+    // Every sample of the crossfade is Talk and the new song only: 10 ms down for Talk, and
+    // the song's input and output ramps together. Any of the first song's voice would show.
+    let fade = (RATE / 100) as usize;
+    let mut released = 0;
     for _ in 0..SETTLE {
         let out = rig.step();
         let status = rig.status();
-        let first = status.position_frames - (BLOCK + status.latency_frames) as u64;
+        let latency = status.latency_frames;
+        let first = status.position_frames - (BLOCK + latency) as u64;
         for (offset, sample) in out.iter().enumerate() {
             let voice = sample - ramp(-1.0, first + offset as u64);
+            let expected = match (released + offset).checked_sub(latency) {
+                None => VOICE_TALK,
+                Some(frame) => {
+                    let k = ((frame + 1) as f32 / fade as f32).min(1.0);
+                    VOICE_TALK * (1.0 - k) + VOICE_B * k * k
+                }
+            };
             assert!(
-                (-2e-4..=VOICE_TALK + 2e-4).contains(&voice),
-                "voice {voice}"
+                (voice - expected).abs() < 5e-4,
+                "{} frames after release: {voice} != {expected}",
+                released + offset,
             );
         }
+        released += BLOCK;
     }
     rig.expect_playing(-1.0, VOICE_B);
 }
@@ -469,6 +482,149 @@ fn live_full_queue_still_takes_stop_and_mic_off() {
     let status = rig.status();
     assert!(!status.mic_on);
     assert_eq!(status.position_frames, 0);
+}
+
+#[test]
+fn live_a_cue_is_reported_before_any_device_opens() {
+    let mut rig = Rig::new();
+    let (outputs, inputs) = (rig.device.output_starts(), rig.device.input_starts());
+    rig.cue(false, 1);
+    let status = rig.status();
+    assert_eq!((status.song, status.generation), (Some(rig.a.song.id()), 1));
+    assert_eq!(
+        (status.state, status.duration_frames),
+        (LivePlayback::Ready, SONG_FRAMES)
+    );
+    assert!(status.output.is_none());
+
+    rig.cue(true, 2);
+    let status = rig.status();
+    assert_eq!((status.song, status.generation), (Some(rig.b.song.id()), 2));
+    assert_eq!(status.state, LivePlayback::Ready);
+
+    rig.submit(LiveCommand::Seek(time(9_600)));
+    let status = rig.status();
+    assert_eq!(
+        (status.state, status.position_frames),
+        (LivePlayback::Paused, 9_600)
+    );
+    rig.submit(LiveCommand::Stop);
+    assert_eq!(rig.status().position_frames, 0);
+
+    rig.handle.set_talk(true);
+    rig.device.pump();
+    assert!(rig.status().talk);
+    rig.handle.set_talk(false);
+    rig.device.pump();
+    let status = rig.status();
+    assert!(!status.talk && !status.talk_held);
+
+    rig.submit(LiveCommand::ClearSong);
+    let status = rig.status();
+    assert_eq!((status.song, status.state), (None, LivePlayback::Empty));
+    assert_eq!(rig.device.output_starts(), outputs);
+    assert_eq!(rig.device.input_starts(), inputs);
+}
+
+#[test]
+fn live_a_cue_must_be_newer_than_the_last() {
+    let mut rig = Rig::new();
+    rig.cue(false, 2);
+    for generation in [2, 1] {
+        let song = prepared(&rig.b, generation);
+        assert!(rig.handle.submit(LiveCommand::Cue(song)).is_err());
+    }
+    rig.device.pump();
+    let status = rig.status();
+    assert_eq!((status.song, status.generation), (Some(rig.a.song.id()), 2));
+}
+
+#[test]
+fn live_levels_cross_to_the_control_thread_unchanged() {
+    let cell = MixCell::default();
+    let mut seen = 0;
+    assert_eq!(cell.read(&mut seen), None);
+    let mut mix = LiveMix {
+        generation: 7,
+        mic_db: -3.0,
+        mic_muted: true,
+        backing_db: -6.0,
+        backing_muted: false,
+        reverb_send_db: -12.0,
+        delay_send_db: -18.0,
+        bypass: 0b1010_0001,
+        fx: false,
+        click: true,
+    };
+    for _ in 0..2 {
+        cell.write(&mix);
+        assert_eq!(cell.read(&mut seen), Some(mix));
+        assert_eq!(cell.read(&mut seen), None);
+        mix.mic_muted = !mix.mic_muted;
+        mix.backing_muted = !mix.backing_muted;
+        mix.fx = !mix.fx;
+        mix.click = !mix.click;
+    }
+}
+
+#[test]
+fn live_a_full_queue_keeps_a_cue_and_its_levels_together() {
+    let mut rig = Rig::new();
+    rig.cue(false, 1);
+    rig.mic_on();
+    rig.run(SETTLE);
+    for _ in 1..LIVE_COMMANDS {
+        rig.handle.submit(LiveCommand::Pause).unwrap();
+    }
+    let song = prepared(&rig.b, 2);
+    let old = song.mix();
+    let mix = LiveMix {
+        mic_db: -20.0,
+        ..old
+    };
+    rig.handle.submit(LiveCommand::Cue(song)).unwrap();
+    // The queue is now full: the levels still arrive, and a late change for the old cue
+    // does not displace them.
+    assert!(rig.handle.submit(LiveCommand::Play).is_err());
+    rig.handle.submit(LiveCommand::Mix(mix)).unwrap();
+    rig.handle
+        .submit(LiveCommand::Mix(LiveMix {
+            generation: 1,
+            ..old
+        }))
+        .unwrap();
+    let refused = prepared(&rig.a, 3);
+    assert!(rig.handle.submit(LiveCommand::Cue(refused)).is_err());
+    rig.device.pump();
+    assert_level(&rig.run(SETTLE), MIC / 10.0);
+    assert_eq!(rig.status().song, Some(rig.b.song.id()));
+
+    // A refused Cue does not use up its generation.
+    rig.cue(false, 3);
+    assert_level(&rig.run(SETTLE), VOICE_A);
+}
+
+#[test]
+fn live_stop_cancels_a_play_waiting_for_the_callback() {
+    let mut rig = Rig::new();
+    rig.cue(false, 1);
+    rig.mic_on();
+    rig.run(SETTLE);
+    // As many as the callback queue holds, so the Play has to wait behind them.
+    for _ in 0..LIVE_COMMANDS {
+        rig.handle.submit(LiveCommand::Pause).unwrap();
+    }
+    rig.device.pump();
+    rig.submit(LiveCommand::Play);
+    rig.handle.submit(LiveCommand::Stop).unwrap();
+    for _ in 0..SETTLE {
+        assert_level(&rig.step(), VOICE_A);
+    }
+    let status = rig.status();
+    assert_eq!(
+        (status.state, status.position_frames),
+        (LivePlayback::Ready, 0)
+    );
 }
 
 #[test]

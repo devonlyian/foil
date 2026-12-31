@@ -793,6 +793,47 @@ fn tempo_map_transport_reaches_a_vst3_plugin_in_its_process() {
 }
 
 #[test]
+fn live_search_and_preparation_agree_on_missing_versions() {
+    use foil_audio::{
+        EffectFailureKind,
+        live::{Installation, LiveAudioError, PreparedSong, VocalError, installation},
+    };
+
+    setup();
+    let cancel = Cancellation::default();
+    let catalogue = plugin::catalogue(PluginKind::Effect, ScanMode::Changed, &cancel).unwrap();
+    for installed in [
+        key(GAIN, false),
+        PluginKey::Clap {
+            id: "org.foil.fixture.gain".into(),
+            instrument: false,
+            version: "1.2.3".into(),
+        },
+    ] {
+        let mut saved = installed.clone();
+        match &mut saved {
+            PluginKey::Vst3 { version, .. } | PluginKey::Clap { version, .. } => {
+                *version = "".into()
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            installation(&saved, &catalogue.plugins),
+            Installation::VersionMismatch(installed)
+        );
+        let song = live_rig::song(vec![PluginState::new(saved, "Gain", Arc::from([]))]);
+        let result = PreparedSong::prepare(&song, 1, RATE, BLOCK, true, &[], &cancel);
+        assert!(matches!(
+            result,
+            Err(LiveAudioError::Vocal(VocalError::Slot {
+                kind: EffectFailureKind::Version,
+                ..
+            }))
+        ));
+    }
+}
+
+#[test]
 fn live_editor_returns_what_the_window_changed() {
     setup();
     let saved = PluginState::new(key(GAIN, false), "Gain", Arc::from([]));
@@ -837,6 +878,13 @@ fn live_crash_mutes_the_song_voice_but_not_the_backing_or_talk() {
     assert_eq!(rig.status().state, LivePlayback::Playing);
     rig.handle.set_talk(true);
     assert!(rig.level(100) > backing + 0.1);
+    rig.handle.set_talk(false);
+    assert!(rig.level(40) > backing + 0.1);
+    let held = rig.status();
+    assert!(held.talk && held.talk_held && held.mic_on && !held.mic_muted);
+    rig.submit(LiveCommand::SetMic(None));
+    assert!((rig.level(40) - backing).abs() < 1e-3);
+    assert!(!rig.status().mic_on);
 }
 
 #[test]
@@ -855,6 +903,11 @@ fn live_hung_plugin_never_stalls_the_callback_and_talk_still_works() {
     assert_eq!(rig.level(50), 0.);
     rig.handle.set_talk(true);
     assert!(rig.level(100) > 0.1);
+    rig.handle.set_talk(false);
+    assert!(rig.level(40) > 0.1);
+    assert!(rig.status().talk_held);
+    rig.submit(LiveCommand::SetMic(None));
+    assert_eq!(rig.level(40), 0.);
 }
 
 #[test]

@@ -425,7 +425,7 @@ impl DeckRender {
     }
 
     /// Sends a pending position, returns stale pages and notices when enough have arrived.
-    fn receive(&mut self) {
+    pub(crate) fn receive(&mut self) {
         if self.unsent {
             self.unsent = self
                 .commands

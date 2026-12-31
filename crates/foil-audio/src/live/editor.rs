@@ -59,9 +59,8 @@ pub fn installation(saved: &PluginKey, installed: &[PluginInfo]) -> Installation
     };
     let matches = match saved {
         PluginKey::AudioUnit { .. } => saved == found,
-        _ => saved
-            .saved_version()
-            .is_none_or(|version| version.is_empty() || found.saved_version() == Some(version)),
+        // The rule a rack is loaded by: the saved version, even an empty one, is the installed one.
+        _ => saved.saved_version() == found.saved_version(),
     };
     if matches {
         Installation::Installed(found.clone())
@@ -260,20 +259,30 @@ mod tests {
     #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn a_saved_slot_is_checked_against_the_installed_id_and_version() {
-        let installed = [PluginInfo {
-            key: clap("a", "2.0"),
+        let info = |id, version| PluginInfo {
+            key: clap(id, version),
             name: "A".into(),
             maker: "M".into(),
             stereo: true,
-        }];
+        };
+        let installed = [info("a", "2.0"), info("unversioned", "")];
         let found = |saved| installation(&saved, &installed);
         assert_eq!(
             found(clap("a", "2.0")),
             Installation::Installed(clap("a", "2.0"))
         );
+        // Loading refuses these, so the search must not offer to load them.
         assert_eq!(
             found(clap("a", "")),
-            Installation::Installed(clap("a", "2.0"))
+            Installation::VersionMismatch(clap("a", "2.0"))
+        );
+        assert_eq!(
+            found(clap("unversioned", "1.0")),
+            Installation::VersionMismatch(clap("unversioned", ""))
+        );
+        assert_eq!(
+            found(clap("unversioned", "")),
+            Installation::Installed(clap("unversioned", ""))
         );
         assert_eq!(
             found(clap("a", "1.0")),

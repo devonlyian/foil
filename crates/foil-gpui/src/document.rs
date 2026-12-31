@@ -232,6 +232,7 @@ impl FoilApp {
     /// `allows_document`, for the print dialog itself.
     fn allows_behind_print(&self) -> bool {
         !self.session.is_demo()
+            && !self.live.visible
             && !self.document.tempo.modal()
             && !self.time.globals.busy()
             && !self.version_dialog_open()
@@ -272,7 +273,9 @@ impl FoilApp {
     }
 
     pub(crate) fn sync_title(&self, window: &mut Window, cx: &App) {
-        if !self.session.is_demo() {
+        if self.live.visible {
+            self.sync_live_title(window, cx);
+        } else if !self.session.is_demo() {
             window.set_window_title(&self.project_title(cx));
             window.set_window_edited(self.session.dirty());
         }

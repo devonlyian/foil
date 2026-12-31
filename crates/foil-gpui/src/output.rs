@@ -369,6 +369,7 @@ impl FoilApp {
     }
 
     pub(crate) fn release_audio(&mut self, cx: &mut App) {
+        self.release_live_document();
         self.clear_music_comparison(cx);
         self.stop_listening(cx);
         self.recording = crate::recording::RecordingState::new(cx);
@@ -427,6 +428,9 @@ impl FoilApp {
     }
 
     pub(crate) fn sync_audio_status(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.live.port.is_some() {
+            return false;
+        }
         let Some(audio) = &mut self.audio else {
             return false;
         };
@@ -515,6 +519,17 @@ impl FoilApp {
     }
 
     pub(crate) fn audio_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live.visible {
+            if let Some(audio) = &mut self.audio
+                && let Some(engine) = &mut audio.engine
+            {
+                audio.status = engine.poll();
+                let status = audio.status.live.take();
+                self.sync_live_status(status, window, cx);
+                cx.notify();
+            }
+            return;
+        }
         let mut changed = self.sync_audio_status(cx);
         self.update_plugin_editors(window, cx);
         self.receive_plugin_parameters(window, cx);
@@ -584,13 +599,18 @@ impl FoilApp {
         self.ensure_audio_clock(cx);
     }
 
-    fn panic_audio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn panic_audio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(audio) = &mut self.audio {
             if let Some(engine) = &audio.engine {
                 engine.panic_output();
             }
             audio.status.panic_latched = true;
             audio.status.state = PlaybackState::Stopped;
+            if self.live.visible {
+                self.live_panic(cx);
+                cx.notify();
+                return;
+            }
             self.transport.playing = false;
             let same_window = audio.window.window_id() == window.window_handle().window_id();
             if same_window {
